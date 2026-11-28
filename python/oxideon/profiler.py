@@ -103,7 +103,13 @@ class _EventList(list):
             pct = (tot / total_time) * 100.0
             rows.append((name, pct, tot, avg, cnt, list(data["shapes"])[:2]))
 
-        rows.sort(key=lambda x: x[2], reverse=True)
+        sort_col = {
+            "cpu_time_total": 2, "self_cpu_time_total": 2, "cpu_time": 2,
+            "cpu_time_avg": 3, "self_cpu_time_avg": 3, "count": 4,
+        }.get(sort_by)
+        if sort_col is None:
+            raise ValueError(f"unknown sort_by {sort_by!r}")
+        rows.sort(key=lambda x: x[sort_col], reverse=True)
         rows = rows[:row_limit]
 
         header = f"{'Name':<35} | {'CPU %':<8} | {'CPU Total (us)':<15} | {'CPU Avg (us)':<12} | {'Calls':<6}"
@@ -182,20 +188,44 @@ class profile:
         self.current_action = ProfilerAction.NONE
         self._prev_profiler: Optional["profile"] = None
         self._is_active = False
+        self._unsaved = False  # events recorded since the last on_trace_ready call
+        self._clear_on_begin = False  # a saved cycle is dropped when the next one starts recording
 
-    def start(self) -> None:
-        """Starts profiling manually without context manager."""
+    def _begin(self) -> None:
+        if self._is_active:
+            return
+        if self._clear_on_begin:
+            self._events = _EventList()
+            self._clear_on_begin = False
         self._prev_profiler = record_function._active_profiler
         record_function._active_profiler = self
         self._is_active = True
+        self._unsaved = True
 
-    def stop(self) -> None:
-        """Stops profiling manually."""
+    def _end(self) -> None:
         if self._is_active:
             record_function._active_profiler = self._prev_profiler
             self._is_active = False
-            if self.on_trace_ready is not None:
-                self.on_trace_ready(self)
+
+    def _save(self) -> None:
+        if self._unsaved and self.on_trace_ready is not None:
+            self.on_trace_ready(self)
+        self._unsaved = False
+        self._clear_on_begin = self.schedule is not None
+
+    def start(self) -> None:
+        """Starts profiling; with a schedule, step 0 records only if the schedule says so."""
+        if self.schedule is None:
+            self._begin()
+            return
+        self.current_action = self.schedule(self._step_count)
+        if self.current_action in (ProfilerAction.RECORD, ProfilerAction.RECORD_AND_SAVE):
+            self._begin()
+
+    def stop(self) -> None:
+        """Stops profiling and hands a not-yet-saved trace to on_trace_ready (once)."""
+        self._end()
+        self._save()
 
     def __enter__(self):
         self.start()
@@ -206,21 +236,22 @@ class profile:
 
     def step(self) -> None:
         """Signals profiler that the current training/inference step has finished."""
+        prev = self.current_action
         self._step_count += 1
-        if self.schedule is not None:
-            action = self.schedule(self._step_count)
-            self.current_action = action
-            if action == ProfilerAction.RECORD:
-                if not self._is_active:
-                    self.start()
-            elif action == ProfilerAction.RECORD_AND_SAVE:
-                if not self._is_active:
-                    self.start()
-                if self.on_trace_ready is not None:
-                    self.on_trace_ready(self)
-            elif action in (ProfilerAction.NONE, ProfilerAction.WARMUP):
-                if self._is_active:
-                    self.stop()
+        if self.schedule is None:
+            return
+        # the action names what the step now starting does; a cycle is saved once its
+        # RECORD_AND_SAVE step has actually run (it used to save before that last step was recorded,
+        # and the next stop() then handed the same trace to on_trace_ready a second time)
+        if prev == ProfilerAction.RECORD_AND_SAVE:
+            self._end()
+            self._save()
+        action = self.schedule(self._step_count)
+        self.current_action = action
+        if action in (ProfilerAction.RECORD, ProfilerAction.RECORD_AND_SAVE):
+            self._begin()
+        else:
+            self._end()
 
     def events(self) -> _EventList:
         return self._events
@@ -236,13 +267,20 @@ class profile:
 
 
 def schedule(wait: int = 0, warmup: int = 0, active: int = 1, repeat: int = 1, skip_first: int = 0):
-    """Generates a step-driven profiling schedule callable returning ProfilerAction."""
+    """Generates a step-driven profiling schedule callable returning ProfilerAction.
+
+    ``repeat`` cycles of (wait, warmup, active) steps follow ``skip_first`` steps; repeat=0 cycles forever.
+    """
+    if min(wait, warmup, skip_first, repeat) < 0 or active < 1:
+        raise ValueError("need wait, warmup, skip_first, repeat >= 0 and active >= 1")
     total_period = wait + warmup + active
 
     def schedule_fn(step: int) -> ProfilerAction:
         if step < skip_first:
             return ProfilerAction.NONE
         step = step - skip_first
+        if repeat > 0 and step // total_period >= repeat:
+            return ProfilerAction.NONE  # repeat was ignored: the schedule profiled forever
         cycle_step = step % total_period
         if cycle_step < wait:
             return ProfilerAction.NONE
@@ -259,9 +297,12 @@ def schedule(wait: int = 0, warmup: int = 0, active: int = 1, repeat: int = 1, s
 def chrome_trace_handler(dir_name: str) -> Callable[[profile], None]:
     """Returns an `on_trace_ready` handler that writes Chrome trace JSON files into `dir_name`."""
     os.makedirs(dir_name, exist_ok=True)
+    counter = [0]
 
     def handler(prof: profile) -> None:
-        file_path = os.path.join(dir_name, f"trace_{int(time.time())}.json")
+        # whole-second names made two saves in the same second overwrite each other
+        counter[0] += 1
+        file_path = os.path.join(dir_name, f"trace_{int(time.time())}_{os.getpid()}_{counter[0]}.json")
         prof.export_chrome_trace(file_path)
 
     return handler

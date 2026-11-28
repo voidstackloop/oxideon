@@ -3,7 +3,7 @@
 //! Demonstrates the cascading evaluation across 100 decadal milestone synthesis engines,
 //! coupled with online autonomous LLM quantization and higher-order autograd.
 
-use oxideon::millennium::GrandOmniMillennialEngineC;
+use oxideon::foundry::GrandOmniMillennialEngineC;
 use oxideon::prelude::*;
 
 fn main() -> Result<()> {

@@ -50,6 +50,8 @@ wgpu = ["oxideon-core/wgpu"]
 wasm = ["oxideon-core/wasm"]
 python = ["dep:pyo3"]
 python-ext = ["python", "pyo3/extension-module"]
+secure-crypto = ["oxideon-engines/secure-crypto"]
+fhe = ["oxideon-engines/fhe"]
 
 [dependencies]
 oxideon-core.workspace = true
@@ -77,3 +79,21 @@ debug = 0
 [profile.test]
 opt-level = 1
 debug = 0
+
+# tfhe-rs is unusably slow unoptimized; keep it at full speed in dev and test builds.
+[profile.dev.package.tfhe]
+opt-level = 3
+[profile.dev.package.tfhe-fft]
+opt-level = 3
+[profile.dev.package.tfhe-ntt]
+opt-level = 3
+[profile.dev.package.tfhe-csprng]
+opt-level = 3
+[profile.test.package.tfhe]
+opt-level = 3
+[profile.test.package.tfhe-fft]
+opt-level = 3
+[profile.test.package.tfhe-ntt]
+opt-level = 3
+[profile.test.package.tfhe-csprng]
+opt-level = 3

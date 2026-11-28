@@ -14,6 +14,23 @@ import numpy as np
 from . import Tensor, from_numpy
 
 
+def _as_tensor(x) -> Tensor:
+    return x if isinstance(x, Tensor) else from_numpy(np.ascontiguousarray(np.asarray(x)))
+
+
+def _int_list(v) -> List[int]:
+    arr = v.to_numpy() if isinstance(v, Tensor) else np.asarray(v)
+    return [int(x) for x in np.asarray(arr).reshape(-1)]
+
+
+def _batch_first_swap(t: Tensor) -> Tensor:
+    return t.transpose(0, 1)
+
+
+def _filled(shape: Sequence[int], value: float, like: Tensor) -> Tensor:
+    return from_numpy(np.full(tuple(int(d) for d in shape), value, dtype=np.float32)).to(like.dtype)
+
+
 class PackedSequence:
     """Holds the data and list of :attr:`batch_sizes` of a packed sequence."""
 
@@ -42,44 +59,41 @@ def pack_padded_sequence(
     batch_first: bool = False,
     enforce_sorted: bool = True,
 ) -> PackedSequence:
-    """Packs a Tensor containing padded sequences of variable length."""
-    if isinstance(lengths, Tensor):
-        len_list = [int(x) for x in lengths.to_numpy().flatten()]
-    else:
-        len_list = [int(x) for x in lengths]
+    """Packs a Tensor containing padded sequences of variable length.
 
-    if enforce_sorted:
-        for i in range(len(len_list) - 1):
-            if len_list[i] < len_list[i + 1]:
-                raise RuntimeError(
-                    f"`lengths` must be in decreasing order when `enforce_sorted` is True, got {len_list}"
-                )
-
-    data_np = input.to_numpy()
+    With ``enforce_sorted=False`` the batch is sorted by decreasing length first and ``sorted_indices`` /
+    ``unsorted_indices`` are recorded (as in PyTorch), so :func:`pad_packed_sequence` restores the original order.
+    Differentiable: the packed data is an ``index_select`` of ``input``."""
+    len_list = _int_list(lengths)
+    x = _as_tensor(input)
     if batch_first:
-        # [B, T, *D] -> transpose to [T, B, *D]
-        axes = (1, 0) + tuple(range(2, data_np.ndim))
-        data_np = np.transpose(data_np, axes)
+        x = _batch_first_swap(x)  # [T, B, *D]
+    max_len, batch_size = int(x.shape[0]), int(x.shape[1])
+    if len(len_list) != batch_size:
+        raise ValueError(f"got {len(len_list)} lengths for a batch of {batch_size}")
+    if any(l < 1 or l > max_len for l in len_list):
+        raise ValueError(f"lengths must be in [1, {max_len}], got {len_list}")
 
-    max_len, batch_size = data_np.shape[0], data_np.shape[1]
-    slices = []
-    batch_sizes = []
-    for step in range(max_len):
-        active = sum(1 for l in len_list if l > step)
-        if active == 0:
-            break
-        batch_sizes.append(active)
-        slices.append(data_np[step, :active])
-
-    if slices:
-        packed_data = np.concatenate(slices, axis=0)
+    sorted_indices = unsorted_indices = None
+    lens = np.asarray(len_list, dtype=np.int64)
+    if enforce_sorted:
+        if np.any(np.diff(lens) > 0):
+            raise RuntimeError(f"`lengths` must be in decreasing order when `enforce_sorted` is True, got {len_list}")
     else:
-        packed_data = np.empty((0,) + data_np.shape[2:], dtype=data_np.dtype)
+        # packing takes the first `active` columns at every step, so the batch MUST be length-sorted first: with
+        # unsorted lengths the old code packed the padding of short sequences in place of the long ones
+        order = np.argsort(-lens, kind="stable")
+        x = x.index_select(1, from_numpy(order.astype(np.int64)))
+        lens = lens[order]
+        sorted_indices = from_numpy(order.astype(np.int64))
+        unsorted_indices = from_numpy(np.argsort(order, kind="stable").astype(np.int64))
 
-    out_tensor = from_numpy(np.ascontiguousarray(packed_data))
-    if input.requires_grad:
-        out_tensor.requires_grad_(True)
-    return PackedSequence(out_tensor, batch_sizes=batch_sizes)
+    batch_sizes = [int(np.sum(lens > t)) for t in range(int(lens.max()))]
+    flat = x.reshape([max_len * batch_size] + list(x.shape[2:]))
+    idx = np.concatenate([t * batch_size + np.arange(bs) for t, bs in enumerate(batch_sizes)]).astype(np.int64)
+    data = flat.index_select(0, from_numpy(idx))
+    return PackedSequence(data, batch_sizes=batch_sizes, sorted_indices=sorted_indices,
+                          unsorted_indices=unsorted_indices)
 
 
 def pad_packed_sequence(
@@ -88,39 +102,42 @@ def pad_packed_sequence(
     padding_value: float = 0.0,
     total_length: Optional[int] = None,
 ) -> Tuple[Tensor, List[int]]:
-    """Pads a packed batch of variable length sequences."""
-    data_np = sequence.data.to_numpy()
+    """Pads a packed batch of variable length sequences (inverse of :func:`pack_padded_sequence`, original batch
+    order restored). Differentiable w.r.t. ``sequence.data``."""
+    from . import cat
+
     batch_sizes = sequence.batch_sizes
     if batch_sizes is None:
         raise ValueError("sequence.batch_sizes cannot be None in pad_packed_sequence")
-
-    if isinstance(batch_sizes, Tensor):
-        bs_list = [int(x) for x in batch_sizes.to_numpy().flatten()]
-    else:
-        bs_list = [int(x) for x in batch_sizes]
-
-    max_len = len(bs_list) if total_length is None else max(len(bs_list), total_length)
+    bs_list = _int_list(batch_sizes)
+    data = sequence.data
+    n_rows = int(data.shape[0])
+    if sum(bs_list) != n_rows:
+        raise ValueError(f"batch_sizes sum to {sum(bs_list)} but data has {n_rows} rows")
+    if total_length is not None and total_length < len(bs_list):
+        raise ValueError(f"total_length = {total_length} is shorter than the longest sequence ({len(bs_list)})")
+    max_len = len(bs_list) if total_length is None else int(total_length)
     batch_size = bs_list[0] if bs_list else 0
-    feature_shape = data_np.shape[1:]
+    feat = list(data.shape[1:])
 
-    padded_np = np.full((max_len, batch_size) + feature_shape, padding_value, dtype=data_np.dtype)
-    lengths = [0] * batch_size
-
+    # index map into [data; padding row]: padded[t, b] = data[offset_t + b] for b < bs_t, else the padding row
+    idx = np.full((max_len, batch_size), n_rows, dtype=np.int64)
+    lengths = np.zeros(batch_size, dtype=np.int64)
     offset = 0
     for step, bs in enumerate(bs_list):
-        padded_np[step, :bs] = data_np[offset : offset + bs]
+        idx[step, :bs] = offset + np.arange(bs)
+        lengths[:bs] = step + 1
         offset += bs
-        for b in range(bs):
-            lengths[b] = step + 1
+    src = cat([data, _filled([1] + feat, padding_value, data)], 0)
+    padded = src.index_select(0, from_numpy(idx.reshape(-1))).reshape([max_len, batch_size] + feat)
 
+    if sequence.unsorted_indices is not None:
+        unsorted = np.asarray(_int_list(sequence.unsorted_indices), dtype=np.int64)
+        padded = padded.index_select(1, from_numpy(unsorted))
+        lengths = lengths[unsorted]
     if batch_first:
-        axes = (1, 0) + tuple(range(2, padded_np.ndim))
-        padded_np = np.transpose(padded_np, axes)
-
-    out_tensor = from_numpy(np.ascontiguousarray(padded_np))
-    if sequence.data.requires_grad:
-        out_tensor.requires_grad_(True)
-    return out_tensor, lengths
+        padded = _batch_first_swap(padded)
+    return padded, [int(v) for v in lengths]
 
 
 def pad_sequence(
@@ -129,29 +146,28 @@ def pad_sequence(
     padding_value: float = 0.0,
     padding_side: str = "right",
 ) -> Tensor:
-    """Pad a list of variable length Tensors with `padding_value` (`padding_side` in `{'right', 'left'}`)."""
+    """Pad a list of variable length Tensors with `padding_value` (`padding_side` in `{'right', 'left'}`).
+    Differentiable w.r.t. every sequence."""
+    from . import cat
+
     if padding_side not in ("right", "left"):
         raise ValueError(f"padding_side must be 'right' or 'left', got {padding_side!r}")
-    lengths = [s.shape[0] for s in sequences]
-    max_len = max(lengths) if lengths else 0
-    batch_size = len(sequences)
     if not sequences:
         return from_numpy(np.empty((0, 0), dtype=np.float32))
-
-    sample = sequences[0].to_numpy()
-    out = np.full((max_len, batch_size) + sample.shape[1:], padding_value, dtype=sample.dtype)
-    for i, s in enumerate(sequences):
-        s_np = s.to_numpy()
-        seq_len = s_np.shape[0]
-        if padding_side == "right":
-            out[:seq_len, i] = s_np
-        else:
-            out[max_len - seq_len :, i] = s_np
-
-    if batch_first:
-        axes = (1, 0) + tuple(range(2, out.ndim))
-        out = np.transpose(out, axes)
-    return from_numpy(np.ascontiguousarray(out))
+    seqs = [_as_tensor(s) for s in sequences]
+    feat = list(seqs[0].shape[1:])
+    if any(list(s.shape[1:]) != feat for s in seqs):
+        raise ValueError("all sequences must share their trailing dimensions")
+    max_len = max(int(s.shape[0]) for s in seqs)
+    cols = []
+    for s in seqs:
+        gap = max_len - int(s.shape[0])
+        if gap:
+            pad = _filled([gap] + feat, padding_value, s)
+            s = cat([s, pad], 0) if padding_side == "right" else cat([pad, s], 0)
+        cols.append(s.unsqueeze(1))
+    out = cat(cols, 1)  # [T, B, *D]
+    return _batch_first_swap(out) if batch_first else out
 
 
 def unpad_sequence(
@@ -160,34 +176,26 @@ def unpad_sequence(
     batch_first: bool = False,
     padding_side: str = "right",
 ) -> List[Tensor]:
-    """Unpads a padded Tensor into a list of variable-length Tensors."""
+    """Unpads a padded Tensor into a list of variable-length Tensors (differentiable slices)."""
     if padding_side not in ("right", "left"):
         raise ValueError(f"padding_side must be 'right' or 'left', got {padding_side!r}")
-    if isinstance(lengths, Tensor):
-        len_list = [int(x) for x in lengths.to_numpy().flatten()]
-    else:
-        len_list = [int(x) for x in lengths]
-
-    arr = padded_sequences.to_numpy()
+    len_list = _int_list(lengths)
+    x = _as_tensor(padded_sequences)
     if not batch_first:
-        axes = (1, 0) + tuple(range(2, arr.ndim))
-        arr = np.transpose(arr, axes)
-
-    if len(len_list) != arr.shape[0]:
+        x = _batch_first_swap(x)  # [B, T, *D]
+    if len(len_list) != int(x.shape[0]):
         raise ValueError(
-            f"unpad_sequence: lengths count ({len(len_list)}) does not match batch size ({arr.shape[0]})"
+            f"unpad_sequence: lengths count ({len(len_list)}) does not match batch size ({x.shape[0]})"
         )
-
-    max_len = arr.shape[1]
+    max_len = int(x.shape[1])
+    rest = list(x.shape[2:])
     out: List[Tensor] = []
     for i, seq_len in enumerate(len_list):
         if seq_len < 0 or seq_len > max_len:
             raise ValueError(f"unpad_sequence: invalid sequence length {seq_len} for max length {max_len}")
-        slc = arr[i, :seq_len] if padding_side == "right" else arr[i, max_len - seq_len :]
-        t = from_numpy(np.ascontiguousarray(slc))
-        if padded_sequences.requires_grad:
-            t.requires_grad_(True)
-        out.append(t)
+        row = x.narrow(0, i, 1).reshape([max_len] + rest)
+        start = 0 if padding_side == "right" else max_len - seq_len
+        out.append(row.narrow(0, start, seq_len))
     return out
 
 
@@ -196,7 +204,7 @@ def pack_sequence(
     enforce_sorted: bool = True,
 ) -> PackedSequence:
     """Packs a list of variable length Tensors."""
-    lengths = [s.shape[0] for s in sequences]
+    lengths = [int(s.shape[0]) for s in sequences]
     padded = pad_sequence(sequences)
     return pack_padded_sequence(padded, lengths, batch_first=False, enforce_sorted=enforce_sorted)
 

@@ -15,7 +15,7 @@ use crate::nn::{Module, init};
 use crate::tensor::Tensor;
 
 impl Tensor {
-    /// 3D volumetric convolution (`torch.nn.functional.conv3d`) over 5D input `[N, C_in, D, H, W]`
+    /// 3D volumetric convolution over 5D input `[N, C_in, D, H, W]`
     /// with kernel `[C_out, C_in, kD, kH, kW]` and optional bias `[C_out]`.
     /// Equipped with exact analytical backward pass for `input`, `weight`, and `bias`.
     pub fn conv3d(
@@ -227,7 +227,7 @@ impl Tensor {
         ))
     }
 
-    /// 3D Transposed Convolution (`torch.nn.functional.conv_transpose3d`) over 5D input `[N, C_in, D_in, H_in, W_in]`
+    /// 3D Transposed Convolution over 5D input `[N, C_in, D_in, H_in, W_in]`
     /// with kernel `[C_in, C_out, kD, kH, kW]` and optional bias `[C_out]`.
     /// Analytical autograd backward pass for `input`, `weight`, and `bias`.
     pub fn conv_transpose3d(
@@ -506,7 +506,7 @@ impl Tensor {
     }
 }
 
-/// 3D Volumetric Convolution module (`torch.nn.Conv3d`).
+/// 3D Volumetric Convolution module.
 pub struct Conv3d {
     pub weight: Tensor,
     pub bias: Option<Tensor>,
@@ -574,7 +574,7 @@ impl Module for Conv3d {
     }
 }
 
-/// 3D Transposed Volumetric Convolution module (`torch.nn.ConvTranspose3d`).
+/// 3D Transposed Volumetric Convolution module.
 pub struct ConvTranspose3d {
     pub weight: Tensor,
     pub bias: Option<Tensor>,
@@ -659,7 +659,7 @@ impl Module for ConvTranspose3d {
     }
 }
 
-/// 3D Average Pooling (`torch.nn.AvgPool3d`) implemented via zero-copy 3D `unfold` windows + `mean`.
+/// 3D Average Pooling implemented via zero-copy 3D `unfold` windows + `mean`.
 pub struct AvgPool3d {
     pub kernel_size: (usize, usize, usize),
     pub stride: (usize, usize, usize),
@@ -687,7 +687,7 @@ impl Module for AvgPool3d {
     }
 }
 
-/// 3D Max Pooling (`torch.nn.MaxPool3d`) over 5D tensors `[N, C, D, H, W]`.
+/// 3D Max Pooling over 5D tensors `[N, C, D, H, W]`.
 pub struct MaxPool3d {
     pub kernel_size: (usize, usize, usize),
     pub stride: (usize, usize, usize),
@@ -717,7 +717,7 @@ impl Module for MaxPool3d {
     }
 }
 
-/// 3D Batch Normalization (`torch.nn.BatchNorm3d`) over `[N, C, D, H, W]`.
+/// 3D Batch Normalization over `[N, C, D, H, W]`.
 pub struct BatchNorm3d {
     pub weight: Tensor,
     pub bias: Tensor,
@@ -765,7 +765,7 @@ impl Module for BatchNorm3d {
             let m_view = m.reshape(&[1, c, 1, 1, 1])?;
             let diff = input.sub(&m_view)?;
             let v = diff.square()?.mean_axes(&[0, 2, 3, 4], false)?;
-            // the running estimate uses the unbiased variance (n / (n - 1)), as PyTorch and BatchNorm1d/2d do
+            // the running estimate uses the unbiased variance (n / (n - 1)), as the reference library and BatchNorm1d/2d do
             let count = (input.numel() / c.max(1)) as f64;
             let unbiased = if count > 1.0 { count / (count - 1.0) } else { 1.0 };
             if let (Ok(mut rm), Ok(mut rv)) = (self.running_mean.write(), self.running_var.write())
@@ -826,7 +826,7 @@ impl Module for BatchNorm3d {
 }
 
 /// Rearranges elements in a tensor of shape `[N, C * r^2, H, W]` to `[N, C, H * r, W * r]`
-/// for sub-pixel super-resolution (`torch.nn.PixelShuffle`).
+/// for sub-pixel super-resolution.
 pub struct PixelShuffle {
     pub upscale_factor: usize,
 }
@@ -881,7 +881,7 @@ impl Module for PixelShuffle {
 }
 
 /// Inverse of [`PixelShuffle`]: rearranges `[N, C, H * r, W * r]` into `[N, C * r^2, H, W]`
-/// (`torch.nn.PixelUnshuffle`).
+/// 
 pub struct PixelUnshuffle {
     pub downscale_factor: usize,
 }

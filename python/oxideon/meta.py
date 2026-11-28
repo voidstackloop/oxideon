@@ -39,17 +39,18 @@ def compute_prototypes(
             cnt = int(np.sum(mask))
             if cnt > 0:
                 w_mat[c, mask] = 1.0 / float(cnt)
-        return _from_numpy(np.ascontiguousarray(w_mat)).matmul(s_t)
+        return _from_numpy(np.ascontiguousarray(w_mat)).to(s_t.dtype).matmul(s_t)  # float64 embeddings failed
 
     d = emb.shape[1]
-    prototypes = np.zeros((num_classes, d), dtype=np.float32)
+    out_dtype = np.float64 if emb.dtype == np.float64 else np.float32
+    prototypes = np.zeros((num_classes, d), dtype=np.float64)
 
     for c in range(num_classes):
         mask = lbl == c
         if np.any(mask):
             prototypes[c] = np.mean(emb[mask], axis=0)
 
-    return _from_numpy(np.ascontiguousarray(prototypes, dtype=np.float32))
+    return _from_numpy(np.ascontiguousarray(prototypes, dtype=out_dtype))
 
 
 class PrototypicalNetworksLoss(Module):
@@ -111,10 +112,13 @@ class PrototypicalNetworksLoss(Module):
             log_probs = logits_t.log_softmax(-1)
             one_hot = np.zeros((n, proto.shape[0]), dtype=np.float32)
             one_hot[np.arange(n), lbl] = 1.0
-            loss_t = ((log_probs * _from_numpy(one_hot)).sum(-1) * -1.0).mean()
+            loss_t = ((log_probs * _from_numpy(one_hot).to(log_probs.dtype)).sum(-1) * -1.0).mean()
             return loss_t, acc
 
-        loss = -np.mean(np.log(np.maximum(probs[np.arange(n), lbl], 1e-12)))
+        # log-softmax form, as the gradient path: log(max(p, 1e-12)) capped a confidently wrong query at 27.6
+        m = np.max(logits, axis=1)
+        lse = m + np.log(np.sum(np.exp(logits - m[:, None]), axis=1))
+        loss = float(np.mean(lse - logits[np.arange(n), lbl]))
         return _from_numpy(np.array([loss], dtype=np.float32)), acc
 
 

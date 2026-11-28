@@ -463,8 +463,8 @@ pub use physics::StromingerSoftTheoremMemoryTriangle;
 pub use physics::SwamplandDistanceDeSitterBounds;
 pub mod omni_quincentennial_l;
 pub use omni_quincentennial_l::GrandOmniQuincentennialEngineL;
-pub mod millennium;
-pub use millennium::*;
+pub mod foundry;
+pub use foundry::*;
 
 pub mod prelude {
     pub use crate::crypto::{

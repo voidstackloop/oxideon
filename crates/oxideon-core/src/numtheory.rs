@@ -106,7 +106,8 @@ fn pollard_rho(n: u64) -> u64 {
     }
     let mut c = 1u64;
     loop {
-        let f = |x: u64| (mul_mod(x, x, n) + c) % n;
+        // u128: `x^2 mod n + c` can exceed u64::MAX when n is close to it
+        let f = |x: u64| ((mul_mod(x, x, n) as u128 + c as u128) % n as u128) as u64;
         let (mut x, mut y, mut d) = (2u64, 2u64, 1u64);
         while d == 1 {
             x = f(x);
@@ -249,6 +250,15 @@ pub fn next_permutation<T: Ord>(a: &mut [T]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factorize_near_u64_max() {
+        // the two largest primes below 2^32: their product exercises Pollard rho next to u64::MAX
+        let (p, q) = (4_294_967_291u64, 4_294_967_279u64);
+        assert_eq!(factorize(p * q).unwrap(), vec![q, p]);
+        assert_eq!(factorize(u64::MAX).unwrap(), vec![3, 5, 17, 257, 641, 65_537, 6_700_417]);
+        assert_eq!(factorize(18_446_744_073_709_551_557).unwrap(), vec![18_446_744_073_709_551_557]);
+    }
 
     #[test]
     fn modular_arithmetic() {

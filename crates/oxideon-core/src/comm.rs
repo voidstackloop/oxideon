@@ -85,7 +85,11 @@ impl TcpTransport {
         if rank >= world {
             return Err(Error::Msg("comm: rank out of range".into()));
         }
-        let host = master_addr.rsplit_once(':').map(|(h, _)| h).unwrap_or("127.0.0.1").to_string();
+        // a malformed address can never connect: fail now instead of after the 60 s rendezvous retry loop
+        let host = match master_addr.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => h.to_string(),
+            _ => return Err(Error::Msg(format!("comm: master_addr must be host:port, got '{master_addr}'"))),
+        };
         let data_listener = io(TcpListener::bind(format!("{host}:0")))?;
         let my_addr = io(data_listener.local_addr())?.to_string();
         // rendezvous
@@ -578,7 +582,7 @@ pub struct DistributedDataParallel {
 }
 
 impl DistributedDataParallel {
-    /// `bucket_bytes` is the target size of one all-reduce message (PyTorch's default is 25 MB).
+    /// `bucket_bytes` is the target size of one all-reduce message (the reference library's default is 25 MB).
     pub fn new(params: Vec<Tensor>, pg: ProcessGroup, bucket_bytes: usize) -> Result<Self> {
         let ddp = Self { params, pg, bucket_elems: (bucket_bytes / 4).max(1) };
         ddp.broadcast_parameters(0)?;

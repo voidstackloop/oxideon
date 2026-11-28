@@ -1,6 +1,6 @@
 //! Change detector for the synthesis chain.
 //!
-//! Every engine in the `omni_*` / `millennium` chain adds the previous engine's result to its own pillars, so a golden
+//! Every engine in the `omni_*` / `foundry` chain adds the previous engine's result to its own pillars, so a golden
 //! value at the top (`GrandOmniMillennialEngineC`), the middle (`...L`) and the base (`...XI`) moves if any pillar's
 //! formula changes. The sum has no physical meaning and the `inv > N` thresholds elsewhere cannot tell a right formula
 //! from a wrong one; this test only makes silent changes visible.
@@ -8,7 +8,7 @@
 //! After an intended formula fix: run this test, check that the reported change is the one you meant, then update the
 //! constants below. Each pillar's correctness is covered by its own closed-form or identity test, not by this one.
 
-use oxideon::millennium::GrandOmniMillennialEngineC;
+use oxideon::foundry::GrandOmniMillennialEngineC;
 use oxideon::omni_hendeca_xi::GrandOmniHendecaEngineXI;
 use oxideon::omni_quincentennial_l::GrandOmniQuincentennialEngineL;
 

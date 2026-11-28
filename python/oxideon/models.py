@@ -115,7 +115,9 @@ class VisionTransformer(Module):
         for _ in range(depth):
             layer = Module()
             layer.norm1 = LayerNorm(embed_dim)
-            layer.attn = MultiheadAttention(embed_dim, num_heads, dropout=dropout)
+            # batch_first: tokens are [B, N, D]. The default (sequence-first) read the batch as the sequence, so
+            # attention mixed different images instead of the patches of one image.
+            layer.attn = MultiheadAttention(embed_dim, num_heads, dropout=dropout, batch_first=True)
             layer.norm2 = LayerNorm(embed_dim)
             layer.mlp = Sequential(
                 Linear(embed_dim, mlp_dim),
@@ -135,23 +137,8 @@ class VisionTransformer(Module):
         if H % p != 0 or W % p != 0:
             raise ValueError(f"Spatial dimensions (H={H}, W={W}) must be divisible by patch_size={p}")
         h_p, w_p = H // p, W // p
-
-        if x.requires_grad:
-            patch_list = []
-            for i in range(h_p):
-                row_slice = x.narrow(2, i * p, p)
-                for j in range(w_p):
-                    patch = row_slice.narrow(3, j * p, p).reshape([N, 1, C * p * p])
-                    patch_list.append(patch)
-            return _Tensor.cat(patch_list, dim=1) if len(patch_list) > 1 else patch_list[0]
-
-        arr = x.to_numpy()
-        stacked = (
-            arr.reshape(N, C, h_p, p, w_p, p)
-            .transpose(0, 2, 4, 1, 3, 5)
-            .reshape(N, h_p * w_p, C * p * p)
-        )
-        return _from_numpy(np.ascontiguousarray(stacked, dtype=np.float32))
+        # one differentiable reshape / permute (was a per-patch narrow + cat loop with autograd, numpy otherwise)
+        return x.reshape([N, C, h_p, p, w_p, p]).permute([0, 2, 4, 1, 3, 5]).reshape([N, h_p * w_p, C * p * p])
 
     def forward(self, x: _Tensor) -> _Tensor:
         patches = self._extract_patches(x)
@@ -206,7 +193,7 @@ class MiniGPT(Module):
         for _ in range(num_layers):
             layer = Module()
             layer.norm1 = LayerNorm(embed_dim)
-            layer.attn = MultiheadAttention(embed_dim, num_heads)
+            layer.attn = MultiheadAttention(embed_dim, num_heads, batch_first=True)  # tokens are [B, T, D]
             layer.norm2 = LayerNorm(embed_dim)
             layer.ffn = Sequential(
                 Linear(embed_dim, embed_dim * 4),
@@ -229,20 +216,18 @@ class MiniGPT(Module):
         B, T = arr.shape
         if T > self.max_seq_len:
             raise ValueError(f"Sequence length {T} exceeds max_seq_len {self.max_seq_len}")
-        # One-hot embedding
-        one_hot = np.zeros((B, T, self.vocab_size), dtype=np.float32)
-        for b in range(B):
-            for t in range(T):
-                val = arr[b, t]
-                if 0 <= val < self.vocab_size:
-                    one_hot[b, t, val] = 1.0
-
-        x = self.tok_embed(_from_numpy(one_hot))
+        if arr.size and (arr.min() < 0 or arr.max() >= self.vocab_size):
+            raise ValueError(f"MiniGPT: token ids must lie in [0, {self.vocab_size}) (out-of-range ids used to embed as zeros)")
+        # embedding rows of the bias-free token projection, gathered (was a [B, T, V] one-hot built in a Python loop)
+        ids = _from_numpy(np.ascontiguousarray(arr.reshape(-1), dtype=np.int64))
+        x = self._embedding_table().index_select(0, ids).reshape([B, T, self.embed_dim])
         pos = self.pos_embed.narrow(1, 0, T)
         x = x + pos
 
         for layer in self.layers:
-            attn_out, _ = layer.attn(layer.norm1(x))
+            # causal: position t attends to positions <= t only. There was no mask at all (and, with the
+            # sequence-first default, attention ran across the batch), so next-token training saw the answer.
+            attn_out, _ = layer.attn(layer.norm1(x), is_causal=True)
             x = x + attn_out
             x = x + layer.ffn(layer.norm2(x))
 
@@ -252,17 +237,31 @@ class MiniGPT(Module):
             return logits.reshape([T, self.vocab_size])
         return logits
 
+    def _embedding_table(self) -> _Tensor:
+        """The [vocab, embed] matrix with tok_embed(one_hot(v)) == table[v]."""
+        w = self.tok_embed.weight
+        if int(w.shape[0]) != int(w.shape[1]):
+            return w if int(w.shape[0]) == self.vocab_size else w.transpose(0, 1)
+        probe = np.zeros((1, self.vocab_size), dtype=np.float32)
+        probe[0, 1 % self.vocab_size] = 1.0
+        row = self.tok_embed(_from_numpy(probe)).detach().to_numpy()[0]
+        return w if np.allclose(row, w.detach().to_numpy()[1 % self.vocab_size]) else w.transpose(0, 1)
+
     def generate(
         self,
         prompt_ids: List[int],
         max_new_tokens: int = 20,
         temperature: float = 1.0,
+        do_sample: bool = False,
+        seed: Optional[int] = None,
     ) -> List[int]:
-        """Autoregressively generates new token IDs."""
+        """Autoregressively generates new token IDs: greedy by default; `do_sample=True` draws from
+        softmax(logits / temperature) (before, `temperature` was accepted but argmax ignored it)."""
         if not prompt_ids:
             raise ValueError("prompt_ids cannot be empty, need at least 1 token")
         if temperature <= 0.0:
             raise ValueError(f"temperature must be positive (> 0), got {temperature}")
+        rng = np.random.default_rng(seed)
         tokens = list(prompt_ids)
         for _ in range(max_new_tokens):
             cur_seq = tokens[-self.max_seq_len :]
@@ -270,10 +269,11 @@ class MiniGPT(Module):
             logits = self(inp)
             last_logits = logits.to_numpy()[0, -1, :] / max(temperature, 1e-4)
 
-            # Softmax
-            exp_l = np.exp(last_logits - np.max(last_logits))
-            probs = exp_l / np.sum(exp_l)
-            next_token = int(np.argmax(probs))
+            if do_sample:
+                exp_l = np.exp(last_logits.astype(np.float64) - np.max(last_logits))
+                next_token = int(rng.choice(len(exp_l), p=exp_l / exp_l.sum()))
+            else:
+                next_token = int(np.argmax(last_logits))
             tokens.append(next_token)
         return tokens
 
@@ -296,7 +296,7 @@ class _GPTBlock(Module):
         self.out_w, self.out_b = n(4 * d, d, scale=proj_std), Parameter(_Tensor.zeros([d]))
 
 
-def _block_forward(x, blk, num_heads: int, attn_mask=None, causal: bool = False):
+def _block_forward(x, blk, num_heads: int, attn_mask=None, causal: bool = False, gelu: str = "none"):
     """Pre-LayerNorm transformer block (self-attention + GELU MLP) over `[B, T, D]`, shared by `GPT` and `TinyTTS`."""
     from . import functional as F
     B, T, D = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
@@ -307,7 +307,7 @@ def _block_forward(x, blk, num_heads: int, attn_mask=None, causal: bool = False)
     a = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=causal).permute([0, 2, 1, 3]).reshape([B, T, D])
     x = x + (a @ blk.proj_w + blk.proj_b)
     h = F.layer_norm(x, [D], blk.ln2_w, blk.ln2_b)
-    return x + (F.gelu(h @ blk.fc_w + blk.fc_b) @ blk.out_w + blk.out_b)
+    return x + (F.gelu(h @ blk.fc_w + blk.fc_b, approximate=gelu) @ blk.out_w + blk.out_b)
 
 
 class GPT(Module):
@@ -409,8 +409,10 @@ class TinyTTS(Module):
 
     def __init__(self, n_phones: int, n_mels: int = 80, dim: int = 192, heads: int = 4, enc_layers: int = 4, dec_layers: int = 5,
                  n_voices: int = 2, max_len: int = 1024, n_flags: int = 2, n_aux: int = 0, conv_kernel: int = 0, variance: bool = False,
-                 prosody_layers: int = 0):
+                 prosody_layers: int = 0, style_dim: int = 0):
         super().__init__()
+        enc_layers, dec_layers = _check_repeats("enc_layers", enc_layers), _check_repeats("dec_layers", dec_layers)
+        prosody_layers = _check_repeats("prosody_layers", prosody_layers)
         self.n_phones, self.n_mels, self.dim, self.heads, self.max_len = n_phones, n_mels, dim, heads, max_len
         self.conv_kernel, self.variance = conv_kernel, variance
         std = 0.02
@@ -437,6 +439,9 @@ class TinyTTS(Module):
         self.mel_w, self.mel_b = n(dim, n_mels), Parameter(_Tensor.zeros([n_mels]))
         if n_aux:  # extra per-frame outputs, e.g. normalised log-F0 and a voicing logit
             self.aux_w, self.aux_b = n(dim, n_aux), Parameter(_Tensor.zeros([n_aux]))
+        self.style_dim = style_dim
+        if style_dim:  # utterance style (e.g. z-scored rate, pitch, energy, pause share) added to every phoneme embedding;
+            self.style_w = Parameter(_Tensor.zeros([style_dim, dim]))  # zero at first, so a warm start is unchanged at step 0
         self.prosody_layers = prosody_layers
         if prosody_layers:  # tiny-voca style acoustic stage: the decoder states plus a projection of frame [log-F0, voiced, energy]
             self.energy_w, self.energy_b = n(dim, 1), Parameter(_Tensor.zeros([1]))  # go through more blocks, so what comes out
@@ -457,14 +462,17 @@ class TinyTTS(Module):
     def _key_mask(mask: _Tensor) -> _Tensor:
         return mask.reshape([int(mask.shape[0]), 1, 1, int(mask.shape[1])])
 
-    def encode(self, ph, word_start, voice, ph_mask) -> Tuple[_Tensor, _Tensor]:
-        """Encoder states `[B, N, D]` and the predicted `log(1 + frames)` per phoneme `[B, N]`."""
+    def encode(self, ph, word_start, voice, ph_mask, style=None) -> Tuple[_Tensor, _Tensor]:
+        """Encoder states `[B, N, D]` and the predicted `log(1 + frames)` per phoneme `[B, N]`. `style` `[B, style_dim]`
+        (models built with `style_dim`) sets the utterance's speaking style."""
         from . import functional as F
         B, N = int(ph.shape[0]), int(ph.shape[1])
         D = self.dim
         x = (self.ph_embed.index_select(0, ph.reshape([-1])).reshape([B, N, D])
              + self.ws_embed.index_select(0, word_start.reshape([-1])).reshape([B, N, D])
              + self.voice_embed.index_select(0, voice).reshape([B, 1, D]) + self._positions(N, self.ph_embed))
+        if style is not None and self.style_dim:
+            x = x + (style @ self.style_w).reshape([B, 1, D])
         mask = self._key_mask(ph_mask)
         for blk in self.encoder:
             x = _block_forward(x, blk, self.heads, attn_mask=mask)
@@ -945,6 +953,7 @@ class FaceFlow(Module):
     def __init__(self, vocab_size: int, channels=(64, 96, 128, 224), attn_levels=(2, 3), text_dim: int = 128, text_layers: int = 3,
                  text_heads: int = 4, max_tokens: int = 48, size: int = 64):
         super().__init__()
+        text_layers = _check_repeats("text_layers", text_layers)
         self.vocab_size, self.text_dim, self.text_heads, self.max_tokens, self.size = vocab_size, text_dim, text_heads, max_tokens, size
         self.channels, self.attn_levels = tuple(channels), tuple(attn_levels)
         std, tdim, L = 0.02, 4 * channels[0], len(channels)

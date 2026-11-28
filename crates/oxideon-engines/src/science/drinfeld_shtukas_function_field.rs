@@ -36,9 +36,10 @@ impl DrinfeldShtukaLanglandsEngine {
     }
 
     /// Computes the total dimension $d = r \cdot n$ of the moduli stack of $GL_r$ shtukas with $n$ legs (with trivialized determinant $d = (r - 1) n + n$).
-    pub fn shtuka_moduli_dimension(&self, num_legs_n: usize) -> (usize, usize) {
-        let flag_dim = self.rank_r * (self.rank_r - 1) / 2;
-        let pgl_dim = (self.rank_r - 1) * num_legs_n;
-        (pgl_dim, flag_dim * num_legs_n)
+    pub fn shtuka_moduli_dimension(&self, num_legs_n: usize) -> Result<(usize, usize)> {
+        let ovf = || Error::Msg("result does not fit the return type (integer overflow)".to_string());
+        let flag_dim = self.rank_r.checked_mul(self.rank_r - 1).ok_or_else(ovf)? / 2;
+        let pgl_dim = (self.rank_r - 1).checked_mul(num_legs_n).ok_or_else(ovf)?;
+        Ok((pgl_dim, flag_dim.checked_mul(num_legs_n).ok_or_else(ovf)?))
     }
 }

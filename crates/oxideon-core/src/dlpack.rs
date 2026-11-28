@@ -1,4 +1,4 @@
-//! DLPack interchange (the `DLManagedTensor` C ABI, v0.x): hand tensors to and take tensors from NumPy, PyTorch, JAX,
+//! DLPack interchange (the `DLManagedTensor` C ABI, v0.x): hand tensors to and take tensors from NumPy, CuPy, other tensor libraries,
 //! CuPy and anything else that speaks the protocol.
 //!
 //! [`to_dlpack`] returns a heap `DLManagedTensor` whose `deleter` the consumer must call exactly once; [`from_dlpack`]
@@ -775,7 +775,7 @@ mod tests {
         let data_ptr = unsafe { (*cap).dl_tensor.data };
         let t = unsafe { from_dlpack(cap) }.unwrap();
         let again = to_dlpack(&t).unwrap();
-        assert_eq!(unsafe { (*again).dl_tensor.data }, data_ptr, "numpy -> oxideon -> torch never copies");
+        assert_eq!(unsafe { (*again).dl_tensor.data }, data_ptr, "numpy -> oxideon -> numpy never copies");
         let back = unsafe { from_dlpack(again) }.unwrap();
         assert_eq!(back.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
     }

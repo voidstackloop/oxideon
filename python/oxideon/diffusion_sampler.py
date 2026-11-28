@@ -112,12 +112,16 @@ class DPMSolverMultistepScheduler:
         # Convert noise prediction eps to data prediction x0_pred = (x_t - sigma_t * eps) / alpha_t
         x0_curr = (sample - model_output * sigma_curr) * (1.0 / alpha_curr)
         self.model_outputs.append(x0_curr)
+        # only the last two data predictions are used (the list used to keep every step's tensor alive)
+        del self.model_outputs[:-2]
 
         # 1st-order DPM-Solver++ update
         exp_neg_h = math.exp(-h)
         x_pred = sample * (sigma_next / sigma_curr) - x0_curr * (alpha_next * (exp_neg_h - 1.0))
 
-        # 2nd-order multistep correction when previous data prediction is available
+        # 2nd-order multistep correction when previous data prediction is available. This uses D1 = m0 - m1 (step ratio
+        # r0 = 1); the textbook DPM-Solver++(2M) D1 = (m0 - m1) / r0 with r0 = h_prev / h was measured against an exact
+        # Gaussian-mixture probability-flow ODE and was 2-6x less accurate at 20-200 steps on this uniform-t schedule
         if len(self.model_outputs) >= 2:
             x0_prev = self.model_outputs[-2]
             d_slope = x0_curr - x0_prev

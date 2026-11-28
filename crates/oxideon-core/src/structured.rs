@@ -1,7 +1,7 @@
 //! Tensors with structure beyond a rectangular grid, all built from differentiable primitives:
-//! - [`RaggedTensor`]: a batch of sequences of different lengths (`torch.nested`), stored packed with offsets;
-//! - [`MaskedTensor`]: data plus a validity mask whose reductions ignore masked-out elements (`torch.masked`);
-//! - [`NamedTensor`]: dimension names, with name-based alignment, broadcasting and reductions (`torch` named tensors).
+//! - [`RaggedTensor`]: a batch of sequences of different lengths, stored packed with offsets;
+//! - [`MaskedTensor`]: data plus a validity mask whose reductions ignore masked-out elements;
+//! - [`NamedTensor`]: dimension names, with name-based alignment, broadcasting and reductions (`the reference library` named tensors).
 
 use crate::dtype::DType;
 use crate::error::{Error, Result};

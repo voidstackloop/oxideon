@@ -46,7 +46,7 @@ impl GrandOmniPentadecaEngineXV {
         let hz = RiemannSiegelZEngine::hardy_z_main_sum(17.8455995)?;
         let sz = SelbergTraceFormulaEngine::new(2, vec![1.5, 2.2])?.selberg_zeta_product(2.0, 3)?;
         let bsd = BirchSwinnertonDyerEngine::bsd_leading_coefficient(1, 3.0, 2.0, 4, 2)?;
-        let iw = IwasawaMainConjectureEngine::new(37, 0, 1, 0)?.class_number_p_valuation(4) as f64;
+        let iw = IwasawaMainConjectureEngine::new(37, 0, 1, 0)?.class_number_p_valuation(4)? as f64;
         let abc_q = AbcSzpiroArakelovEngine::abc_quality(1, 8)?;
         let weyl = HardyLittlewoodCircleEngine::weyl_exponential_sum_modulus(0.0, 2, 10)?;
         let sel_j = SelbergSieveEngine::selberg_j_sum(6)?;

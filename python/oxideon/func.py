@@ -293,7 +293,45 @@ def make_functional(module: Any) -> Tuple[Callable[..., Any], Dict[str, Any]]:
     return _func, params
 
 
+
+def stack_params(models: Any) -> Dict[str, Any]:
+    """Stacks the parameters (and buffers) of several models with identical structure: `{name: tensor [n_models,
+    ...]}`. Use it with `call_stacked` to run an ensemble, or to average / inspect the members' weights."""
+    models = list(models)
+    if not models:
+        raise ValueError("stack_params: needs at least one model")
+    from . import stack
+
+    def named(m: Any) -> Dict[str, Any]:
+        d = dict(m.named_parameters()) if hasattr(m, "named_parameters") else {}
+        if hasattr(m, "named_buffers"):
+            d.update(dict(m.named_buffers()))
+        return d
+
+    tables = [named(m) for m in models]
+    keys = list(tables[0])
+    for i, t in enumerate(tables[1:], 1):
+        if list(t) != keys:
+            raise ValueError(f"stack_params: model {i} has parameters {sorted(set(t) ^ set(keys))} that model 0 does not share")
+        for k in keys:
+            if tuple(t[k].shape) != tuple(tables[0][k].shape):
+                raise ValueError(f"stack_params: '{k}' has shape {tuple(t[k].shape)} in model {i}, {tuple(tables[0][k].shape)} in model 0")
+    return {k: stack([t[k] for t in tables], 0) for k in keys}
+
+
+def call_stacked(model: Any, stacked: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+    """Runs `model` once per member of `stacked` (from `stack_params`), each time with that member's weights, and
+    stacks the outputs along a new dim 0. Gradients flow into the stacked tensors."""
+    from . import stack
+    n = next(iter(stacked.values())).shape[0]
+    outs = [functional_call(model, {k: v[i] for k, v in stacked.items()}, args=args, kwargs=kwargs) for i in range(n)]
+    if isinstance(outs[0], tuple):
+        return tuple(stack([o[j] for o in outs], 0) for j in range(len(outs[0])))
+    return stack(outs, 0)
+
 __all__ = [
+    "stack_params",
+    "call_stacked",
     "vmap",
     "grad",
     "value_and_grad",

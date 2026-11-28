@@ -1,7 +1,7 @@
-//! Reader for PyTorch checkpoints (`torch.save`, `.pt` / `.pth` / `.bin`): a zip archive holding a pickle (`data.pkl`) and
+//! Reader for `.pt` / `.pth` / `.bin` tensor checkpoints: a zip archive holding a pickle (`data.pkl`) and
 //! one raw file per tensor storage. The pickle is interpreted by a small virtual machine that understands only the handful
-//! of globals tensors and state dicts use (`OrderedDict`, `torch._utils._rebuild_tensor_v2`, storage classes, ...); nothing
-//! else is ever called, so loading an untrusted checkpoint cannot execute code (like `torch.load(weights_only=True)`).
+//! of globals tensors and state dicts use (`OrderedDict`, `_rebuild_tensor_v2`, storage classes, ...); nothing
+//! else is ever called, so loading an untrusted checkpoint cannot execute code (a weights-only load).
 //!
 //! Strided and shared-storage tensors are materialized contiguously. Supported dtypes: float64 / float32 / float16 /
 //! bfloat16, int64 / int32, uint8 and bool (int16 / int8 have no counterpart in this library and report an error).
@@ -622,7 +622,7 @@ fn tensor_raw_le_bytes(t: &Tensor) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Pickles one tensor as `torch._utils._rebuild_tensor_v2(storage, offset, shape, strides, requires_grad, hooks)`; the data
+/// Pickles one tensor as `_rebuild_tensor_v2(storage, offset, shape, strides, requires_grad, hooks)`; the data
 /// itself goes into the archive entry `data/{idx}`.
 fn pkl_tensor(pkl: &mut Vec<u8>, t: &Tensor, idx: usize, requires_grad: bool) -> Result<()> {
     let scls = torch_storage_name(t.dtype())?;
@@ -651,7 +651,7 @@ fn pkl_tensor(pkl: &mut Vec<u8>, t: &Tensor, idx: usize, requires_grad: bool) ->
     Ok(())
 }
 
-/// Serializes a named tensor map into a PyTorch-compatible `.pt` ZIP+Pickle archive.
+/// Serializes a named tensor map into a `.pt` ZIP+Pickle archive.
 pub fn serialize_torch_state_dict(tensors: &HashMap<String, Tensor>) -> Result<Vec<u8>> {
     let mut keys: Vec<&String> = tensors.keys().collect();
     keys.sort();
@@ -681,7 +681,7 @@ pub fn serialize_torch_state_dict(tensors: &HashMap<String, Tensor>) -> Result<V
     build_store_zip(&zip_entries)
 }
 
-/// Serializes `tensors` and a TorchScript `forward` into an archive that `torch.jit.load` (and the C++ / mobile runtimes)
+/// Serializes `tensors` and a TorchScript `forward` into a loadable script archive (desktop, C++ and mobile runtimes)
 /// accept: a scripted module `Model` whose floating-point tensors are parameters and every other tensor a buffer.
 ///
 /// `forward_body` is the body of `forward(self, x: Tensor) -> Tensor` in TorchScript syntax, one statement per line
@@ -747,7 +747,7 @@ pub fn serialize_torchscript_module(tensors: &HashMap<String, Tensor>, forward_b
     build_store_zip(&zip_entries)
 }
 
-/// Writes a named tensor map as a PyTorch `.pt` checkpoint file.
+/// Writes a named tensor map as a `.pt` checkpoint file.
 pub fn save_torch_state_dict(
     tensors: &HashMap<String, Tensor>,
     path: impl AsRef<std::path::Path>,
@@ -763,7 +763,7 @@ mod tests {
 
     #[test]
     fn reads_a_real_linear_state_dict() {
-        // written by torch.save(nn.Linear(8, 4).state_dict())
+        // a reference checkpoint: the state dict of an 8 -> 4 linear layer
         let ts = load_torch_tensors_from_bytes(include_bytes!("testdata/torch_linear.pt")).unwrap();
         let names: Vec<&str> = ts.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["weight", "bias"]);

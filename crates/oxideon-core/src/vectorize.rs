@@ -747,8 +747,9 @@ impl KernelSpectralVectorizer {
             return Err(Error::Msg("Dimensions must be strictly positive".into()));
         }
         let std = (2.0 * gamma).sqrt();
-        let mut weights = Vec::with_capacity(in_dim * out_dim);
-        let mut bias = Vec::with_capacity(out_dim);
+        let n_weights = crate::limits::check_elements("in_dim * out_dim", &[in_dim, out_dim])?;
+        let mut weights = crate::layout::try_with_capacity(n_weights)?;
+        let mut bias = crate::layout::try_with_capacity(out_dim)?;
 
         // Deterministic pseudo-random generation using 64-bit LCG
         let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -897,6 +898,57 @@ impl FastMinHashVectorizer {
         let matches = sig_a.iter().zip(sig_b).filter(|&(a, b)| a == b).count();
         (matches as f64) / (sig_a.len() as f64)
     }
+}
+
+const MERSENNE_61: u64 = (1 << 61) - 1;
+
+fn crc32_ieee_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        *slot = c;
+    }
+    table
+}
+
+/// MinHash signature over character n-gram shingles with hash functions `(a_k * crc32(shingle) + b_k) mod (2^61 - 1)`,
+/// the scheme of `oxideon.curate.MinHashLSH` (crc32 is zlib's IEEE polynomial over the shingle's UTF-8 bytes).
+/// `text` must already be whitespace-collapsed. A non-empty text shorter than `ngram` characters is one shingle; an
+/// empty text has none and gets the all-`2^61 - 1` signature.
+pub fn minhash_char_shingles_m61(text: &str, ngram: usize, a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
+    if ngram == 0 {
+        return Err(Error::Msg("ngram must be >= 1".into()));
+    }
+    if a.is_empty() || a.len() != b.len() {
+        return Err(Error::Msg(format!("need equal non-empty a / b, got {} and {}", a.len(), b.len())));
+    }
+    let mut sig = vec![MERSENNE_61; a.len()];
+    if text.is_empty() {
+        return Ok(sig);
+    }
+    let table = crc32_ieee_table();
+    let bytes = text.as_bytes();
+    // byte offset of every char boundary, plus the end
+    let mut cuts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    cuts.push(bytes.len());
+    let n_chars = cuts.len() - 1;
+    let windows = if n_chars < ngram { 1 } else { n_chars - ngram + 1 };
+    let span = ngram.min(n_chars);
+    for w in 0..windows {
+        let piece = &bytes[cuts[w]..cuts[w + span]];
+        let code = !piece.iter().fold(!0u32, |c, &x| table[((c ^ u32::from(x)) & 0xFF) as usize] ^ (c >> 8));
+        let code = u128::from(code);
+        for ((s, &ak), &bk) in sig.iter_mut().zip(a).zip(b) {
+            let v = ((u128::from(ak) * code + u128::from(bk)) % u128::from(MERSENNE_61)) as u64;
+            if v < *s {
+                *s = v;
+            }
+        }
+    }
+    Ok(sig)
 }
 
 /// Native SimHash Vectorizer for cosine similarity approximation and bitwise Hamming indexing (Charikar 2002).
@@ -1275,7 +1327,8 @@ impl FastDiscretizer {
             return Err(Error::Msg("min_val must be strictly less than max_val".into()));
         }
         let step = (max_val - min_val) / (n_bins as f64);
-        let mut bin_edges = Vec::with_capacity(n_bins - 1);
+        crate::limits::check_elements("n_bins", &[n_bins])?;
+        let mut bin_edges = crate::layout::try_with_capacity(n_bins - 1)?;
         for i in 1..n_bins {
             bin_edges.push(min_val + (i as f64) * step);
         }
@@ -1778,8 +1831,9 @@ impl FastDeepSetsVectorizer {
             return Err(Error::Msg("features must be positive".into()));
         }
         let std = 1.0 / (in_features as f64).sqrt();
-        let mut weights = Vec::with_capacity(in_features * out_features);
-        let bias = vec![0.0f64; out_features];
+        let n_weights = crate::limits::check_elements("in_features * out_features", &[in_features, out_features])?;
+        let mut weights = crate::layout::try_with_capacity(n_weights)?;
+        let bias = crate::layout::try_filled(out_features, 0.0f64)?;
 
         let mut state = seed
             .wrapping_mul(6364136223846793005)
@@ -2093,6 +2147,23 @@ mod tests {
         .unwrap();
         let z = rff.transform(&x).unwrap();
         assert_eq!(z.shape(), &[2, 16]);
+    }
+
+    #[test]
+    fn minhash_m61_matches_a_hand_computed_shingle_hash() {
+        // crc32("abc") = 0x352441C2 (zlib); one shingle when the text is shorter than ngram
+        let sig = minhash_char_shingles_m61("abc", 5, &[3, 1 << 60], &[7, 0]).unwrap();
+        let code = 0x3524_41C2u128;
+        assert_eq!(sig[0], ((3 * code + 7) % u128::from(MERSENNE_61)) as u64);
+        assert_eq!(sig[1], (((1u128 << 60) * code) % u128::from(MERSENNE_61)) as u64);
+        assert_eq!(minhash_char_shingles_m61("", 3, &[1], &[0]).unwrap(), vec![MERSENNE_61]);
+        // windows over chars, not bytes: "ğüş" has 3 chars (6 bytes) -> 2 bigram shingles, min over both
+        let two = minhash_char_shingles_m61("ğüş", 2, &[1], &[0]).unwrap();
+        let first = minhash_char_shingles_m61("ğü", 2, &[1], &[0]).unwrap();
+        let second = minhash_char_shingles_m61("üş", 2, &[1], &[0]).unwrap();
+        assert_eq!(two[0], first[0].min(second[0]));
+        assert!(minhash_char_shingles_m61("x", 0, &[1], &[0]).is_err());
+        assert!(minhash_char_shingles_m61("x", 1, &[1, 2], &[0]).is_err());
     }
 
     #[test]

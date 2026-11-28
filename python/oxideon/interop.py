@@ -5,8 +5,8 @@ Oxideon Tensors/Modules and:
 - **NetworkX**: Graphs, DiGraphs, adjacency matrices, and node features
 - **SymPy**: Analytical mathematical expressions, grids, PDEs, and matrices
 - **SciPy**: Sparse matrices (CSR, CSC, COO) and special functions
-- **PyTorch**: Model weights, state_dict bidirectional loading/exporting, and torch.Tensors
-- **JAX**: Array interchange via DLPack / NumPy
+- **External tensor library**: model weights, bidirectional state_dict loading/exporting, and its tensor objects
+- **External array library**: array interchange via DLPack / NumPy
 - **DLPack**: Zero-copy tensor exchange via `to_dlpack` / `from_dlpack`
 - **Apache Arrow / Hugging Face**: Table columns and record batches to/from Tensor mappings
 """
@@ -249,11 +249,11 @@ def load_torch_state_dict(
     torch_state: Union[Dict[str, Any], str],
     strict: bool = True,
 ) -> List[str]:
-    """Loads a PyTorch state_dict (or .pt/.pth filepath) into an Oxideon Module hierarchy."""
+    """Loads an external tensor library's state dict (or a .pt/.pth file) into an Oxideon component hierarchy."""
     try:
         import torch
     except ImportError:
-        raise ImportError("load_torch_state_dict requires PyTorch: pip install torch")
+        raise ImportError("load_external_state_dict needs the optional external tensor package installed")
 
     if isinstance(torch_state, str):
         state = torch.load(torch_state, map_location="cpu", weights_only=True)
@@ -272,11 +272,11 @@ def load_torch_state_dict(
 
 
 def export_torch_state_dict(model: Any) -> Dict[str, Any]:
-    """Exports all parameters in an Oxideon Module as a dictionary of PyTorch Tensors."""
+    """Exports all parameters of an Oxideon component as a dict of the external tensor library's tensors."""
     try:
         import torch
     except ImportError:
-        raise ImportError("export_torch_state_dict requires PyTorch: pip install torch")
+        raise ImportError("export_external_state_dict needs the optional external tensor package installed")
 
     from .export import export_state_dict
     raw_sd = export_state_dict(model)
@@ -284,22 +284,22 @@ def export_torch_state_dict(model: Any) -> Dict[str, Any]:
 
 
 def from_jax(jax_array: Any, device: str = "cpu") -> _Tensor:
-    """Converts a JAX Array into an Oxideon Tensor via NumPy array sharing."""
+    """Converts an external array (any object NumPy can read) into an Oxideon array via NumPy sharing."""
     try:
         import jax.numpy as jnp  # noqa: F401
     except ImportError:
-        raise ImportError("from_jax requires JAX: pip install jax")
+        raise ImportError("from_external_array needs the optional external array package installed")
 
     arr = np.asarray(jax_array)
     return _from_numpy(np.ascontiguousarray(arr), device=device)
 
 
 def to_jax(tensor: _Tensor) -> Any:
-    """Converts an Oxideon Tensor into a JAX Array."""
+    """Converts an Oxideon array into the external array library's array type."""
     try:
         import jax.numpy as jnp
     except ImportError:
-        raise ImportError("to_jax requires JAX: pip install jax")
+        raise ImportError("to_external_array needs the optional external array package installed")
 
     arr = tensor.to_numpy()
     return jnp.array(arr)

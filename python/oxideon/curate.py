@@ -44,6 +44,14 @@ def exact_jaccard(a: str, b: str, ngram: int = 5) -> float:
     return len(set_a & set_b) / len(set_a | set_b)
 
 
+def _native_minhash():
+    try:
+        from .oxideon import _minhash_m61
+    except ImportError:  # extension built before the kernel existed: the Python loop below is used
+        return None
+    return _minhash_m61
+
+
 class MinHashLSH:
     """MinHash signatures with banded LSH for near-duplicate discovery."""
 
@@ -66,6 +74,12 @@ class MinHashLSH:
 
     def signature(self, text: str) -> List[int]:
         """MinHash signature (length ``num_perm``) of a text."""
+        native = _native_minhash()
+        if native is not None:
+            # same shingles and hashes in Rust (u128 arithmetic): the object-dtype loop below took ~50 ms per 2 KB doc
+            if getattr(self, "_ab_lists", None) is None:
+                self._ab_lists = ([int(v) for v in self._a], [int(v) for v in self._b])
+            return list(native(" ".join(str(text).split()), self.ngram, *self._ab_lists))
         sig: Any = np.full(self.num_perm, _MERSENNE_61, dtype=object)
         for shingle in _shingles(text, self.ngram):
             code = zlib.crc32(shingle.encode("utf-8"))

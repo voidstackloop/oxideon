@@ -113,18 +113,25 @@ def ksg_mutual_information(x: Tensor, y: Tensor, k: int = 3) -> float:
     if n <= k:
         raise ValueError(f"Number of samples ({n}) must be > k ({k})")
 
-    dx = np.max(np.abs(x_np[:, None, :] - x_np[None, :, :]), axis=-1)
-    dy = np.max(np.abs(y_np[:, None, :] - y_np[None, :, :]), axis=-1)
-    dz = np.maximum(dx, dy)
-    np.fill_diagonal(dz, np.inf)
-
-    # Distance to k-th nearest neighbor in jointChebyshev metric
-    eps = np.partition(dz, k - 1, axis=1)[:, k - 1]
-    np.fill_diagonal(dx, np.inf)
-    np.fill_diagonal(dy, np.inf)
-
-    nx = np.sum(dx < eps[:, None] - 1e-12, axis=1)
-    ny = np.sum(dy < eps[:, None] - 1e-12, axis=1)
+    k = int(k)
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    nx = np.empty(n, dtype=np.int64)
+    ny = np.empty(n, dtype=np.int64)
+    # Chebyshev distances in row blocks: O(block * n) memory instead of [n, n, d] broadcasts
+    block = max(1, (1 << 21) // max(n * max(x_np.shape[1], y_np.shape[1]), 1))
+    for start in range(0, n, block):
+        rows = np.arange(start, min(start + block, n))
+        dx = np.max(np.abs(x_np[rows, None, :] - x_np[None, :, :]), axis=-1)
+        dy = np.max(np.abs(y_np[rows, None, :] - y_np[None, :, :]), axis=-1)
+        dz = np.maximum(dx, dy)
+        dz[np.arange(len(rows)), rows] = np.inf
+        dx[np.arange(len(rows)), rows] = np.inf
+        dy[np.arange(len(rows)), rows] = np.inf
+        # distance to the k-th nearest neighbour in the joint Chebyshev metric
+        eps = np.partition(dz, k - 1, axis=1)[:, k - 1]
+        nx[rows] = np.sum(dx < eps[:, None] - 1e-12, axis=1)
+        ny[rows] = np.sum(dy < eps[:, None] - 1e-12, axis=1)
 
     avg_psi = np.mean([_digamma(nx_i + 1) + _digamma(ny_i + 1) for nx_i, ny_i in zip(nx, ny)])
     mi = _digamma(k) + _digamma(n) - float(avg_psi)
@@ -133,18 +140,24 @@ def ksg_mutual_information(x: Tensor, y: Tensor, k: int = 3) -> float:
 
 def differential_entropy_gaussian(cov: Tensor) -> float:
     """Computes exact differential entropy of a multivariate Gaussian: 0.5 * log((2*pi*e)^d * det(Sigma))."""
-    sigma = cov.to_numpy()
+    sigma = np.asarray(cov.to_numpy(), dtype=np.float64)
     if sigma.ndim == 1:
         d = len(sigma)
-        logdet = float(np.sum(np.log(np.maximum(sigma, 1e-12))))
+        if np.any(sigma < 0):
+            raise ValueError("variances must be non-negative")
+        if np.any(sigma == 0):
+            return float("-inf")  # a degenerate Gaussian has no density
+        logdet = float(np.sum(np.log(sigma)))
         entropy = 0.5 * d * (1.0 + np.log(2.0 * np.pi)) + 0.5 * logdet
         return float(entropy)
     if sigma.ndim != 2 or sigma.shape[0] != sigma.shape[1]:
         raise ValueError(f"cov must be 1D or square 2D matrix, got shape {sigma.shape}")
     d = sigma.shape[0]
     sign, logdet = np.linalg.slogdet(sigma)
-    if sign <= 0:
-        return 0.0
+    if sign < 0:
+        raise ValueError("cov has a negative determinant, so it is not a covariance matrix")
+    if sign == 0:
+        return float("-inf")  # singular covariance: the entropy is -inf, not 0
     entropy = 0.5 * d * (1.0 + np.log(2.0 * np.pi)) + 0.5 * logdet
     return float(entropy)
 
@@ -165,11 +178,20 @@ def kl_divergence_gaussians(
     if sq.ndim == 1:
         sq = np.diag(sq)
     d = len(mp)
-    sq_inv = np.linalg.pinv(sq)
+    if mq.shape != mp.shape or sp.shape != (d, d) or sq.shape != (d, d):
+        raise ValueError(f"shape mismatch: means {mp.shape} / {mq.shape}, covariances {sp.shape} / {sq.shape}")
+    try:
+        # Cholesky both validates positive definiteness and gives the solves (pinv hid a singular cov_q)
+        lq = np.linalg.cholesky(sq)
+        np.linalg.cholesky(sp)
+    except np.linalg.LinAlgError:
+        raise ValueError("covariances must be symmetric positive definite") from None
     diff = mq - mp
-    tr_term = float(np.trace(sq_inv @ sp))
-    quad_term = float(diff.T @ sq_inv @ diff)
+    a = np.linalg.solve(lq, sp)
+    tr_term = float(np.trace(np.linalg.solve(lq.T, a)))
+    w = np.linalg.solve(lq, diff)
+    quad_term = float(w @ w)
     _, logdet_p = np.linalg.slogdet(sp)
-    _, logdet_q = np.linalg.slogdet(sq)
+    logdet_q = 2.0 * float(np.sum(np.log(np.diag(lq))))
     kl = 0.5 * (tr_term + quad_term - d + float(logdet_q - logdet_p))
     return float(max(0.0, kl))

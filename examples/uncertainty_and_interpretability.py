@@ -46,8 +46,8 @@ def main():
         [0.0, 1.0, 0.0, 0.0],
     ], dtype=np.float32)
 
-    logits_t = ox.from_numpy(logits_np)
-    targets_t = ox.from_numpy(targets_np)
+    logits_t = ox.from_ndarray(logits_np)
+    targets_t = ox.from_ndarray(targets_np)
 
     dirichlet_loss_fn = ox.DirichletLoss(kl_weight=0.05)
     loss = dirichlet_loss_fn(logits_t, targets_t)
@@ -57,7 +57,7 @@ def main():
     alphas = np.maximum(logits_np, 0.0) + 1.0
     strengths = np.sum(alphas, axis=-1)
     expected_probs = alphas / strengths[:, None]
-    b_score = ox.brier_score(ox.from_numpy(expected_probs), targets_t)
+    b_score = ox.brier_score(ox.from_ndarray(expected_probs), targets_t)
     print(f"  Multi-class Brier score (lower is better): {b_score:.4f}")
 
     # -------------------------------------------------------------------------
@@ -86,7 +86,7 @@ def main():
         p2 = np.random.dirichlet([0.5, 0.5, 0.5])
         ensemble_preds[m, 2] = p2
 
-    total_ent, aleatoric, epistemic = ox.decompose_uncertainty(ox.from_numpy(ensemble_preds))
+    total_ent, aleatoric, epistemic = ox.decompose_uncertainty(ox.from_ndarray(ensemble_preds))
     tot_np = total_ent.to_numpy()
     ale_np = aleatoric.to_numpy()
     epi_np = epistemic.to_numpy()
@@ -103,14 +103,14 @@ def main():
     print("\n[Step 3] Concept-Based Interpretability with TCAV...")
     feat_dim = 16
     # Train CAV probe separating concept activations from random background activations
-    concept_activations = ox.from_numpy((np.random.randn(40, feat_dim) + 2.0).astype(np.float32))
-    random_activations = ox.from_numpy((np.random.randn(40, feat_dim) - 2.0).astype(np.float32))
+    concept_activations = ox.from_ndarray((np.random.randn(40, feat_dim) + 2.0).astype(np.float32))
+    random_activations = ox.from_ndarray((np.random.randn(40, feat_dim) - 2.0).astype(np.float32))
 
     tcav = ox.TCAV.train_cav(concept_activations, random_activations)
     print(f"  Trained Concept Activation Vector (CAV) of dimension {feat_dim}")
 
     # Compute directional derivatives for candidate test gradients
-    test_gradients = ox.from_numpy(np.random.randn(25, feat_dim).astype(np.float32) + 0.5)
+    test_gradients = ox.from_ndarray(np.random.randn(25, feat_dim).astype(np.float32) + 0.5)
     tcav_score = tcav.tcav_score(test_gradients)
     print(f"  TCAV Score for human concept: {tcav_score*100:.1f}% positive directional alignment")
 
@@ -119,14 +119,14 @@ def main():
     # -------------------------------------------------------------------------
     print("\n[Step 4] Computing Pairwise Feature Interactions via Integrated Hessians...")
     # Define non-linear interactive model: f(x) = x0*x1 + 0.5*x2^2 + x0*x2
-    def non_linear_system(x: ox.Tensor) -> ox.Tensor:
+    def non_linear_system(x: ox.NdArray) -> ox.NdArray:
         v = x.to_numpy()
         interaction = v[0] * v[1] + 0.5 * (v[2] ** 2) + v[0] * v[2]
-        return ox.from_numpy(np.array([interaction], dtype=np.float32))
+        return ox.from_ndarray(np.array([interaction], dtype=np.float32))
 
     hess_engine = ox.IntegratedHessians(steps=15)
-    x_input = ox.from_numpy(np.array([2.0, 3.0, 1.5], dtype=np.float32))
-    baseline = ox.from_numpy(np.zeros(3, dtype=np.float32))
+    x_input = ox.from_ndarray(np.array([2.0, 3.0, 1.5], dtype=np.float32))
+    baseline = ox.from_ndarray(np.zeros(3, dtype=np.float32))
 
     hessian_matrix = hess_engine.attribute(non_linear_system, x_input, baseline=baseline).to_numpy()
     print("  Integrated Hessians Interaction Matrix [3x3]:")

@@ -10,7 +10,7 @@ use crate::rng;
 use crate::tensor::{Tensor, no_grad};
 
 // ---------------------------------------------------------------------------
-// Linear (`weight: [out_features, in_features]` like PyTorch/safetensors)
+// Linear (`weight: [out_features, in_features]`/safetensors)
 // ---------------------------------------------------------------------------
 #[derive(Clone)]
 pub struct Linear {
@@ -807,7 +807,7 @@ impl Module for GroupNorm {
     }
 }
 
-/// 1D Instance Normalization (`torch.nn.InstanceNorm1d`).
+/// 1D Instance Normalization.
 pub struct InstanceNorm1d(pub GroupNorm);
 
 impl InstanceNorm1d {
@@ -845,7 +845,7 @@ impl Module for InstanceNorm2d {
     }
 }
 
-/// 3D Instance Normalization (`torch.nn.InstanceNorm3d`).
+/// 3D Instance Normalization.
 pub struct InstanceNorm3d(pub GroupNorm);
 
 impl InstanceNorm3d {
@@ -1174,7 +1174,7 @@ impl Module for BatchNorm1d {
         let (mu, var) = if self.training.load(Ordering::Relaxed) {
             // [N, C] reduces over the batch; [N, C, L] over batch and length.
             let reduce: &[isize] = if input.ndim() == 3 { &[0, 2] } else { &[0] };
-            // Torch parity: training needs more than 1 value per channel, and
+            // reference behaviour: training needs more than 1 value per channel, and
             // the running variance tracks the Bessel-corrected (unbiased)
             // batch variance while the output normalizes with the biased one.
             let n: usize = reduce.iter().map(|&a| input.shape()[a as usize]).product();
@@ -1285,7 +1285,7 @@ impl Module for BatchNorm2d {
         }
         let mut batch_centered: Option<Tensor> = None;
         let (mu, var) = if self.training.load(Ordering::Relaxed) {
-            // Torch parity: training needs more than 1 value per channel, and
+            // reference behaviour: training needs more than 1 value per channel, and
             // the running variance tracks the Bessel-corrected batch variance.
             let shape = input.shape();
             let n = shape[0] * shape[2] * shape[3];
@@ -1395,7 +1395,7 @@ pub enum EmbeddingBagMode {
     Max,
 }
 
-/// EmbeddingBag module (`torch.nn.EmbeddingBag`) computing sums, means, or maxes of "bags" of embeddings.
+/// EmbeddingBag module computing sums, means, or maxes of "bags" of embeddings.
 pub struct EmbeddingBag {
     pub weight: Tensor,
     num_embeddings: usize,
@@ -1442,12 +1442,12 @@ impl EmbeddingBag {
                 total
             };
             if start > end {
-                // Decreasing offsets: torch silently computes garbage here,
+                // Decreasing offsets: the reference library silently computes garbage here,
                 // fail closed instead (deliberate divergence).
                 return Err(Error::Msg(format!("invalid offset range [{start}, {end})")));
             }
             if start == end {
-                // Torch parity: empty bags pool to zeros in every mode.
+                // reference behaviour: empty bags pool to zeros in every mode.
                 let z = Tensor::zeros(
                     &[1, self.embedding_dim],
                     self.weight.dtype(),
@@ -1509,7 +1509,7 @@ pub struct Dropout {
 
 impl Dropout {
     pub fn new(p: f32) -> Self {
-        // Clamp into [0, 1] like Dropout2d (torch parity: p == 1.0 zeroes
+        // Clamp into [0, 1] like Dropout2d (reference behaviour: p == 1.0 zeroes
         // everything). NaN is not a probability; keep the loud failure.
         assert!(!p.is_nan(), "dropout probability must not be NaN");
         Self {
@@ -1731,8 +1731,8 @@ mod tests {
 
     #[test]
     fn batchnorm_running_var_uses_unbiased_estimate() -> Result<()> {
-        // torch updates running_var with the Bessel-corrected batch variance
-        // while normalizing with the biased one; all values torch-verified.
+        // the reference library updates running_var with the Bessel-corrected batch variance
+        // while normalizing with the biased one; all values reference-verified.
         let bn = BatchNorm1d::new(2)?;
         let x = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2])?;
         let y = bn.forward(&x)?.to_vec::<f32>()?;
@@ -1790,14 +1790,14 @@ mod tests {
 
     #[test]
     fn batchnorm_training_rejects_single_value_per_channel() -> Result<()> {
-        // torch raises ("Expected more than 1 value per channel when training")
+        // the reference library raises ("Expected more than 1 value per channel when training")
         let bn = BatchNorm1d::new(2)?;
         let x = Tensor::from_slice(&[1.0f32, 2.0], &[1, 2])?;
         assert!(bn.forward(&x).is_err());
         let bn2 = BatchNorm2d::new(1)?;
         let x2 = Tensor::from_slice(&[1.0f32], &[1, 1, 1, 1])?;
         assert!(bn2.forward(&x2).is_err());
-        // N = 1 with L = 2 still has 2 values per channel: fine (torch-verified)
+        // N = 1 with L = 2 still has 2 values per channel: fine (reference-verified)
         let ok = Tensor::from_slice(&[1.0f32, 3.0, 2.0, 4.0], &[1, 2, 2])?;
         bn.forward(&ok)?;
         assert_close_f32(
@@ -1812,7 +1812,7 @@ mod tests {
     #[test]
     fn batchnorm1d_eval_broadcasts_running_stats_per_channel() -> Result<()> {
         // eval mode must align running stats per channel on 3-D input too
-        // (values torch-verified with running_mean = [1, 2], running_var = [4, 9]).
+        // (values reference-verified with running_mean = [1, 2], running_var = [4, 9]).
         let bn = BatchNorm1d::new(2)?;
         bn.running_mean
             .assign(&Tensor::from_slice(&[1.0f32, 2.0], &[1, 2])?)?;
@@ -1836,7 +1836,7 @@ mod tests {
             "bn1d eval 3d",
         );
         // non-default affine locks per-channel alignment of weight/bias too
-        // (torch-verified with weight = [2, 0.5], bias = [1, -1]).
+        // (reference-verified with weight = [2, 0.5], bias = [1, -1]).
         bn.weight
             .assign(&Tensor::from_slice(&[2.0f32, 0.5], &[1, 2])?)?;
         bn.bias
@@ -1856,7 +1856,7 @@ mod tests {
 
     #[test]
     fn batchnorm_rejects_wrong_rank() -> Result<()> {
-        // torch's BatchNorm1d/2d only accept their documented ranks
+        // the reference library's BatchNorm1d/2d only accept their documented ranks
         let bn = BatchNorm1d::new(2)?;
         let bad4 = Tensor::from_slice(&[1.0f32; 8], &[1, 2, 2, 2])?;
         assert!(bn.forward(&bad4).is_err());
@@ -1871,8 +1871,8 @@ mod tests {
     }
 
     #[test]
-    fn layernorm_groupnorm_rmsnorm_match_torch() -> Result<()> {
-        // all forward values torch-verified, including the all-zero row (eps path)
+    fn layernorm_groupnorm_rmsnorm_match_reference() -> Result<()> {
+        // all forward values reference-verified, including the all-zero row (eps path)
         let ln = LayerNorm::new(3, 1e-5)?;
         let xl = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 0.0, 0.0, 0.0], &[2, 3])?;
         let yl = ln.forward(&xl)?.to_vec::<f32>()?;
@@ -1953,7 +1953,7 @@ mod tests {
 
     #[test]
     fn embedding_bag_empty_bags_are_zeros() -> Result<()> {
-        // torch pools empty bags to zeros in every mode (torch-verified).
+        // the reference library pools empty bags to zeros in every mode (reference-verified).
         for (mode, want) in [
             (
                 EmbeddingBagMode::Sum,
@@ -1975,7 +1975,7 @@ mod tests {
             assert_close_f32(&y, &want, 1e-6, "ebag empty");
         }
         // 2-D forward reduces each row-bag; decreasing offsets fail closed
-        // (torch silently computes garbage there: deliberate divergence).
+        // (the reference library silently computes garbage there: deliberate divergence).
         let eb = EmbeddingBag::new(4, 3, EmbeddingBagMode::Sum)?;
         eb.weight.assign(&hand_embedding()?.weight)?;
         let idx2 = Tensor::from_slice(&[0i64, 1, 2, 3], &[2, 2])?;

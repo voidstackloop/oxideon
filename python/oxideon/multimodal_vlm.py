@@ -40,6 +40,10 @@ class PerceiverResampler(Module):
         num_layers: int = 2,
     ):
         super().__init__()
+        if num_heads < 1 or text_dim % num_heads != 0:
+            raise ValueError(f"text_dim ({text_dim}) must be divisible by num_heads ({num_heads})")  # was a reshape error
+        if num_latents < 1:
+            raise ValueError(f"num_latents must be >= 1, got {num_latents}")
         self.num_latents = num_latents
         self.text_dim = text_dim
         self.num_heads = num_heads
@@ -96,6 +100,8 @@ class VisionLanguageConnector(Module):
         num_latents: int = 32,
     ):
         super().__init__()
+        if mode not in ("mlp", "resampler"):
+            raise ValueError(f"mode must be 'mlp' or 'resampler', got {mode!r}")  # a typo silently built the MLP
         self.mode = mode
         if mode == "resampler":
             self.projector = PerceiverResampler(visual_dim=visual_dim, text_dim=text_dim, num_latents=num_latents)

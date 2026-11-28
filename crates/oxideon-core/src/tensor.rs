@@ -125,6 +125,12 @@ pub fn set_grad_enabled(enabled: bool) -> GradModeGuard {
     GradModeGuard { prev }
 }
 
+/// Sets autograd graph recording on the current thread without a guard and returns the previous state (for callers
+/// such as the Python `no_grad` context manager that restore it themselves).
+pub fn set_grad_mode(enabled: bool) -> bool {
+    GRAD_ENABLED.with(|g| g.replace(enabled))
+}
+
 pub struct GradModeGuard {
     prev: bool,
 }
@@ -736,7 +742,7 @@ impl Tensor {
     }
 
     /// Overwrites this leaf tensor's values in-place from `src` (used by optimizers).
-    /// Like `torch.Tensor.copy_`, the source is cast to this tensor's dtype and
+    /// Like `copy_`, the source is cast to this tensor's dtype and
     /// device; the destination is never retargeted.
     pub fn assign(&self, src: &Tensor) -> Result<()> {
         if self.shape() != src.shape() {
@@ -807,8 +813,8 @@ impl Tensor {
 
     /// Element-wise approximate equality (`|a - b| <= atol + rtol * |b|`).
     pub fn allclose(&self, other: &Self, rtol: f64, atol: f64) -> Result<bool> {
-        // Torch parity: singleton dims broadcast (incompatible shapes error,
-        // like torch raises), and exact equality short-circuits so same-signed
+        // reference behaviour: singleton dims broadcast (incompatible shapes error,
+        // raises), and exact equality short-circuits so same-signed
         // inf is close while NaN never is (`equal_nan=false`).
         let out_shape = broadcast_shapes("allclose", self.shape(), other.shape())?;
         let la = self.layout().broadcast_to(&out_shape)?;
@@ -853,7 +859,7 @@ impl Tensor {
         self.backward_impl(grad_output, create_graph, false)
     }
 
-    /// `backward()` that frees the graph as it goes (PyTorch's default, `retain_graph=False`): each op's inputs and saved
+    /// `backward` that frees the graph as it goes (the reference library's default, `retain_graph=False`): each op's inputs and saved
     /// tensors are dropped right after its gradient is computed, so activations do not outlive the step (or wait for every
     /// Python reference to the loss to go away). A second backward through the same graph then errors.
     pub fn backward_release(&self, grad_output: &Tensor) -> Result<()> {
@@ -1094,7 +1100,7 @@ pub fn grad(
         }
     }
 
-    // Clone (not remove): the same input may be requested twice, and like torch
+    // Clone (not remove): the same input may be requested twice, and
     // every entry must come back populated.
     Ok(inputs
         .iter()

@@ -49,12 +49,12 @@ def _process_file(path):
     for r, wav in zip(t, wavs):
         m = ann[r["id"]]
         frames = int(m["frames"])
-        mag = spec_fn(ox.from_numpy(wav)).to_numpy()  # [freq, frames]
+        mag = spec_fn(ox.from_ndarray(wav)).to_numpy()  # [freq, frames]
         mel = np.log(np.maximum(fb @ mag, 1e-5)).T.astype(np.float32)
         if abs(mel.shape[0] - frames) > 2:
             continue
         mel = np.concatenate([mel, np.repeat(mel[-1:], max(0, frames - mel.shape[0]), 0)])[:frames]
-        f0, conf = (x.to_numpy() for x in ox.audio.pitch_track(ox.from_numpy(wav), sample_rate=SR, hop=HOP, fmin=60.0, fmax=450.0))
+        f0, conf = (x.to_numpy() for x in ox.audio.pitch_track(ox.from_ndarray(wav), sample_rate=SR, hop=HOP, fmin=60.0, fmax=450.0))
         f0 = np.concatenate([f0, np.repeat(f0[-1:], max(0, frames - len(f0)))])[:frames]
         conf = np.concatenate([conf, np.zeros(max(0, frames - len(conf)), np.float32)])[:frames]
         d = np.asarray(m["durations"], np.int16)

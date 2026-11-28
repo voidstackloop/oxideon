@@ -3,9 +3,14 @@
 //! Includes Zero-Knowledge Machine Learning ([`zkml`]) for verifiable inference proofs,
 //! arithmetic circuits over finite fields, and cryptographic commitments.
 //!
-//! # Security warning: educational and research use only
+//! # Production cryptography lives in [`secure`]
 //!
-//! Nothing in this module is a vetted cryptographic implementation. Do not use it to protect real data.
+//! [`secure`] (cargo features `secure-crypto` and `fhe`) wraps vetted crates: ML-KEM, Feldman VSS, Groth16
+//! proofs of model inference, and TFHE. [`dwork_renyi_differential_privacy`] is a production RDP accountant.
+//!
+//! # Security warning: everything else here is educational and research code
+//!
+//! The modules listed below are not vetted cryptographic implementations. Do not use them to protect real data.
 //!
 //! - [`fhe`]: `keygen` and `encrypt` are fully deterministic (fixed-pattern secret key, public polynomial,
 //!   ephemeral key and noise), so every key pair is identical and anyone can recompute the secret key.
@@ -19,6 +24,9 @@
 //!   R1CS helpers (opening quotient, folding, witness check). They contain no commitments, group operations
 //!   or pairings, so they are not the schemes their names suggest.
 //! - The crate RNG (`crate::rng`) is SplitMix64, which is explicitly not cryptographically secure.
+
+#[cfg(any(feature = "secure-crypto", feature = "fhe"))]
+pub mod secure;
 
 pub mod fhe;
 pub mod r1cs_qap;

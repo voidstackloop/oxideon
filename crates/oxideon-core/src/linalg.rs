@@ -6,6 +6,146 @@ use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::{Tensor, no_grad};
 
+/// One-sided (Hestenes) Jacobi SVD of a row-major `[m, n]` matrix with `m >= n`. Returns `(u [m, n], s [n],
+/// v [n, n])` row-major with singular values descending; every singular value has full relative accuracy. Columns
+/// of `u` for exactly zero singular values complete an orthonormal basis. NaN input gives NaN singular values.
+pub(crate) fn one_sided_jacobi_svd(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut cols: Vec<Vec<f64>> = (0..n).map(|j| (0..m).map(|i| a[i * n + j]).collect()).collect();
+    let mut vcols: Vec<Vec<f64>> = (0..n)
+        .map(|j| {
+            let mut e = vec![0.0; n];
+            e[j] = 1.0;
+            e
+        })
+        .collect();
+    if a.iter().any(|x| x.is_nan()) {
+        let u = vec![f64::NAN; m * n];
+        return (u, vec![f64::NAN; n], vec![f64::NAN; n * n]);
+    }
+    let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f64>();
+    for _sweep in 0..80 {
+        let mut rotated = false;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let alpha = dot(&cols[i], &cols[i]);
+                let beta = dot(&cols[j], &cols[j]);
+                let gamma = dot(&cols[i], &cols[j]);
+                if gamma == 0.0 || gamma.abs() <= f64::EPSILON * (alpha * beta).sqrt() {
+                    continue;
+                }
+                rotated = true;
+                let zeta = (beta - alpha) / (2.0 * gamma);
+                let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let sn = c * t;
+                let (ci, cj) = {
+                    let (lo, hi) = cols.split_at_mut(j);
+                    (&mut lo[i], &mut hi[0])
+                };
+                for (x, y) in ci.iter_mut().zip(cj.iter_mut()) {
+                    let (p, q) = (*x, *y);
+                    *x = c * p - sn * q;
+                    *y = sn * p + c * q;
+                }
+                let (vi, vj) = {
+                    let (lo, hi) = vcols.split_at_mut(j);
+                    (&mut lo[i], &mut hi[0])
+                };
+                for (x, y) in vi.iter_mut().zip(vj.iter_mut()) {
+                    let (p, q) = (*x, *y);
+                    *x = c * p - sn * q;
+                    *y = sn * p + c * q;
+                }
+            }
+        }
+        if !rotated {
+            break;
+        }
+    }
+    let norms: Vec<f64> = cols.iter().map(|c| dot(c, c).sqrt()).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&p, &q| norms[q].total_cmp(&norms[p]));
+    let mut u = vec![0.0f64; m * n];
+    let mut s = vec![0.0f64; n];
+    let mut v = vec![0.0f64; n * n];
+    let mut ucols: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for (dst, &src) in order.iter().enumerate() {
+        s[dst] = norms[src];
+        for r in 0..n {
+            v[r * n + dst] = vcols[src][r];
+        }
+        if norms[src] > 0.0 {
+            ucols.push(cols[src].iter().map(|x| x / norms[src]).collect());
+        } else {
+            ucols.push(Vec::new()); // filled below
+        }
+    }
+    // complete the basis for zero singular values (Gram-Schmidt over the unit vectors)
+    let mut e = 0usize;
+    for dst in 0..n {
+        if !ucols[dst].is_empty() {
+            continue;
+        }
+        while e < m {
+            let mut cand = vec![0.0f64; m];
+            cand[e] = 1.0;
+            e += 1;
+            for _ in 0..2 {
+                for other in ucols.iter().filter(|c| !c.is_empty()) {
+                    let p = dot(&cand, other);
+                    cand.iter_mut().zip(other).for_each(|(x, o)| *x -= p * o);
+                }
+            }
+            let nrm = dot(&cand, &cand).sqrt();
+            if nrm > 1e-8 {
+                ucols[dst] = cand.iter().map(|x| x / nrm).collect();
+                break;
+            }
+        }
+    }
+    for (c, col) in ucols.iter().enumerate() {
+        for r in 0..m {
+            u[r * n + c] = col[r];
+        }
+    }
+    (u, s, v)
+}
+
+#[cfg(test)]
+mod jacobi_svd_tests {
+    use super::one_sided_jacobi_svd;
+
+    #[test]
+    fn rank_deficient_values_and_orthonormal_factors() {
+        // rank-2 4x3 matrix: the third singular value must be ~1e-16, not ~1e-8
+        let x = [1.0, 2.0, 0.5, -1.0, 0.3, 4.0, 2.0, -0.7];
+        let y = [0.4, -1.1, 2.0, 1.5, 0.2, -0.3];
+        let mut a = vec![0.0f64; 12];
+        for i in 0..4 {
+            for j in 0..3 {
+                a[i * 3 + j] = x[2 * i] * y[j] + x[2 * i + 1] * y[3 + j];
+            }
+        }
+        let (u, s, v) = one_sided_jacobi_svd(&a, 4, 3);
+        assert!(s[0] >= s[1] && s[1] >= s[2]);
+        assert!(s[2] < 1e-14 * s[0], "{s:?}");
+        for p in 0..3 {
+            for q in 0..3 {
+                let uu: f64 = (0..4).map(|r| u[r * 3 + p] * u[r * 3 + q]).sum();
+                let vv: f64 = (0..3).map(|r| v[r * 3 + p] * v[r * 3 + q]).sum();
+                let want = if p == q { 1.0 } else { 0.0 };
+                assert!((uu - want).abs() < 1e-12 && (vv - want).abs() < 1e-12, "{p} {q} {uu} {vv}");
+            }
+        }
+        for i in 0..4 {
+            for j in 0..3 {
+                let rec: f64 = (0..3).map(|c| u[i * 3 + c] * s[c] * v[j * 3 + c]).sum();
+                assert!((rec - a[i * 3 + j]).abs() < 1e-12);
+            }
+        }
+    }
+}
+
 impl Tensor {
     /// $L_p$ vector/tensor norm along `axes` (Frobenius norm when $p = 2$).
     pub fn norm_p(&self, p: f64, axes: &[isize], keepdim: bool) -> Result<Tensor> {
@@ -13,7 +153,7 @@ impl Tensor {
             return Err(Error::Msg("norm_p: p must not be NaN".into()));
         }
         if p == 0.0 {
-            // Zero-"norm": count of nonzero elements (torch parity).
+            // Zero-"norm": count of nonzero elements (reference behaviour).
             let zero = self.zeros_like()?;
             return self
                 .abs()?
@@ -37,13 +177,13 @@ impl Tensor {
         }
         if p == 2.0 {
             // No epsilon floor: the norm of a zero vector is exactly 0
-            // (like torch; the gradient there is NaN, also like torch).
+            // (; the gradient there is NaN, also).
             self.square()?.sum_axes(axes, keepdim)?.sqrt()
         } else if p == 1.0 {
             self.abs()?.sum_axes(axes, keepdim)
         } else if p.is_infinite() && p > 0.0 {
             if axes.len() == 1 {
-                self.abs()?.amax(&[axes[0]], keepdim) // ties share the gradient, like torch
+                self.abs()?.amax(&[axes[0]], keepdim) // ties share the gradient
             } else {
                 Err(Error::Msg(
                     "inf-norm currently supports a single axis".into(),
@@ -646,7 +786,7 @@ impl Tensor {
     ///
     /// All three outputs are differentiable: $\nabla_A S = U \operatorname{diag}(\nabla S) V^T$, and `U` / `Vt` use the
     /// standard (Townsend 2016) backward, valid for distinct nonzero singular values.
-    /// NaN entries propagate into the outputs (PyTorch raises on non-finite input instead).
+    /// NaN entries propagate into the outputs (the reference library raises on non-finite input instead).
     pub fn svd(&self) -> Result<(Tensor, Tensor, Tensor)> {
         if self.ndim() > 2 {
             let mut v = self.batched_mats(|m| {
@@ -665,36 +805,12 @@ impl Tensor {
         let a_f64 = self.to_dtype(crate::dtype::DType::F64)?.detach();
 
         let (u_f64, s_vec, vt_f64) = if m >= n {
-            // A^T A = V S^2 V^T
-            let ata = a_f64.t()?.matmul(&a_f64)?;
-            let (evals, v_asc) = jacobi_eigh(&ata.to_vec::<f64>()?, n);
-            let mut s = Vec::with_capacity(k);
-            let mut v_cols = vec![0.0f64; n * k];
-            for col in 0..k {
-                let src_col = n - 1 - col;
-                // Clamp only small negative roundoff: NaN must propagate,
-                // not be silenced to 0 by `f64::max`.
-                let eval = evals[src_col];
-                let sigma = if eval.is_nan() {
-                    f64::NAN
-                } else {
-                    eval.max(0.0).sqrt()
-                };
-                s.push(sigma);
-                for r in 0..n {
-                    v_cols[r * k + col] = v_asc[r * n + src_col];
-                }
-            }
-            let v_mat = Tensor::from_slice_on(&v_cols, &[n, k], &self.device())?;
-            let av = a_f64.matmul(&v_mat)?.to_vec::<f64>()?;
-            let mut u_data = vec![0.0f64; m * k];
-            for col in 0..k {
-                let inv_s = if s[col] > 1e-12 { 1.0 / s[col] } else { 0.0 };
-                for r in 0..m {
-                    u_data[r * k + col] = av[r * k + col] * inv_s;
-                }
-            }
+            // One-sided Jacobi on A itself. The previous route through eig(A^T A) squared the condition number:
+            // singular values below about sqrt(eps) * s_max came out near 1e-8 instead of 1e-16 (so matrix_rank
+            // over-counted and pinv inverted noise), and U columns for s < 1e-12 were left as zeros.
+            let (u_data, s, v_data) = one_sided_jacobi_svd(&a_f64.to_vec::<f64>()?, m, n);
             let u_mat = Tensor::from_slice_on(&u_data, &[m, k], &self.device())?;
+            let v_mat = Tensor::from_slice_on(&v_data, &[n, k], &self.device())?;
             (u_mat, s, v_mat.t()?)
         } else {
             // Transposed case: m < n
@@ -716,7 +832,7 @@ impl Tensor {
             for j in 0..k {
                 let d = s_vec[j] * s_vec[j] - s_vec[i] * s_vec[i];
                 if i != j {
-                    // repeated singular values give inf here, so the U / Vt gradient becomes NaN (as in PyTorch)
+                    // repeated singular values give inf here, so the U / Vt gradient becomes NaN
                     // instead of a silently wrong finite value
                     f_mat[i * k + j] = 1.0 / d;
                 }
@@ -778,9 +894,9 @@ impl Tensor {
         Ok((u_tensor, s_tensor, vt_tensor))
     }
 
-    /// Moore-Penrose pseudoinverse `A^+` (`torch.linalg.pinv`) via SVD with relative cutoff `rcond`,
+    /// Moore-Penrose pseudoinverse `A^+` via SVD with relative cutoff `rcond`,
     /// equipped with the exact Golub-Pereyra analytical backward pass.
-    /// NaN entries propagate into the outputs (PyTorch raises on non-finite input instead).
+    /// NaN entries propagate into the outputs (the reference library raises on non-finite input instead).
     pub fn pinv(&self, rcond: f64) -> Result<Tensor> {
         if self.ndim() > 2 {
             return Ok(self.batched_mats(|m| Ok(vec![m.pinv(rcond)?]))?.remove(0));
@@ -837,7 +953,7 @@ impl Tensor {
         ))
     }
 
-    /// Differentiable minimum-norm least squares solver `min_X ||A X - B||_F` (`torch.linalg.lstsq`).
+    /// Differentiable minimum-norm least squares solver `min_X ||A X - B||_F`.
     /// Supports both 1D (`[m]`) and 2D (`[m, k]`) right-hand sides `b`.
     pub fn lstsq(&self, b: &Tensor, rcond: f64) -> Result<Tensor> {
         let a_pinv = self.pinv(rcond)?;
@@ -848,7 +964,7 @@ impl Tensor {
         }
     }
 
-    /// Differentiable matrix exponential `exp(A)` (`torch.linalg.matrix_exp`) via
+    /// Differentiable matrix exponential `exp(A)` via
     /// scaling-and-squaring with a 10th-order Taylor approximation.
     pub fn matrix_exp(&self) -> Result<Tensor> {
         if self.ndim() > 2 {
@@ -882,7 +998,7 @@ impl Tensor {
         Ok(result)
     }
 
-    /// Differentiable integer matrix power `A^p` (`torch.linalg.matrix_power`).
+    /// Differentiable integer matrix power `A^p`.
     /// Supports `p == 0` (`I`), `p > 0` (binary exponentiation), and `p < 0` (`(A^-1)^|p|`).
     pub fn matrix_power(&self, p: isize) -> Result<Tensor> {
         if self.ndim() > 2 {
@@ -915,7 +1031,7 @@ impl Tensor {
         acc.ok_or_else(|| Error::Msg("matrix_power failed".into()))
     }
 
-    /// 2-norm condition number `sigma_max / sigma_min` (`torch.linalg.cond`).
+    /// 2-norm condition number `sigma_max / sigma_min`.
     pub fn cond(&self) -> Result<Tensor> {
         let (_u, s, _vt) = self.svd()?;
         let k = s.shape()[0];
@@ -929,7 +1045,7 @@ impl Tensor {
         s_max.div(&s_min)
     }
 
-    /// Numerical rank of a 2D matrix counting singular values strictly above `tol` (`torch.linalg.matrix_rank`).
+    /// Numerical rank of a 2D matrix counting singular values strictly above `tol`.
     pub fn matrix_rank(&self, tol: f64) -> Result<usize> {
         let (_u, s, _vt) = self.svd()?;
         let s_vals = s.to_vec::<f64>()?;
@@ -938,7 +1054,7 @@ impl Tensor {
         Ok(s_vals.iter().filter(|&&v| v > threshold).count())
     }
 
-    /// Differentiable Kronecker product of two tensors (`torch.kron`).
+    /// Differentiable Kronecker product of two tensors.
     pub fn kron(&self, other: &Tensor) -> Result<Tensor> {
         let max_ndim = self.ndim().max(other.ndim());
         let a = if self.ndim() < max_ndim {
@@ -974,7 +1090,7 @@ impl Tensor {
         prod.reshape(&out_shape)
     }
 
-    /// Differentiable Cholesky linear solver (`torch.cholesky_solve`):
+    /// Differentiable Cholesky linear solver:
     /// solves $A X = B$ (`self` = $B$) given Cholesky factor $L$ ($A = L L^T$, `upper = false`)
     /// or $U$ ($A = U^T U$, `upper = true`) via two chained differentiable triangular solves.
     pub fn cholesky_solve(&self, factor: &Tensor, upper: bool) -> Result<Tensor> {
@@ -1088,7 +1204,7 @@ impl Tensor {
         }
     }
 
-    /// Differentiable sample covariance matrix of a 1D or 2D `[variables, observations]` tensor (`torch.cov`).
+    /// Differentiable sample covariance matrix of a 1D or 2D `[variables, observations]` tensor.
     pub fn cov(&self, correction: usize) -> Result<Tensor> {
         let x = if self.ndim() == 1 {
             self.unsqueeze(0)?
@@ -1112,7 +1228,7 @@ impl Tensor {
         centered.matmul(&centered.t()?)?.div_scalar(denom)
     }
 
-    /// Differentiable Pearson product-moment correlation coefficient matrix (`torch.corrcoef`).
+    /// Differentiable Pearson product-moment correlation coefficient matrix.
     pub fn corrcoef(&self) -> Result<Tensor> {
         let c = self.cov(1)?;
         let diag = c.diagonal(0, 0, 1)?.clamp(1e-12, f64::INFINITY)?.sqrt()?;
@@ -1384,7 +1500,7 @@ mod tests {
             .item::<f64>()
             .unwrap();
         assert_eq!(linf, 4.0);
-        // the norm of a zero vector is exactly 0 (like torch)
+        // the norm of a zero vector is exactly 0
         let z = Tensor::from_slice(&[0.0, 0.0], &[2]).unwrap();
         assert_eq!(
             z.norm_p(2.0, &[0], false).unwrap().item::<f64>().unwrap(),
@@ -1399,7 +1515,7 @@ mod tests {
         let b = Tensor::from_slice(&[3.0, 4.0], &[1, 2]).unwrap();
         let d = a.cdist(&b).unwrap().to_vec::<f64>().unwrap();
         assert_close(&d, &[5.0], 1e-9, "3-4-5");
-        // identical points have exact distance 0.0 (matching torch.cdist)
+        // identical points have exact distance 0.0 (matching cdist)
         let d0 = a.cdist(&a).unwrap().to_vec::<f64>().unwrap();
         assert_eq!(d0[0], 0.0, "identical points: {}", d0[0]);
     }
@@ -1479,7 +1595,7 @@ mod tests {
         let (s2, ld2) = f.slogdet().unwrap();
         assert_eq!(s2.item::<f64>().unwrap(), -1.0);
         assert!(ld2.item::<f64>().unwrap().abs() <= 1e-12);
-        // singular -> (0, -inf) and det 0, like torch
+        // singular -> (0, -inf) and det 0
         let s = Tensor::from_slice(&[1.0, 2.0, 2.0, 4.0], &[2, 2]).unwrap();
         let (s0, ld0) = s.slogdet().unwrap();
         assert_eq!(s0.item::<f64>().unwrap(), 0.0);
@@ -1752,8 +1868,8 @@ mod tests {
     }
 
     #[test]
-    fn advanced_linalg_values_match_torch() {
-        // pinv + lstsq on a 3x2 full-rank factor (torch float64, rcond=1e-7)
+    fn advanced_linalg_values_match_reference() {
+        // pinv + lstsq on a 3x2 full-rank factor (the reference library float64, rcond=1e-7)
         let a = Tensor::from_slice(&[2.0, 1.0, 0.5, 3.0, -1.0, 1.5], &[3, 2]).unwrap();
         assert_close(
             &a.pinv(1e-7).unwrap().to_vec::<f64>().unwrap(),
@@ -1775,7 +1891,7 @@ mod tests {
             1e-9,
             "lstsq1",
         );
-        // rank-deficient pinv respects rcond (torch-verified)
+        // rank-deficient pinv respects rcond (reference-verified)
         let rd =
             Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], &[3, 3]).unwrap();
         assert_close(
@@ -1794,7 +1910,7 @@ mod tests {
             1e-9,
             "pinv-def",
         );
-        // matrix_exp: 10th-order Taylor + scaling/squaring (torch-verified)
+        // matrix_exp: 10th-order Taylor + scaling/squaring (reference-verified)
         let s = Tensor::from_slice(&[0.2, 0.1, -0.1, 0.3], &[2, 2]).unwrap();
         assert_close(
             &s.matrix_exp().unwrap().to_vec::<f64>().unwrap(),
@@ -1838,7 +1954,7 @@ mod tests {
             1e-9,
             "exp-big",
         );
-        // matrix_power incl. p=0 identity (torch-verified)
+        // matrix_power incl. p=0 identity (reference-verified)
         assert_close(
             &s.matrix_power(0).unwrap().to_vec::<f64>().unwrap(),
             &[1.0, 0.0, 0.0, 1.0],
@@ -1851,13 +1967,13 @@ mod tests {
             1e-12,
             "pow3",
         );
-        // cond + rank (explicit tol; torch's *default* tol scales by eps while
+        // cond + rank (explicit tol; the reference library's *default* tol scales by eps while
         // oxideon's tol<=0 fallback scales by 1e-6: deliberate, documented)
         assert!((a.cond().unwrap().item::<f64>().unwrap() - 1.6457563846065935).abs() <= 1e-9);
         assert!((s.cond().unwrap().item::<f64>().unwrap() - 1.4560832005096074).abs() <= 1e-9);
         assert_eq!(rd.matrix_rank(1e-6).unwrap(), 2);
         assert_eq!(a.matrix_rank(1e-6).unwrap(), 2);
-        // kron 1D + 2D (torch-verified)
+        // kron 1D + 2D (reference-verified)
         let k1 = Tensor::from_slice(&[1.0, 2.0], &[2]).unwrap();
         let k2 = Tensor::from_slice(&[3.0, 4.0, 5.0], &[3]).unwrap();
         assert_close(
@@ -1875,7 +1991,7 @@ mod tests {
             1e-12,
             "kron2",
         );
-        // cdist general case (torch-verified)
+        // cdist general case (reference-verified)
         let c1 = Tensor::from_slice(
             &[
                 0.12270123916331216,
@@ -1942,7 +2058,7 @@ mod tests {
             1e-9,
             "cdist",
         );
-        // slogdet/det with negative determinant (torch-verified)
+        // slogdet/det with negative determinant (reference-verified)
         let n = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
         let (sign, logdet) = n.slogdet().unwrap();
         assert_eq!(sign.item::<f64>().unwrap(), -1.0);

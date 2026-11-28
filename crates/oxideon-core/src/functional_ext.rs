@@ -46,7 +46,7 @@ where
     Ok((g, y.detach()))
 }
 
-/// Applies `f` to every slice along `axis` 0 of `x` and stacks the results (`torch.vmap` by looping).
+/// Applies `f` to every slice along `axis` 0 of `x` and stacks the results.
 pub fn vmap<F>(f: F, x: &Tensor) -> Result<Tensor>
 where
     F: Fn(&Tensor) -> Result<Tensor>,

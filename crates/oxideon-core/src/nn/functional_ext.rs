@@ -1,4 +1,4 @@
-//! Functional building blocks that `torch.nn.functional` offers and the layer set lacked:
+//! Functional building blocks that `functional` offers and the layer set lacked:
 //! [`scaled_dot_product_attention`], functional normalizations (`layer_norm`, `group_norm`, `instance_norm`,
 //! `batch_norm`, `local_response_norm`), padding with reflect / replicate / circular modes, [`interpolate`] with
 //! nearest / linear / bicubic / area resampling, `channel_shuffle` and `unflatten`, with module wrappers
@@ -14,7 +14,7 @@ use crate::tensor::{Tensor, no_grad};
 // ---------------------------------------------------------------------------------------------------------------
 
 /// `softmax(q k^T * scale + mask) v` over `[..., L, E]`, `[..., S, E]`, `[..., S, Ev]` tensors
-/// (`torch.nn.functional.scaled_dot_product_attention` without dropout).
+/// (`scaled_dot_product_attention` without dropout).
 ///
 /// `attn_mask` is either a boolean tensor (`true` = may attend) or an additive float mask, broadcastable to
 /// `[..., L, S]`. `is_causal` applies a lower-triangular mask aligned at the top-left. `scale` defaults to
@@ -168,7 +168,7 @@ fn affine(x: Tensor, weight: Option<&Tensor>, bias: Option<&Tensor>, shape: &[us
     Ok(y)
 }
 
-/// Layer normalization over the trailing `normalized_shape` dimensions (`torch.nn.functional.layer_norm`).
+/// Layer normalization over the trailing `normalized_shape` dimensions.
 pub fn layer_norm(
     x: &Tensor,
     normalized_shape: &[usize],
@@ -315,7 +315,7 @@ fn layer_norm_last_f32(x: &Tensor, weight: Option<&Tensor>, bias: Option<&Tensor
     })))
 }
 
-/// Group normalization of `[N, C, ...]` (`torch.nn.functional.group_norm`).
+/// Group normalization of `[N, C, ...]`.
 pub fn group_norm(
     x: &Tensor,
     groups: usize,
@@ -348,7 +348,7 @@ pub fn instance_norm(x: &Tensor, weight: Option<&Tensor>, bias: Option<&Tensor>,
 }
 
 /// Batch normalization of `[N, C, ...]`. In training mode the batch statistics are used and the running
-/// statistics are updated in place with `momentum` (unbiased variance, like PyTorch); otherwise the running
+/// statistics are updated in place with `momentum` (unbiased variance); otherwise the running
 /// statistics are used.
 #[allow(clippy::too_many_arguments)]
 pub fn batch_norm(
@@ -403,7 +403,7 @@ pub fn batch_norm(
     affine(y, weight, bias, &shape)
 }
 
-/// Local response normalization across channels of `[N, C, ...]` (`torch.nn.functional.local_response_norm`).
+/// Local response normalization across channels of `[N, C, ...]`.
 pub fn local_response_norm(x: &Tensor, size: usize, alpha: f64, beta: f64, k: f64) -> Result<Tensor> {
     if x.ndim() < 3 || size == 0 {
         return Err(Error::Msg("local_response_norm: expects [N, C, spatial...] and size >= 1".into()));
@@ -438,7 +438,7 @@ pub enum PadMode {
     Circular,
 }
 
-/// Pads `x` like `torch.nn.functional.pad`: `pads` lists `(before, after)` pairs starting from the **last**
+/// Pads `x` like `pad`: `pads` lists `(before, after)` pairs starting from the **last**
 /// dimension.
 pub fn pad_mode(x: &Tensor, pads: &[(usize, usize)], mode: PadMode) -> Result<Tensor> {
     if pads.len() > x.ndim() {
@@ -585,7 +585,7 @@ fn resample_matrix(inp: usize, out: usize, mode: InterpMode, align_corners: bool
     m
 }
 
-/// Resizes the spatial dimensions of `[N, C, spatial...]` (`torch.nn.functional.interpolate`). Give either the
+/// Resizes the spatial dimensions of `[N, C, spatial...]`. Give either the
 /// output `size` (one entry per spatial dim) or `scale_factor` (one entry per spatial dim). `align_corners` only
 /// affects `Linear` and `Bicubic`.
 pub fn interpolate(
@@ -644,7 +644,7 @@ impl Module for Upsample {
 // Shape layers
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Interleaves the channels of `[N, C, ...]` across `groups` (`torch.nn.functional.channel_shuffle`).
+/// Interleaves the channels of `[N, C, ...]` across `groups`.
 pub fn channel_shuffle(x: &Tensor, groups: usize) -> Result<Tensor> {
     if x.ndim() < 2 || groups == 0 || x.shape()[1] % groups != 0 {
         return Err(Error::Msg(format!("channel_shuffle: channels must be divisible by {groups}")));
@@ -655,7 +655,7 @@ pub fn channel_shuffle(x: &Tensor, groups: usize) -> Result<Tensor> {
     x.reshape(&split)?.transpose(1, 2)?.contiguous()?.reshape(x.shape())
 }
 
-/// Splits dimension `dim` into `sizes` (`torch.unflatten`); one entry may be `-1`.
+/// Splits dimension `dim` into `sizes`; one entry may be `-1`.
 pub fn unflatten(x: &Tensor, dim: isize, sizes: &[isize]) -> Result<Tensor> {
     let d = crate::layout::normalize_axis("unflatten", dim, x.ndim())?;
     let total = x.shape()[d];
@@ -702,7 +702,7 @@ impl Module for LocalResponseNorm {
     }
 }
 
-/// Differentiable 2D col2im (`torch.nn.functional.fold`) over `[N, C * kH * kW, L]` -> `[N, C, H_out, W_out]`.
+/// Differentiable 2D col2im over `[N, C * kH * kW, L]` -> `[N, C, H_out, W_out]`.
 pub fn fold_2d(
     input: &Tensor,
     output_size: (usize, usize),

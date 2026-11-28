@@ -44,12 +44,15 @@ def seasonal_decompose(
     if n < 2 * period:
         raise ValueError(f"Series length {n} must be at least twice period {period}")
 
-    # 1. Moving average trend via fast 1D convolution
+    # 1. Centered moving-average trend (classical decomposition): an odd period averages `period` points; an even
+    # period uses the 2 x m filter (m + 1 taps, half weight at both ends) so the window stays centred on t
     half = period // 2
-    w_size = period if period % 2 == 1 else period
+    if period % 2 == 1:
+        kernel = np.ones(period, dtype=np.float64) / period
+    else:
+        kernel = np.r_[0.5, np.ones(period - 1), 0.5] / period
     trend = np.full(n, np.nan, dtype=np.float32)
-    kernel = np.ones(w_size, dtype=np.float32) / float(w_size)
-    ma = np.convolve(arr, kernel, mode="valid")
+    ma = np.convolve(np.asarray(arr, dtype=np.float64), kernel, mode="valid")
     trend[half : half + len(ma)] = ma
 
     # Detrended
@@ -129,7 +132,7 @@ def rolling_window(
 
 
 def exponential_smoothing(series: Any, alpha: float = 0.3) -> _Tensor:
-    """Applies Holt exponential smoothing filter S_t = alpha * Y_t + (1 - alpha) * S_{t-1}."""
+    """Simple exponential smoothing S_t = alpha * Y_t + (1 - alpha) * S_{t-1}, S_0 = Y_0."""
     if not (0.0 <= float(alpha) <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
 

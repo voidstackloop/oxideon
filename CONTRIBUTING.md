@@ -30,8 +30,8 @@ python tools/gen_stubs.py
 
 ### 3. Run Benchmarks & Accuracy Checks
 ```bash
-python benchmarks/bench_vs_pytorch.py
-python benchmarks/accuracy_vs_pytorch.py
+python benchmarks/bench_vs_reference.py
+python benchmarks/accuracy_vs_reference.py
 ```
 
 ## Finding an Issue & Getting Help

@@ -197,9 +197,9 @@ def simplify_expression(node: ExpressionNode) -> ExpressionNode:
         if node.op == "mul":
             return ExpressionNode("const", value=c_left * c_right)
         if node.op == "div":
-            sign = 1.0 if c_right >= 0 else -1.0
-            denom = sign * max(abs(c_right), 1e-8)
-            return ExpressionNode("const", value=c_left / denom)
+            # IEEE semantics, as eval_expression gives: folding c/0 to c/1e-8 made simplify() change the result
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return ExpressionNode("const", value=float(np.float64(c_left) / np.float64(c_right)))
         if node.op == "sin":
             return ExpressionNode("const", value=math.sin(c_left))
         if node.op == "cos":
@@ -244,12 +244,16 @@ class SymbolicRegressor:
         self.var_name: str = "x"
 
     def fit(self, x: Any, y: Any, var_name: str = "x") -> "SymbolicRegressor":
-        x_arr = x.to_numpy() if isinstance(x, _Tensor) else np.asarray(x, dtype=np.float32).reshape(-1)
-        y_np = y.to_numpy() if isinstance(y, _Tensor) else np.asarray(y, dtype=np.float32).reshape(-1)
+        # flatten both: a [n, 1] Tensor target broadcast against the [n] predictions into an n x n "MSE"
+        x_arr = (x.to_numpy() if isinstance(x, _Tensor) else np.asarray(x, dtype=np.float32)).reshape(-1)
+        y_np = (y.to_numpy() if isinstance(y, _Tensor) else np.asarray(y, dtype=np.float32)).reshape(-1)
         if len(x_arr) != len(y_np):
             raise ValueError(f"Length mismatch: x has {len(x_arr)}, y has {len(y_np)}")
         if len(y_np) == 0:
             raise ValueError("SymbolicRegressor requires at least 1 sample")
+        if not (np.all(np.isfinite(x_arr)) and np.all(np.isfinite(y_np))):
+            raise ValueError("x and y must be finite")
+        x = x_arr.astype(np.float32)
 
         self.var_name = var_name
         self.best_mse = float("inf")
@@ -263,6 +267,15 @@ class SymbolicRegressor:
             ExpressionNode("sin", ExpressionNode("var", var_name=var_name)),
             ExpressionNode("cos", ExpressionNode("var", var_name=var_name)),
         ]
+
+        # each basis shape also enters as a * f(x) + b with (a, b) from least squares, so scaled / shifted formulas
+        # (3 sin(x) + 0.5) are found, not only the fixed shapes above
+        xv = ExpressionNode("var", var_name=var_name)
+        for basis in (xv, xv * xv, xv * xv * xv, ExpressionNode("sin", xv), ExpressionNode("cos", xv)):
+            f = eval_expression(basis, {var_name: x}).to_numpy().reshape(-1).astype(np.float64)
+            design = np.stack([f, np.ones_like(f)], axis=1)
+            (a, b), *_ = np.linalg.lstsq(design, y_np.astype(np.float64), rcond=None)
+            candidates.append(simplify_expression(float(a) * basis + float(b)))
 
         for cand in candidates:
             pred = eval_expression(cand, {var_name: x}).to_numpy().reshape(-1)

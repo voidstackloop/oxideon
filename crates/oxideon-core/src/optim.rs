@@ -10,7 +10,7 @@ pub trait Optimizer {
     fn set_learning_rate(&mut self, lr: f64);
 
     /// Everything needed to resume training with this optimizer: moments, velocities, step counters and the
-    /// learning rate (`torch.optim.Optimizer.state_dict`). Optimizers that do not implement it return an empty state.
+    /// learning rate. Optimizers that do not implement it return an empty state.
     fn state_dict(&self) -> OptimizerState {
         OptimizerState::default()
     }
@@ -175,13 +175,13 @@ impl Sgd {
         }
     }
 
-    /// Dampening applied to the gradient in the momentum buffer (`torch.optim.SGD(dampening=...)`).
+    /// Dampening applied to the gradient in the momentum buffer.
     pub fn dampening(mut self, dampening: f64) -> Self {
         self.dampening = dampening;
         self
     }
 
-    /// Nesterov momentum (requires `momentum > 0` and no dampening, as in PyTorch).
+    /// Nesterov momentum (requires `momentum > 0` and no dampening).
     pub fn nesterov(mut self, nesterov: bool) -> Self {
         self.nesterov = nesterov;
         self
@@ -203,7 +203,7 @@ impl Sgd {
         self
     }
 
-    /// Changes the hyper-parameters of a running optimizer (what `param_groups[i][key] = value` does in PyTorch);
+    /// Changes the hyper-parameters of a running optimizer (what `param_groups[i][key] = value` does in the reference library);
     /// momentum buffers are kept.
     pub fn set_hyper(&mut self, momentum: f64, dampening: f64, weight_decay: f64, nesterov: bool, maximize: bool) {
         self.momentum = momentum;
@@ -289,7 +289,7 @@ pub struct Adam {
     m: Vec<Option<Tensor>>,
     v: Vec<Option<Tensor>>,
     v_max: Vec<Option<Tensor>>,
-    /// Per-parameter step counts (torch parity: only params with a gradient
+    /// Per-parameter step counts (reference behaviour: only params with a gradient
     /// advance, so bias correction matches each param's own history).
     t: Vec<i32>,
 }
@@ -349,7 +349,7 @@ impl Adam {
         self
     }
 
-    /// Changes the hyper-parameters of a running optimizer (what `param_groups[i][key] = value` does in PyTorch);
+    /// Changes the hyper-parameters of a running optimizer (what `param_groups[i][key] = value` does in the reference library);
     /// the moment estimates and step counters are kept.
     pub fn set_hyper(&mut self, betas: (f64, f64), eps: f64, weight_decay: f64, amsgrad: bool, maximize: bool) {
         self.beta1 = betas.0;
@@ -698,7 +698,7 @@ impl CosineAnnealingLr {
     }
 
     pub fn step(&mut self, opt: &mut dyn Optimizer) -> f64 {
-        // Torch parity: progress keeps growing past T_max (the schedule oscillates
+        // reference behaviour: progress keeps growing past T_max (the schedule oscillates
         // instead of saturating at min_lr).
         self.step_num = self.step_num.saturating_add(1);
         let progress = (self.step_num as f64) / (self.t_max as f64);
@@ -963,7 +963,7 @@ pub struct ReduceLROnPlateau {
 }
 
 impl ReduceLROnPlateau {
-    /// Defaults match `torch.optim.lr_scheduler.ReduceLROnPlateau(mode="min", threshold=1e-4, threshold_mode="rel",
+    /// Defaults match `ReduceLROnPlateau(mode="min", threshold=1e-4, threshold_mode="rel",
     /// cooldown=0, eps=1e-8)`.
     pub fn new(factor: f64, patience: usize, min_lr: f64) -> Self {
         Self {
@@ -1237,7 +1237,7 @@ impl Optimizer for LBFGS {
             if n == 0 {
                 return Ok(());
             }
-            // torch.optim.LBFGS(tolerance_grad=1e-7): already at a stationary point
+            // LBFGS(tolerance_grad=1e-7): already at a stationary point
             if g.iter().fold(0.0f64, |m, v| m.max(v.abs())) <= 1e-7 {
                 return Ok(());
             }
@@ -1276,7 +1276,7 @@ impl Optimizer for LBFGS {
             }
 
             let gamma = if m > 0 {
-                // H_diag = y.s / y.y (torch applies no clamp)
+                // H_diag = y.s / y.y (the reference library applies no clamp)
                 let sy = 1.0 / self.rho_history[m - 1];
                 let yy: f64 = self.y_history[m - 1].iter().map(|v| v * v).sum();
                 sy / yy
@@ -1294,14 +1294,14 @@ impl Optimizer for LBFGS {
                 }
             }
 
-            // torch.optim.LBFGS(tolerance_change=1e-9): a vanishing directional derivative ends the iteration
+            // LBFGS(tolerance_change=1e-9): a vanishing directional derivative ends the iteration
             let gtd = -g.iter().zip(&r).map(|(a, b)| a * b).sum::<f64>();
             if gtd > -1e-9 {
                 self.prev_flat_param = Some(x);
                 self.prev_flat_grad = Some(g);
                 return Ok(());
             }
-            // torch: the very first step is damped to t = min(1, 1 / |g|_1) * lr
+            // the reference library: the very first step is damped to t = min(1, 1 / |g|_1) * lr
             let t = if first_iteration { (1.0 / g.iter().map(|v| v.abs()).sum::<f64>()).min(1.0) * self.lr } else { self.lr };
             let x_next: Vec<f64> = x.iter().zip(&r).map(|(xi, ri)| xi - t * ri).collect();
             self.prev_flat_param = Some(x);
@@ -1517,7 +1517,7 @@ impl<O: Optimizer> Optimizer for Lookahead<O> {
     }
 }
 
-/// SGDR: Cosine Annealing with Warm Restarts (`torch.optim.lr_scheduler.CosineAnnealingWarmRestarts`,
+/// SGDR: Cosine Annealing with Warm Restarts (`CosineAnnealingWarmRestarts`,
 /// Loshchilov & Hutter, ICLR 2017).
 pub struct CosineAnnealingWarmRestarts {
     pub base_lr: f64,
@@ -1560,7 +1560,7 @@ impl CosineAnnealingWarmRestarts {
     }
 }
 
-/// Super-Convergence 1-Cycle Learning Rate Policy (`torch.optim.lr_scheduler.OneCycleLR`,
+/// Super-Convergence 1-Cycle Learning Rate Policy (`OneCycleLR`,
 /// Smith & Topin, 2019). Linearly warms up from `initial_lr = max_lr / div_factor` to `max_lr`
 /// over `pct_start * total_steps`, then cosine-anneals to `final_lr = initial_lr / final_div_factor`.
 pub struct OneCycleLR {
@@ -1591,16 +1591,16 @@ impl OneCycleLR {
     }
 
     pub fn current_lr(&self) -> f64 {
-        // Torch parity: the ramp peak is reached after `up = pct*total - 1` steps and
+        // reference behaviour: the ramp peak is reached after `up = pct*total - 1` steps and
         // the cosine tail spans `down = total - up - 1` steps; `step` panics past
-        // total_steps, mirroring torch's ValueError.
+        // total_steps, mirroring the reference library's ValueError.
         let initial_lr = self.max_lr / self.div_factor;
         let final_lr = initial_lr / self.final_div_factor;
         let up = ((self.total_steps as f64) * self.pct_start - 1.0).max(1.0);
         let down = (self.total_steps as f64 - up - 1.0).max(1.0);
         let step = self.current_step as f64;
         if step <= up {
-            // Cosine ramp (torch default anneal_strategy='cos'): linear only
+            // Cosine ramp (the reference library default anneal_strategy='cos'): linear only
             // matches at the midpoint, quarter points discriminate.
             initial_lr
                 + (self.max_lr - initial_lr) * (1.0 - (std::f64::consts::PI * step / up).cos())
@@ -1729,7 +1729,7 @@ impl ManifoldType {
                 let shape = cand.shape();
                 let (n, p) = (shape[0], shape[1]);
                 if n == 0 {
-                    // QR of a 0-row matrix is the empty 0xP frame (torch parity);
+                    // QR of a 0-row matrix is the empty 0xP frame (reference behaviour);
                     // the column loop below would index an empty column.
                     return Tensor::from_vec(Vec::<f64>::new(), &[0, p])?.to_dtype(x.dtype());
                 }
@@ -1963,8 +1963,8 @@ mod tests {
     }
 
     #[test]
-    fn sgd_momentum_and_decay_match_torch() {
-        // lr=0.1, momentum=0.9, weight_decay=0.01, grad=[0.1,0.2] (torch-verified)
+    fn sgd_momentum_and_decay_match_reference() {
+        // lr=0.1, momentum=0.9, weight_decay=0.01, grad=[0.1,0.2] (reference-verified)
         let p = grad_param(&[1.0, 2.0], &[0.1, 0.2]);
         let mut opt = Sgd::new(vec![p.clone()], 0.1)
             .momentum(0.9)
@@ -1984,8 +1984,8 @@ mod tests {
     }
 
     #[test]
-    fn adam_variants_match_torch() {
-        // lr=0.01, betas=(0.9,0.999), eps=1e-8, grad=[0.1,-0.2] (all torch-verified)
+    fn adam_variants_match_reference() {
+        // lr=0.01, betas=(0.9,0.999), eps=1e-8, grad=[0.1,-0.2] (all reference-verified)
         let a = grad_param(&[1.0, 2.0], &[0.1, -0.2]);
         let mut opt = Adam::new(vec![a.clone()], 0.01);
         opt.step().unwrap();
@@ -2022,7 +2022,7 @@ mod tests {
             1e-12,
             "adam_l2",
         );
-        // beta1 = 0 is legal (torch accepts it) and drops momentum
+        // beta1 = 0 is legal (the reference library accepts it) and drops momentum
         let z = grad_param(&[1.0], &[0.5]);
         Adam::new(vec![z.clone()], 0.01)
             .betas(0.0, 0.999)
@@ -2047,7 +2047,7 @@ mod tests {
     #[test]
     fn adam_bias_correction_is_per_param() {
         // A steps twice, B joins on the second step: B must get a t=1
-        // correction like a fresh optimizer, not the shared t=2 (torch-verified).
+        // correction like a fresh optimizer, not the shared t=2 (reference-verified).
         let a = grad_param(&[1.0], &[0.5]);
         let b = Tensor::from_slice(&[1.0], &[1])
             .unwrap()
@@ -2073,7 +2073,7 @@ mod tests {
 
     #[test]
     fn rmsprop_adagrad_lion_and_clipping() {
-        // lr=0.01, grad=[0.1,-0.2] (rmsprop/adagrad torch-verified, lion hand-computed)
+        // lr=0.01, grad=[0.1,-0.2] (rmsprop/adagrad reference-verified, lion hand-computed)
         let r = grad_param(&[1.0, 2.0], &[0.1, -0.2]);
         RmsProp::new(vec![r.clone()], 0.01).step().unwrap();
         assert_close(
@@ -2093,7 +2093,7 @@ mod tests {
         let l = grad_param(&[1.0, 2.0], &[0.1, -0.2]);
         Lion::new(vec![l.clone()], 0.01).step().unwrap();
         assert_close(&l.to_vec::<f64>().unwrap(), &[0.99, 2.01], 1e-12, "lion");
-        // clip_grad_norm: total 5.0 scaled to max_norm (torch's max/(total+1e-6) form)
+        // clip_grad_norm: total 5.0 scaled to max_norm (the reference library's max/(total+1e-6) form)
         let p1 = grad_param(&[0.0], &[3.0]);
         let p2 = grad_param(&[0.0], &[4.0]);
         let total = clip_grad_norm(&[p1.clone(), p2.clone()], 2.0).unwrap();
@@ -2131,13 +2131,13 @@ mod tests {
     }
 
     #[test]
-    fn schedulers_match_torch_step_cosine_sgdr() {
-        // StepLR(3, 0.5) from 0.1 (torch-verified)
+    fn schedulers_match_reference_step_cosine_sgdr() {
+        // StepLR(3, 0.5) from 0.1 (reference-verified)
         let mut opt = dummy_opt(0.1);
         let mut s = StepLr::new(0.1, 3, 0.5);
         let got: Vec<f64> = (0..7).map(|_| s.step(&mut opt)).collect();
         close_seq(&got, &[0.1, 0.1, 0.05, 0.05, 0.05, 0.025, 0.025], "step");
-        // CosineAnnealingLR(T=4, min=0.01): oscillates past T_max like torch
+        // CosineAnnealingLR(T=4, min=0.01): oscillates past T_max
         let mut opt = dummy_opt(0.1);
         let mut s = CosineAnnealingLr::new(0.1, 4, 0.01);
         let got: Vec<f64> = (0..6).map(|_| s.step(&mut opt)).collect();
@@ -2153,7 +2153,7 @@ mod tests {
             ],
             "cos",
         );
-        // SGDR(T0=2, mult=2) from 0.1 (torch-verified)
+        // SGDR(T0=2, mult=2) from 0.1 (reference-verified)
         let mut opt = dummy_opt(0.1);
         let mut s = CosineAnnealingWarmRestarts::new(0.1, 2, 2, 0.0);
         let got: Vec<f64> = (0..8).map(|_| s.step(&mut opt)).collect();
@@ -2174,8 +2174,8 @@ mod tests {
     }
 
     #[test]
-    fn onecycle_warmup_and_decay_match_torch() {
-        // total=10, pct=0.3, max=0.1, div=25, final_div=1e4 (torch-verified):
+    fn onecycle_warmup_and_decay_match_reference() {
+        // total=10, pct=0.3, max=0.1, div=25, final_div=1e4 (reference-verified):
         // peak after `up = pct*total - 1` steps, cosine tail to total_steps.
         let mut opt = dummy_opt(0.1);
         let mut s = OneCycleLR::new(0.1, 10, 0.3, 25.0, 10000.0);
@@ -2217,7 +2217,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "total steps")]
     fn onecycle_panics_past_total_steps() {
-        // Torch raises ValueError when stepped past total_steps.
+        // the reference library raises ValueError when stepped past total_steps.
         let mut opt = dummy_opt(0.1);
         let mut s = OneCycleLR::new(0.1, 3, 0.3, 25.0, 10000.0);
         for _ in 0..4 {
@@ -2227,7 +2227,7 @@ mod tests {
 
     #[test]
     fn exponential_compounds_current_lr() {
-        // torch applies gamma to the live lr even after external edits (verified)
+        // the reference library applies gamma to the live lr even after external edits (verified)
         let mut opt = dummy_opt(0.1);
         let mut s = ExponentialLr::new(0.9);
         assert!((s.step(&mut opt) - 0.09).abs() <= 1e-12);
@@ -2238,7 +2238,7 @@ mod tests {
 
     #[test]
     fn plateau_uses_relative_threshold() {
-        // min mode, factor=0.5, patience=2 (torch-verified with 1e-4 rel threshold)
+        // min mode, factor=0.5, patience=2 (reference-verified with 1e-4 rel threshold)
         let mut opt = dummy_opt(0.1);
         let mut s = ReduceLROnPlateau::new(0.5, 2, 0.01);
         let mut got = Vec::new();

@@ -9,6 +9,7 @@ Connects vector indexing, passage retrieval, context compression, hybrid Recipro
 """
 
 from typing import List, Dict, Any, Optional, Tuple, Sequence
+import hashlib
 import re
 import numpy as np
 
@@ -27,7 +28,9 @@ class Document:
     ):
         self.content = str(content)
         self.metadata = metadata or {}
-        self.doc_id = doc_id or str(hash(self.content))
+        # a content digest: str(hash(...)) is salted per process (PYTHONHASHSEED), so the same text got a different
+        # id in every run and ids stored with an index no longer matched
+        self.doc_id = doc_id or hashlib.sha1(self.content.encode("utf-8")).hexdigest()[:16]
 
     def __repr__(self) -> str:
         snippet = self.content[:40] + ("..." if len(self.content) > 40 else "")
@@ -116,19 +119,18 @@ class RAGRetriever:
             else _from_numpy(np.ascontiguousarray(query_embedding, dtype=np.float32))
         )
         search_results = self.index.search(q_tensor, k=k)
-        doc_map = {doc.doc_id: doc for doc in self.documents}
+        # id -> document, rebuilt only when the document list changes (it was rebuilt on every query)
+        key = (id(self.documents), len(self.documents))
+        if getattr(self, "_doc_map_key", None) != key:
+            self._doc_map = {doc.doc_id: doc for doc in self.documents}
+            self._doc_map_key = key
         results = []
         for r in search_results:
             r_str = str(r.id)
-            if r_str in doc_map:
-                results.append((doc_map[r_str], float(r.score)))
+            if r_str in self._doc_map:
+                results.append((self._doc_map[r_str], float(r.score)))
             elif isinstance(r.id, (int, np.integer)) and 0 <= int(r.id) < len(self.documents):
                 results.append((self.documents[int(r.id)], float(r.score)))
-            else:
-                for doc in self.documents:
-                    if doc.doc_id == r_str:
-                        results.append((doc, float(r.score)))
-                        break
         return results
 
 

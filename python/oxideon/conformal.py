@@ -12,6 +12,7 @@ import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
 from .functional import softmax
+from .adaptive_conformal import conformal_quantile
 
 
 class ConformalClassifier:
@@ -49,9 +50,10 @@ class ConformalClassifier:
             exp_p = np.exp(p - np.max(p, axis=1, keepdims=True))
             p = exp_p / np.sum(exp_p, axis=1, keepdims=True)
 
+        p = p.astype(np.float64)
         n = len(y)
         if self.method == "aps":
-            scores = np.zeros(n, dtype=np.float32)
+            scores = np.zeros(n, dtype=np.float64)
             for i in range(n):
                 order = np.argsort(p[i])[::-1]
                 cumsum = np.cumsum(p[i][order])
@@ -62,9 +64,10 @@ class ConformalClassifier:
             true_probs = p[np.arange(n), y]
             scores = 1.0 - true_probs
 
-        # Conformal quantile level: ceil((n + 1) * (1 - alpha)) / n
-        level = min(1.0, math.ceil((n + 1) * (1.0 - self.alpha)) / n)
-        self.q_hat = float(np.quantile(scores, level, method="higher"))
+        # the ceil((n + 1)(1 - alpha))-th smallest score, +inf when n is too small for a finite threshold. The old
+        # np.quantile(k / n, method="higher") took the (k + 1)-th score and capped the too-small-n case at the max,
+        # which under-covers.
+        self.q_hat = conformal_quantile(scores, self.alpha)
         return self
 
     def predict_sets(self, test_probs_or_logits: Any) -> List[List[int]]:
@@ -82,12 +85,14 @@ class ConformalClassifier:
             exp_p = np.exp(p - np.max(p, axis=1, keepdims=True))
             p = exp_p / np.sum(exp_p, axis=1, keepdims=True)
 
+        p = p.astype(np.float64)
         sets = []
         for row in p:
             if self.method == "aps":
                 order = np.argsort(row)[::-1]
                 cumsum = np.cumsum(row[order])
-                k = int(np.searchsorted(cumsum, self.q_hat, side="left")) + 1
+                # exactly the classes whose APS score (cumulative mass through them) is <= q_hat
+                k = int(np.searchsorted(cumsum, self.q_hat, side="right"))
                 k = min(max(k, 1), len(row))
                 included = sorted(order[:k].tolist())
                 sets.append(included)
@@ -117,10 +122,8 @@ class ConformalRegressor:
         if len(y_hat) != len(y) or len(y) == 0:
             raise ValueError(f"Length mismatch or empty calibration data: preds={len(y_hat)}, targets={len(y)}")
 
-        residuals = np.abs(y - y_hat)
-        n = len(y)
-        level = min(1.0, math.ceil((n + 1) * (1.0 - self.alpha)) / n)
-        self.q_hat = float(np.quantile(residuals, level, method="higher"))
+        residuals = np.abs(np.asarray(y, dtype=np.float64) - np.asarray(y_hat, dtype=np.float64))
+        self.q_hat = conformal_quantile(residuals, self.alpha)  # +inf when n is too small: infinite intervals
         return self
 
     def predict_intervals(self, test_preds: Any) -> Tuple[np.ndarray, np.ndarray]:

@@ -1668,7 +1668,7 @@ mod tests {
         }
         if dtype == DType::U64 {
             // negative floats would convert to values near 2^64, where the CPU narrows through f64 (to 0) while the kernel
-            // wraps exactly, like C and torch do; keep the sample below 2^63 so both sides agree
+            // wraps exactly, like C and the reference library do; keep the sample below 2^63 so both sides agree
             v.iter_mut().for_each(|x| *x = x.abs());
         }
         let l = Layout::contiguous(vec![n]);

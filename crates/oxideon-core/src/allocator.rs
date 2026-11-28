@@ -1,4 +1,4 @@
-//! Size-Class Bucketed Caching Memory Allocator (`torch.cuda.memory` / `CachingAllocator`).
+//! Size-Class Bucketed Caching Memory Allocator.
 //!
 //! Eliminates repeated heap/OS allocations during training & inference loops by rounding
 //! buffer requests up to power-of-two size classes (`>= 64` elements) and recycling freed
@@ -113,7 +113,7 @@ impl CachingAllocator {
         guard.buckets.entry(cap).or_default().push(buf);
     }
 
-    /// Releases all cached buffers back to the OS (`torch.cuda.empty_cache()`).
+    /// Releases all cached buffers back to the OS.
     pub fn empty_cache(&self) {
         let mut guard = self
             .state
@@ -123,7 +123,7 @@ impl CachingAllocator {
         guard.stats.cached_bytes = 0;
     }
 
-    /// Resets peak memory statistics (`torch.cuda.reset_peak_memory_stats()`).
+    /// Resets peak memory statistics.
     pub fn reset_peak_stats(&self) {
         let mut guard = self
             .state
@@ -132,7 +132,7 @@ impl CachingAllocator {
         guard.stats.peak_active_bytes = guard.stats.active_bytes;
     }
 
-    /// Returns current allocator statistics (`torch.cuda.memory_stats()`).
+    /// Returns current allocator statistics.
     pub fn stats(&self) -> AllocatorStats {
         self.state
             .lock()

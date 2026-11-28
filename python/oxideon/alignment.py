@@ -23,7 +23,9 @@ from .nn import Module, Linear, Parameter
 
 
 def _logsigmoid(z: _Tensor) -> _Tensor:
-    return (z.sigmoid() + 1e-12).log()
+    # log sigmoid(z) = -softplus(-z): exact for any z. log(sigmoid(z) + 1e-12) went flat (zero gradient) below
+    # z = -27, exactly where a preference loss is most wrong.
+    return (z * -1.0).softplus() * -1.0
 
 
 class DPOLoss(Module):
@@ -116,9 +118,15 @@ class KTOLoss(Module):
         des_mask = _from_numpy(np.ascontiguousarray(desirable.astype(np.float32)))
         undes_mask = _from_numpy(np.ascontiguousarray((~desirable).astype(np.float32)))
 
-        u = (policy_logps - reference_logps) * self.beta
-        sig_des = (u - float(kl)).sigmoid()
-        sig_undes = (float(kl) - u).sigmoid()
+        # KTO (Ethayarajh et al., 2024; TRL): sigmoid(beta * (log-ratio - z0)), with the KL reference point z0 >= 0
+        # inside the beta scaling
+        z0 = max(float(kl), 0.0)
+        u = (policy_logps - reference_logps - z0) * self.beta
+        # masks in the log-probs' dtype (float32 masks broke float64 inputs)
+        des_mask = des_mask.to(u.dtype)
+        undes_mask = undes_mask.to(u.dtype)
+        sig_des = u.sigmoid()
+        sig_undes = (u * -1.0).sigmoid()
 
         loss_des = (1.0 - sig_des) * self.desirable_weight
         loss_undes = (1.0 - sig_undes) * self.undesirable_weight
@@ -515,9 +523,8 @@ class PRMLoss(Module):
 
         lab_t = _from_numpy(np.ascontiguousarray(lab.astype(np.float32)))
         keep_t = _from_numpy(np.ascontiguousarray(keep.astype(np.float32)))
-        probs = scores.sigmoid()
-        eps = 1e-7
-        bce_t = (lab_t * (probs + eps).log() + (1.0 - lab_t) * (1.0 - probs + eps).log()) * (-1.0)
+        # BCE with logits, softplus(x) - y x: exact for saturated scores (sigmoid + eps had zero gradient there)
+        bce_t = scores.softplus() - scores * lab_t
         n_valid = float(np.sum(keep))
         loss_t = (bce_t * keep_t).sum() * (1.0 / n_valid)
 

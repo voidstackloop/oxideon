@@ -231,7 +231,7 @@ def test_optional_library_fallbacks():
     try:
         import jax  # noqa: F401
     except ImportError:
-        with pytest.raises(ImportError, match="requires JAX"):
+        with pytest.raises(ImportError, match="external array package"):
             ox.to_jax(t)
 
     # SciPy fallback

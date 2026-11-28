@@ -21,8 +21,8 @@ Oxideon's serialization engine transparently streams tensor dictionaries to and 
 import oxideon as ox
 
 tensors = {
-    "weight": ox.Tensor.randn([512, 512]),
-    "bias": ox.Tensor.zeros([512]),
+    "weight": ox.NdArray.randn([512, 512]),
+    "bias": ox.NdArray.zeros([512]),
 }
 
 # 1. Direct Save to AWS S3
@@ -95,7 +95,7 @@ gcs = GCSClient()
 
 # Write a local checkpoint first, then upload it (local mock store when offline)
 import oxideon as ox
-ox.save_file({"w": ox.Tensor.randn([4, 4])}, "model.safetensors")
+ox.save_file({"w": ox.NdArray.randn([4, 4])}, "model.safetensors")
 gcs.upload_file("model.safetensors", "gs://my-vertex-bucket/models/model.safetensors")
 
 # Check existence, then download back
@@ -151,7 +151,7 @@ import numpy as np
 import oxideon as ox
 
 # 1. Build Model, Loss & Optimizer
-model = ox.Sequential(
+model = ox.Series(
     ox.Linear(784, 256),
     ox.ReLU(),
     ox.Linear(256, 10),
@@ -177,10 +177,10 @@ trainer = ox.Trainer(
 
 # Trainer automatically logs sample throughput, step metrics, and streams
 # epoch checkpoints directly to the configured cloud bucket
-train_loader = ox.DataLoader(
-    ox.TensorDataset(
-        ox.Tensor.randn([64, 784]),
-        ox.from_numpy(np.zeros(64, dtype=np.int64)),
+train_loader = ox.BatchLoader(
+    ox.ArraySource(
+        ox.NdArray.randn([64, 784]),
+        ox.from_ndarray(np.zeros(64, dtype=np.int64)),
     ),
     batch_size=16,
 )

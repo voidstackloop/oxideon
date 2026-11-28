@@ -36,8 +36,14 @@ impl IwasawaMainConjectureEngine {
     }
 
     /// Computes the $p$-adic valuation $e_n = v_p(h(K_n)) = \mu p^n + \lambda n + \nu$ at layer $n$ of the $\mathbb{Z}_p$-tower.
-    pub fn class_number_p_valuation(&self, layer_n: u32) -> i64 {
-        let pn = self.prime_p.pow(layer_n) as i64;
-        (self.mu_inv as i64) * pn + (self.lambda_inv as i64) * (layer_n as i64) + self.nu_inv
+    pub fn class_number_p_valuation(&self, layer_n: u32) -> Result<i64> {
+        let ovf = || Error::Msg("result does not fit the return type (integer overflow)".to_string());
+        let pn = i128::from(self.prime_p).checked_pow(layer_n).ok_or_else(ovf)?;
+        let v = i128::from(self.mu_inv)
+            .checked_mul(pn)
+            .and_then(|x| x.checked_add(i128::from(self.lambda_inv) * i128::from(layer_n)))
+            .and_then(|x| x.checked_add(i128::from(self.nu_inv)))
+            .ok_or_else(ovf)?;
+        i64::try_from(v).map_err(|_| ovf())
     }
 }

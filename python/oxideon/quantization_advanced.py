@@ -27,17 +27,28 @@ FP8_E4M3_MAX = 448.0
 FP8_E5M2_MAX = 57344.0
 
 
-def quantize_fp8_e4m3(x: Tensor) -> Tuple[Tensor, float]:
-    """Simulates FP8 E4M3 quantization with dynamic tensor scaling."""
-    arr = x.to_numpy()
+def _fp8_simulate(x: Tensor, fmax: float, dtype_name: str) -> Tuple[Tensor, float]:
+    """Per-tensor scale to the format's max, then round to the nearest FP8 value (ties to even, subnormals kept)
+    with the native cast. The old simulation rounded to a fixed 1/8 (E4M3) or 1/4 (E5M2) grid, which is not a
+    floating-point format: far too fine near the max (E4M3 steps by 32 there) and it flushed values below
+    1/16 to zero although E4M3 keeps subnormals down to 2^-9."""
+    from . import primitives as _p
+    arr = x.to_numpy().astype(np.float32)
     if arr.size == 0:
         raise ValueError("Input tensor cannot be empty")
+    if not np.isfinite(arr).all():
+        raise ValueError("FP8 quantization needs finite inputs")
     amax = float(np.max(np.abs(arr))) + 1e-12
-    scale = FP8_E4M3_MAX / amax
+    scale = fmax / amax
+    scaled = np.clip(arr * np.float32(scale), -fmax, fmax).astype(np.float32)
+    quantized = _from_numpy(np.ascontiguousarray(scaled)).to(getattr(_p, dtype_name)).to(_p.float32)
+    return quantized, float(scale)
 
-    scaled = np.clip(arr * scale, -FP8_E4M3_MAX, FP8_E4M3_MAX)
-    quantized = np.round(scaled * 8.0) / 8.0
-    return _from_numpy(quantized.astype(np.float32)), float(scale)
+
+def quantize_fp8_e4m3(x: Tensor) -> Tuple[Tensor, float]:
+    """Simulates FP8 E4M3 quantization with dynamic tensor scaling: returns the scaled values rounded to E4M3
+    (as float32) and the scale; `dequantize_fp8_e4m3` divides it back out."""
+    return _fp8_simulate(x, FP8_E4M3_MAX, "float8_e4m3fn")
 
 
 def dequantize_fp8_e4m3(x_q: Tensor, scale: float) -> Tensor:
@@ -47,16 +58,8 @@ def dequantize_fp8_e4m3(x_q: Tensor, scale: float) -> Tensor:
 
 
 def quantize_fp8_e5m2(x: Tensor) -> Tuple[Tensor, float]:
-    """Simulates FP8 E5M2 quantization with dynamic tensor scaling."""
-    arr = x.to_numpy()
-    if arr.size == 0:
-        raise ValueError("Input tensor cannot be empty")
-    amax = float(np.max(np.abs(arr))) + 1e-12
-    scale = FP8_E5M2_MAX / amax
-
-    scaled = np.clip(arr * scale, -FP8_E5M2_MAX, FP8_E5M2_MAX)
-    quantized = np.round(scaled * 4.0) / 4.0
-    return _from_numpy(quantized.astype(np.float32)), float(scale)
+    """Simulates FP8 E5M2 quantization with dynamic tensor scaling (see `quantize_fp8_e4m3`)."""
+    return _fp8_simulate(x, FP8_E5M2_MAX, "float8_e5m2")
 
 
 def dequantize_fp8_e5m2(x_q: Tensor, scale: float) -> Tensor:
@@ -78,8 +81,8 @@ class WeightOnlyInt4Quantizer:
         w_flat = w.flatten()
         n = len(w_flat)
         pad_len = (group_size - (n % group_size)) % group_size
-        if pad_len > 0:
-            w_flat = np.pad(w_flat, (0, pad_len))
+        if pad_len > 0:  # repeat the last value: zero padding widened the tail group's range to include 0
+            w_flat = np.pad(w_flat, (0, pad_len), mode="edge")
 
         groups = w_flat.reshape(-1, group_size)
         g_min = np.min(groups, axis=1, keepdims=True)
@@ -129,9 +132,9 @@ class QATLinear(Module):
         self.qmax = (1 << (num_bits - 1)) - 1
         self.qmin = -(1 << (num_bits - 1))
 
-        w = (np.random.randn(out_features, in_features) * np.sqrt(2.0 / in_features)).astype(np.float32)
+        w = Tensor.randn([out_features, in_features]) * float(np.sqrt(2.0 / in_features))  # follows ox.manual_seed
         b = np.zeros(out_features, dtype=np.float32)
-        self.weight = Parameter(_from_numpy(w))
+        self.weight = Parameter(w)
         self.bias = Parameter(_from_numpy(b))
 
     def _fake_quantize(self, arr: np.ndarray) -> np.ndarray:
@@ -162,7 +165,10 @@ MXFP4_EXP_MAX = 127
 
 
 def _mxfp4_scales(amax: np.ndarray) -> np.ndarray:
-    exp = np.floor(np.log2(np.maximum(amax, 1e-30) / MXFP4_MAX))
+    # OCP MX v1.0 (sec. 6.3): X = 2^(floor(log2(amax)) - emax_elem), emax_elem = 2 for E2M1. The old
+    # floor(log2(amax / 6)) is one power of two smaller whenever amax's mantissa is below 1.5, so the block's
+    # largest values saturated at 6 X: amax = 5 came back as 3.
+    exp = np.floor(np.log2(np.maximum(amax, 1e-30))) - 2
     exp = np.clip(exp, MXFP4_EXP_MIN, MXFP4_EXP_MAX)
     return np.power(2.0, exp)
 
@@ -184,7 +190,8 @@ def quantize_mxfp4(weight: Tensor, block_size: int = 32) -> Tuple[Tensor, Tensor
     scales = _mxfp4_scales(finite.max(axis=1))
     scaled = np.clip(groups / scales[:, None], -MXFP4_MAX, MXFP4_MAX)
     levels = np.array(MXFP4_LEVELS, dtype=np.float64)
-    mag = np.abs(np.abs(scaled)[..., None] - levels).argmin(axis=-1)
+    # nearest level, ties to the even mantissa (roundTiesToEven; level index parity is the mantissa bit)
+    mag = (np.abs(np.abs(scaled)[..., None] - levels) + (np.arange(8) & 1) * 1e-9).argmin(axis=-1)
     codes = mag + (scaled < 0).astype(np.int64) * 8
     codes = codes.flatten()[:n].reshape(orig_shape)
     return (
@@ -205,7 +212,7 @@ def dequantize_mxfp4(q_weight: Tensor, scales: Tensor, block_size: int = 32) -> 
     orig_shape = codes.shape
     flat = codes.flatten().astype(np.int64)
     n = len(flat)
-    pad_len = (block_size - (n % group_size if 'group_size' in locals() else n % block_size)) % block_size
+    pad_len = (block_size - n % block_size) % block_size
     if pad_len:
         flat = np.pad(flat, (0, pad_len))
     groups = flat.reshape(-1, block_size)

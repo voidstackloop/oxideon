@@ -205,27 +205,24 @@ class RotaryEmbedding(Module):
         self.sin_cached = np.sin(freqs)
 
     def forward(self, q: _Tensor, k: _Tensor, seq_len: int) -> Tuple[_Tensor, _Tensor]:
-        cos = self.cos_cached[:seq_len]
-        sin = self.sin_cached[:seq_len]
+        """Rotates `[B, H, T, D]` queries and keys by position (pairs `(x[2i], x[2i+1])`). Differentiable: it used to
+        round-trip through numpy, so no gradient reached q or k."""
+        if seq_len > self.max_seq_len:
+            raise ValueError(f"seq_len {seq_len} exceeds max_seq_len {self.max_seq_len}")
+        return self.rotate(q), self.rotate(k)
 
-        def _apply_rotary(x_tensor: _Tensor) -> _Tensor:
-            arr = x_tensor.to_numpy()
-            # arr: [B, H, T, D]
-            orig_shape = arr.shape
-            b, h, t, d = orig_shape
-            x1 = arr[..., 0::2]
-            x2 = arr[..., 1::2]
-            c = cos[:t].reshape(1, 1, t, d // 2)
-            s = sin[:t].reshape(1, 1, t, d // 2)
-
-            out1 = x1 * c - x2 * s
-            out2 = x1 * s + x2 * c
-            out = np.empty_like(arr)
-            out[..., 0::2] = out1
-            out[..., 1::2] = out2
-            return _from_numpy(np.ascontiguousarray(out, dtype=np.float32))
-
-        return _apply_rotary(q), _apply_rotary(k)
+    def rotate(self, x: _Tensor) -> _Tensor:
+        b, h, t, d = (int(v) for v in x.shape)
+        if d != self.dim:
+            raise ValueError(f"RotaryEmbedding: last dim {d} != dim {self.dim}")
+        if t > self.max_seq_len:
+            raise ValueError(f"sequence length {t} exceeds max_seq_len {self.max_seq_len}")
+        half = d // 2
+        c = _from_numpy(np.ascontiguousarray(self.cos_cached[:t].reshape(1, 1, t, half, 1))).to(x.dtype)
+        s = _from_numpy(np.ascontiguousarray(self.sin_cached[:t].reshape(1, 1, t, half, 1))).to(x.dtype)
+        pairs = x.reshape([b, h, t, half, 2])
+        x1, x2 = pairs.narrow(-1, 0, 1), pairs.narrow(-1, 1, 1)
+        return _Tensor.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1).reshape([b, h, t, d])
 
 
 class SwiGLU(Module):
@@ -239,8 +236,8 @@ class SwiGLU(Module):
         self.w3 = Linear(hidden_features, out_dim)
 
     def forward(self, x: _Tensor) -> _Tensor:
-        gate = (self.w2(x)).silu() if hasattr(self.w2(x), "silu") else (self.w2(x)).relu()
-        return self.w3(self.w1(x) * gate)
+        g = self.w2(x)  # was evaluated up to three times per call
+        return self.w3(self.w1(x) * g.silu())
 
 
 class CausalSelfAttention(Module):
@@ -254,9 +251,14 @@ class CausalSelfAttention(Module):
         max_seq_len: int = 2048,
     ):
         super().__init__()
+        if num_heads < 1 or dim % num_heads != 0:
+            raise ValueError(f"dim ({dim}) must be divisible by num_heads ({num_heads})")
+        kv = num_kv_heads or num_heads
+        if kv < 1 or num_heads % kv != 0:
+            raise ValueError(f"num_heads ({num_heads}) must be a multiple of num_kv_heads ({kv})")
         self.dim = dim
         self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads or num_heads
+        self.num_kv_heads = kv
         self.head_dim = dim // num_heads
 
         self.q_proj = Linear(dim, num_heads * self.head_dim)
@@ -267,48 +269,25 @@ class CausalSelfAttention(Module):
         self.rope = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len)
 
     def forward(self, x: _Tensor) -> _Tensor:
-        b, t, d = x.shape
-        if getattr(x, "requires_grad", False):
-            q = self.q_proj(x)
-            k = self.k_proj(x)
-            v = self.v_proj(x)
-            scale = 1.0 / math.sqrt(self.head_dim)
-            scores = q.matmul(k.transpose(1, 2)) * scale
-            mask = _from_numpy(np.triu(np.full((t, t), -1e9, dtype=np.float32), k=1))
-            scores = scores + mask
-            attn_weights = scores.softmax(-1)
-            attn_out = attn_weights.matmul(v)
-            return self.out_proj(attn_out)
-
-        q = self.q_proj(x).to_numpy().reshape(b, t, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-        k = self.k_proj(x).to_numpy().reshape(b, t, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
-        v = self.v_proj(x).to_numpy().reshape(b, t, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
-
-        q_t, k_t = self.rope(_from_numpy(q), _from_numpy(k), t)
-        q_np = q_t.to_numpy()
-        k_np = k_t.to_numpy()
-
-        # Repeat KV heads if GQA
-        if self.num_kv_heads != self.num_heads:
-            repeats = self.num_heads // self.num_kv_heads
-            k_np = np.repeat(k_np, repeats, axis=1)
-            v = np.repeat(v, repeats, axis=1)
-
-        scale = 1.0 / math.sqrt(self.head_dim)
-        scores = (q_np @ k_np.transpose(0, 1, 3, 2)) * scale
-
-        # Causal mask: upper triangular
-        mask = np.triu(np.full((t, t), -1e9, dtype=np.float32), k=1)
-        scores += mask[None, None, :, :]
-
-        exp_s = np.exp(np.clip(scores - np.max(scores, axis=-1, keepdims=True), -50.0, 0.0))
-        attn_weights = exp_s / np.sum(exp_s, axis=-1, keepdims=True)
-
-        attn_out = attn_weights @ v
-        # [B, H, T, D_h] -> [B, T, D]
-        attn_out = attn_out.transpose(0, 2, 1, 3).reshape(b, t, d)
-        out_tensor = _from_numpy(np.ascontiguousarray(attn_out, dtype=np.float32))
-        return self.out_proj(out_tensor)
+        """Causal multi-head attention with RoPE and grouped-query heads, one differentiable path. There used to be
+        two: with an input that required grad (training) a single-head attention over the full width with no RoPE
+        (and a shape error under GQA), otherwise (inference) multi-head attention with RoPE in numpy - so a trained
+        model was evaluated as a different function."""
+        b, t, d = (int(v) for v in x.shape)
+        hh, kvh, hd = self.num_heads, self.num_kv_heads, self.head_dim
+        q = self.q_proj(x).reshape([b, t, hh, hd]).transpose(1, 2)  # [B, H, T, hd]
+        k = self.k_proj(x).reshape([b, t, kvh, hd]).transpose(1, 2)
+        v = self.v_proj(x).reshape([b, t, kvh, hd]).transpose(1, 2)
+        q, k = self.rope(q, k, t)
+        if kvh != hh:  # query head i reads kv head i // (hh / kvh)
+            rep = hh // kvh
+            k = k.unsqueeze(2).repeat(1, 1, rep, 1, 1).reshape([b, hh, t, hd])
+            v = v.unsqueeze(2).repeat(1, 1, rep, 1, 1).reshape([b, hh, t, hd])
+        scores = q.matmul(k.transpose(2, 3)) * (1.0 / math.sqrt(hd))
+        mask = _from_numpy(np.triu(np.full((t, t), -1e9, dtype=np.float32), k=1)).to(scores.dtype)
+        attn = (scores + mask).softmax(-1)
+        out = attn.matmul(v).transpose(1, 2).reshape([b, t, d])
+        return self.out_proj(out)
 
 
 class CausalTransformerDecoderLayer(Module):

@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
+from ._naming import internal_name as _internal_name
 
 __all__ = [
     "AnomalyError", "detect_anomaly", "precision_audit", "PrecisionReport", "estimate_memory", "MemoryEstimate",
@@ -493,15 +494,22 @@ class LRFinderResult:
 
 
 def _snapshot(model: Any) -> List[Tuple[_Tensor, np.ndarray]]:
-    return [(p, _np(p).copy()) for _, p in _params(model)]
+    """Parameters and buffers: training steps also move buffers (batch-norm running statistics), which a
+    parameters-only snapshot left changed after `lr_find`."""
+    ts = [p for _, p in _params(model)]
+    if hasattr(model, "named_buffers"):
+        seen = {id(t) for t in ts}
+        ts += [b for _, b in model.named_buffers() if isinstance(b, _Tensor) and id(b) not in seen]
+    return [(t, _np(t).copy()) for t in ts]
 
 
 def _restore(snap: List[Tuple[_Tensor, np.ndarray]]) -> None:
     from .primitives import no_grad
     with no_grad():
         for p, a in snap:
-            p.assign(_from_numpy(np.ascontiguousarray(a)))
-            p.set_grad(None)
+            p.assign(_from_numpy(np.ascontiguousarray(a).reshape(tuple(p.shape))).to(p.dtype))
+            if getattr(p, "requires_grad", False):
+                p.set_grad(None)
 
 
 def lr_find(model: Any, loss_fn: Callable[[Any, Any], _Tensor], data: Iterable[Tuple[Any, Any]],
@@ -763,7 +771,7 @@ class TrainingMonitor:
                 finite = a[np.isfinite(a)]
                 flat = a.reshape(-1, a.shape[-1]) if a.ndim >= 2 else a.reshape(1, -1)
                 dead = float(np.mean(np.all(flat == 0, axis=0))) if flat.size else 0.0
-                self._acts[name] = {"kind": type(module).__name__, "mean": float(finite.mean()) if finite.size else float("nan"),
+                self._acts[name] = {"kind": _internal_name(type(module)), "mean": float(finite.mean()) if finite.size else float("nan"),
                                     "std": float(finite.std()) if finite.size else float("nan"), "dead": dead,
                                     "nonfinite": float(1 - finite.size / max(a.size, 1))}
             return out

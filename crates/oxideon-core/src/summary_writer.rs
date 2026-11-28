@@ -1,5 +1,5 @@
 //! TensorBoard event files (`tfevents`): scalars, histograms and text, readable by TensorBoard, W&B and anything that reads
-//! TFRecord event logs. No protobuf or TensorFlow dependency: the few messages involved are encoded by hand.
+//! TFRecord event logs. No protobuf or the reference library dependency: the few messages involved are encoded by hand.
 //!
 //! ```no_run
 //! # use oxideon_core::summary_writer::SummaryWriter;

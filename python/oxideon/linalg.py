@@ -198,7 +198,7 @@ def pinv(
     out: Optional[Tensor] = None,
 ) -> Tensor:
     """The Moore-Penrose pseudo-inverse, from the SVD (or, with `hermitian`, the eigendecomposition), dropping singular
-    values at or below max(atol, rtol * largest); like PyTorch, rtol defaults to eps * max(m, n) when atol is not given
+    values at or below max(atol, rtol * largest); rtol defaults to eps * max(m, n) when atol is not given
     (and to 0 when it is). Computed in Rust."""
     A = _as_t(A)
     m, n = int(A.shape[-2]), int(A.shape[-1])
@@ -319,7 +319,7 @@ def cholesky_inverse(L: Tensor, upper: bool = False, *, out: Optional[Tensor] = 
 def qr(A: Tensor, mode: str = "reduced", *, out: Optional[Tuple[Tensor, Tensor]] = None) -> QRResult:
     """QR decomposition of a matrix or batch of matrices (`mode` "reduced" or "complete"). Computed in Rust: by the
     differentiable Householder QR when `A` requires grad (reduced, m >= n), otherwise by LAPACK-convention Householder
-    reflections (any shape; signs agree with NumPy and PyTorch)."""
+    reflections (any shape)."""
     if mode not in ("reduced", "complete", "economic"):
         raise ValueError(f"unsupported qr mode {mode!r} (expected 'reduced', 'complete' or 'economic')")
     A = _as_t(A)
@@ -401,10 +401,23 @@ def eig(A: Tensor, *, out: Optional[Tuple[Tensor, Tensor]] = None) -> EigResult:
     return EigResult(w, v)
 
 
+def _symmetric_from_triangle(A: Tensor, UPLO: str) -> Tensor:
+    """The symmetric matrix that the `UPLO` triangle of `A` defines (the other triangle is ignored, as in torch and
+    numpy; it used to be mixed in). Gradients still flow to `A` the way torch's eigh backward does."""
+    if UPLO not in ("L", "U"):
+        raise ValueError(f"UPLO must be 'L' or 'U', got {UPLO!r}")
+    if UPLO == "L":
+        tri = A.tril() + A.tril(-1).transpose(-2, -1)
+    else:
+        tri = A.triu() + A.triu(1).transpose(-2, -1)
+    return A + (tri - A).detach()
+
+
 def eigh(A: Tensor, UPLO: str = "L", *, out: Optional[Tuple[Tensor, Tensor]] = None) -> EigResult:
-    """Computes eigenvalues and eigenvectors of a complex Hermitian or real symmetric matrix."""
+    """Computes eigenvalues and eigenvectors of a complex Hermitian or real symmetric matrix (only the `UPLO`
+    triangle is read)."""
     if isinstance(A, Tensor):
-        w, v = A.eigh()
+        w, v = _symmetric_from_triangle(A, UPLO).eigh()
     else:
         arr = _to_np(A)
         w_np, v_np = np.linalg.eigh(arr, UPLO=UPLO)
@@ -431,9 +444,9 @@ def eigvals(A: Tensor, *, out: Optional[Tensor] = None) -> Tensor:
 
 
 def eigvalsh(A: Tensor, UPLO: str = "L", *, out: Optional[Tensor] = None) -> Tensor:
-    """Computes the eigenvalues of a Hermitian or real symmetric matrix."""
+    """Computes the eigenvalues of a Hermitian or real symmetric matrix (only the `UPLO` triangle is read)."""
     if isinstance(A, Tensor):
-        res = A.eigvalsh()
+        res = _symmetric_from_triangle(A, UPLO).eigvalsh()
     else:
         arr = _to_np(A)
         w_np = np.linalg.eigvalsh(arr, UPLO=UPLO)
@@ -557,21 +570,17 @@ def matrix_exp(A: Tensor, *, out: Optional[Tensor] = None) -> Tensor:
             return out
         return res
     arr = _to_np(A)
-    try:
-        import scipy.linalg
-        res_np = scipy.linalg.expm(arr)
-    except Exception:
-        norm_a = np.linalg.norm(arr, ord=np.inf, axis=(-2, -1), keepdims=True)
-        k = np.maximum(0, np.ceil(np.log2(np.maximum(norm_a, 1.0)))).astype(int)
-        max_k = int(np.max(k))
-        scaled_a = arr / (2.0 ** max_k)
-        res_np = np.eye(arr.shape[-1], dtype=arr.dtype)
-        term = np.eye(arr.shape[-1], dtype=arr.dtype)
-        for i in range(1, 20):
-            term = np.matmul(term, scaled_a) / i
-            res_np = res_np + term
-        for _ in range(max_k):
-            res_np = np.matmul(res_np, res_np)
+    norm_a = np.linalg.norm(arr, ord=np.inf, axis=(-2, -1), keepdims=True)
+    k = np.maximum(0, np.ceil(np.log2(np.maximum(norm_a, 1.0)))).astype(int)
+    max_k = int(np.max(k))
+    scaled_a = arr / (2.0 ** max_k)
+    res_np = np.eye(arr.shape[-1], dtype=arr.dtype)
+    term = np.eye(arr.shape[-1], dtype=arr.dtype)
+    for i in range(1, 20):
+        term = np.matmul(term, scaled_a) / i
+        res_np = res_np + term
+    for _ in range(max_k):
+        res_np = np.matmul(res_np, res_np)
 
     res = _wrap(res_np, like=A)
     if out is not None:
@@ -743,7 +752,7 @@ def lu(A: Tensor, pivot: bool = True) -> Tuple[Tensor, Tensor, Tensor]:
 
 
 def lu_factor(A: Tensor, pivot: bool = True) -> Tuple[Tensor, Tensor]:
-    """The compact LU factorization with partial pivoting, as `torch.linalg.lu_factor`: `LU` holds L (unit diagonal,
+    """The compact LU factorization with partial pivoting: `LU` holds L (unit diagonal,
     below) and U (on and above the diagonal), `pivots` the 1-based row interchanges (int32). Batched input is
     supported. Computed in Rust (LAPACK getrf)."""
     if not pivot:
@@ -757,7 +766,7 @@ def lu_factor(A: Tensor, pivot: bool = True) -> Tuple[Tensor, Tensor]:
 
 
 def lu_solve(LU: Tensor, pivots: Tensor, B: Tensor, *, left: bool = True, out: Optional[Tensor] = None) -> Tensor:
-    """Solves A X = B (or X A = B with left=False) from `lu_factor`'s result (1-based pivots, as in PyTorch).
+    """Solves A X = B (or X A = B with left=False) from `lu_factor`'s result (1-based pivots).
     Computed in Rust (LAPACK getrs); batched factors are supported."""
     from .oxideon import _lu_solve
     res = _lu_solve(_as_t(LU), _as_t(pivots), _as_t(B), left)
@@ -786,7 +795,7 @@ def solve_triangular(
             a_eff = (A.triu(1) if upper else A.tril(-1)) + eye_n
         b_1d = B.ndim == 1
         b_eff = B.unsqueeze(-1) if b_1d else B
-        batch = np.broadcast_shapes(tuple(a_eff.shape[:-2]), tuple(b_eff.shape[:-2]))  # torch broadcasts the batch dims
+        batch = np.broadcast_shapes(tuple(a_eff.shape[:-2]), tuple(b_eff.shape[:-2]))  # broadcast batch dims
         if tuple(a_eff.shape[:-2]) != batch:
             a_eff = a_eff.expand(list(batch) + list(a_eff.shape[-2:]))
         if tuple(b_eff.shape[:-2]) != batch:
@@ -805,11 +814,12 @@ def solve_triangular(
 
     a_arr = _to_np(A)
     b_arr = _to_np(B)
-    try:
-        import scipy.linalg as sla
-        res_np = sla.solve_triangular(a_arr, b_arr, lower=not upper, unit_diagonal=unitriangular)
-    except Exception:
-        res_np = np.linalg.solve(a_arr, b_arr)
+    if unitriangular:
+        eye_np = np.eye(a_arr.shape[-1], dtype=a_arr.dtype)
+        a_arr = (np.triu(a_arr, 1) if upper else np.tril(a_arr, -1)) + eye_np
+    else:
+        a_arr = np.triu(a_arr) if upper else np.tril(a_arr)
+    res_np = np.linalg.solve(a_arr, b_arr)
     res = _wrap(res_np, like=B)
     if out is not None:
         out.zero_()
@@ -840,7 +850,7 @@ def vecdot(x: Tensor, y: Tensor, dim: int = -1, *, out: Optional[Tensor] = None)
 
 
 def vander(x: Tensor, N: Optional[int] = None, increasing: bool = True) -> Tensor:
-    """Generates a Vandermonde matrix with columns x**0, x**1, ... as `torch.linalg.vander` (`increasing=False` reverses them)."""
+    """Generates a Vandermonde matrix with columns x**0, x**1, ... (`increasing=False` reverses them)."""
     if isinstance(x, Tensor):
         n_cols = x.shape[-1] if N is None else int(N)
         if increasing:
@@ -1032,7 +1042,7 @@ def polar(A: Any) -> PolarResult:
 
 
 def matmul(input: Tensor, other: Tensor) -> Tensor:
-    """Matrix product (an alias of `Tensor.matmul`, as `torch.linalg.matmul`)."""
+    """Matrix product (an alias of `Tensor.matmul`)."""
     return input.matmul(other)
 
 

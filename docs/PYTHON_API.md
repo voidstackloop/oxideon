@@ -50,9 +50,9 @@ rand  = ox.rand([3, 4])
 randn = ox.randn([3, 4])
 
 # Construction from Python lists or NumPy arrays
-t1 = ox.Tensor([1.0, 2.0, 3.0, 4.0], shape=[2, 2])
+t1 = ox.NdArray([1.0, 2.0, 3.0, 4.0], shape=[2, 2])
 np_array = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
-t2 = ox.from_numpy(np_array)
+t2 = ox.from_ndarray(np_array)
 
 # Conversions
 np_arr = t1.to_numpy()
@@ -63,7 +63,7 @@ Oxideon supports zero-copy strided views across transpose, slicing, negative ste
 ```python
 import oxideon as ox
 
-x = ox.Tensor.arange(0.0, 24.0, 1.0).reshape([2, 3, 4])
+x = ox.NdArray.arange(0.0, 24.0, 1.0).reshape([2, 3, 4])
 
 # Zero-copy transformations
 x_transposed = x.transpose(1, 2)
@@ -79,7 +79,7 @@ Exact reverse-mode autograd with support for arbitrary higher-order derivatives 
 ```python
 import oxideon as ox
 
-x = ox.Tensor([3.0], shape=[1]).requires_grad_(True)
+x = ox.NdArray([3.0], shape=[1]).requires_grad_(True)
 y = x ** 3 + 2.0 * x
 
 # 1st-order gradient: dy/dx = 3*x^2 + 2 = 29.0
@@ -96,7 +96,7 @@ print("Second derivative:", x.grad().to_numpy())
 
 ## 2. Neural Network Modules (`ox.nn`)
 
-All layers subclass `ox.nn.Module`, providing parameter tracking, device migration, and forward execution:
+All layers subclass `ox.nn.Unit`, providing parameter tracking, device migration, and forward execution:
 
 ### Feed-Forward & Convolutions
 ```python
@@ -140,7 +140,7 @@ vit = ox.VisionTransformer(
 )
 
 # Sequential Container
-model = ox.Sequential(
+model = ox.Series(
     ox.Linear(64, 128),
     ox.ReLU(),
     ox.Linear(128, 10),
@@ -159,15 +159,15 @@ Available under `ox.functional` and alias `ox.F`:
 import numpy as np
 import oxideon as ox
 
-logits = ox.Tensor.randn([4, 10])
-targets = ox.from_numpy(np.array([1, 2, 3, 4], dtype=np.int64))
-float_targets = ox.Tensor.randn([4])
-predictions = ox.Tensor.randn([4])
-anchor = ox.Tensor.randn([4, 8])
-positive = ox.Tensor.randn([4, 8])
-negative = ox.Tensor.randn([4, 8])
-log_probs = ox.Tensor.randn([8, 2, 5])
-ctc_targets = ox.from_numpy(np.array([[1, 2], [3, 1]], dtype=np.int64))
+logits = ox.NdArray.randn([4, 10])
+targets = ox.from_ndarray(np.array([1, 2, 3, 4], dtype=np.int64))
+float_targets = ox.NdArray.randn([4])
+predictions = ox.NdArray.randn([4])
+anchor = ox.NdArray.randn([4, 8])
+positive = ox.NdArray.randn([4, 8])
+negative = ox.NdArray.randn([4, 8])
+log_probs = ox.NdArray.randn([8, 2, 5])
+ctc_targets = ox.from_ndarray(np.array([[1, 2], [3, 1]], dtype=np.int64))
 
 loss_ce  = ox.cross_entropy(logits, targets)
 loss_bce = ox.binary_cross_entropy_with_logits(logits[:, 0], float_targets)
@@ -189,7 +189,7 @@ loss_ctc     = ox.ctc_loss(log_probs, ctc_targets)
 ```python
 import oxideon as ox
 
-model = ox.Sequential(ox.Linear(8, 4), ox.ReLU(), ox.Linear(4, 2))
+model = ox.Series(ox.Linear(8, 4), ox.ReLU(), ox.Linear(4, 2))
 
 # Stochastic Gradient Descent with momentum
 opt_sgd = ox.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
@@ -208,7 +208,7 @@ opt_sophia = ox.optim.Sophia(model.parameters(), lr=1e-4)
 ```python
 import oxideon as ox
 
-model = ox.Sequential(ox.Linear(8, 4), ox.Linear(4, 2))
+model = ox.Series(ox.Linear(8, 4), ox.Linear(4, 2))
 optimizer = ox.optim.SGD(model.parameters(), lr=0.01)
 
 # Cosine Annealing
@@ -231,19 +231,19 @@ Oxideon features high-performance data pipelines optimized with direct contiguou
 import oxideon as ox
 
 # Wrap tensors into dataset
-x_data = ox.Tensor.randn([10000, 64])
-y_data = ox.Tensor.randn([10000, 1])
-dataset = ox.TensorDataset(x_data, y_data)
+x_data = ox.NdArray.randn([10000, 64])
+y_data = ox.NdArray.randn([10000, 1])
+dataset = ox.ArraySource(x_data, y_data)
 
 # High-throughput DataLoader
-loader = ox.DataLoader(
+loader = ox.BatchLoader(
     dataset,
     batch_size=64,
     shuffle=True,       # Uses single-permutation array slicing (9x faster)
     drop_last=False,
 )
 
-model = ox.Sequential(ox.Linear(64, 1))
+model = ox.Series(ox.Linear(64, 1))
 
 # Iterate across batches with zero per-sample indexing overhead
 for batch_x, batch_y in loader:
@@ -254,8 +254,8 @@ for batch_x, batch_y in loader:
 ```python
 import oxideon as ox
 
-dataset = ox.TensorDataset(ox.Tensor.randn([100, 8]), ox.Tensor.randn([100, 1]))
-train_set, val_set = ox.data.random_split(dataset, [0.8, 0.2], seed=42)
+dataset = ox.ArraySource(ox.NdArray.randn([100, 8]), ox.NdArray.randn([100, 1]))
+train_set, val_set = ox.data.split_randomly(dataset, [0.8, 0.2], seed=42)
 ```
 
 ---
@@ -269,14 +269,14 @@ Includes automatic gradient clipping, real-time visual progress bars with throug
 import numpy as np
 import oxideon as ox
 
-model = ox.Sequential(ox.Linear(8, 4), ox.ReLU(), ox.Linear(4, 2))
+model = ox.Series(ox.Linear(8, 4), ox.ReLU(), ox.Linear(4, 2))
 optimizer = ox.optim.Adam(model.parameters(), lr=1e-3)
-train_loader = ox.DataLoader(
-    ox.TensorDataset(ox.Tensor.randn([64, 8]), ox.from_numpy(np.zeros(64, dtype=np.int64))),
+train_loader = ox.BatchLoader(
+    ox.ArraySource(ox.NdArray.randn([64, 8]), ox.from_ndarray(np.zeros(64, dtype=np.int64))),
     batch_size=16,
 )
-val_loader = ox.DataLoader(
-    ox.TensorDataset(ox.Tensor.randn([32, 8]), ox.from_numpy(np.zeros(32, dtype=np.int64))),
+val_loader = ox.BatchLoader(
+    ox.ArraySource(ox.NdArray.randn([32, 8]), ox.from_ndarray(np.zeros(32, dtype=np.int64))),
     batch_size=16,
 )
 
@@ -285,8 +285,8 @@ trainer = ox.Trainer(
     optimizer=optimizer,
     criterion=ox.cross_entropy,
     callbacks=[
-        ox.callbacks.EarlyStopping(patience=5, monitor="val_loss"),
-        ox.callbacks.ModelCheckpoint("best_model.ox", monitor="val_loss", save_best_only=True),
+        ox.callbacks.StopWhenStalled(patience=5, monitor="val_loss"),
+        ox.callbacks.CheckpointSaver("best_model.ox", monitor="val_loss", save_best_only=True),
     ],
     max_grad_norm=1.0,
     debug=False,         # Set debug=True for deep tensor audits (NaN/Inf, grad norms)
@@ -306,7 +306,7 @@ See [INFERENCE_AND_LLM.md](INFERENCE_AND_LLM.md) for full architectural document
 - `ox.StandardKVCache`: Sliding-window and append-only multi-head KV cache.
 - `ox.SpeculativeDraftDecoder`: Draft-and-verify speculative autoregressive acceleration.
 - `ox.flash_attention_forward`: Exact FlashAttention-2 online softmax tiling.
-- `ox.TiledAttention`: FlashAttention-2 `Module` interface.
+- `ox.TiledAttention`: FlashAttention-2 `Unit` interface.
 - `ox.BPETokenizer`: Subword tokenizer with frequency-aggregated merge training.
 - `ox.StreamingSinkCache`: Attention sinks + recent window eviction.
 - `ox.ScoredEvictionCache`: H2O / TOVA / SnapKV score-guided eviction.
@@ -348,18 +348,18 @@ ox.set_debug(True)
 print("Is debug enabled?", ox.is_debug())
 
 # 2. Contextual Debug Scope
-model = ox.Sequential(ox.Linear(4, 2))
-x = ox.Tensor.randn([3, 4])
+model = ox.Series(ox.Linear(4, 2))
+x = ox.NdArray.randn([3, 4])
 with ox.debug_mode(True):
     out = model(x)
 
 # 3. Dedicated Oxideon Logger
-logger = ox.get_logger("inference")
+logger = ox.logger_for("inference")
 logger.info("Initializing KV cache blocks")
 logger.debug("Allocated physical block ID: 12")
 
 # 4. In-Flight Tensor Health Verification
-t = ox.Tensor.randn([10, 10])
+t = ox.NdArray.randn([10, 10])
 ox.check_nan(t, name="activation_layer_1")
 ox.debug_tensor(t, name="latent_vectors")
 ```
@@ -435,6 +435,9 @@ Oxideon natively integrates 52 high-level features across 10 flagship systems an
 7. **Adaptive Conformal Prediction Sets (`ox.AdaptivePredictionSets`, `ox.ConformalizedQuantileRegression`, `ox.MondrianConformalGroup`)**
    - Adaptive non-conformity prediction sets (APS), conformalized quantile regression (CQR) intervals, and group coverage.
    - Methods: `aps.calibrate(probs, labels)`, `aps.predict(probs) -> List[List[int]]`.
+   - `ox.RegularizedAdaptivePredictionSets(alpha, lam=0.01, k_reg=1)` (RAPS): APS plus a rank penalty, giving smaller sets with the same `1 - alpha` coverage.
+   - `ox.conformal_quantile(scores, alpha)`: the exact split-conformal threshold (the `ceil((n + 1)(1 - alpha))`-th smallest score, `inf` when the calibration set is too small). Every class above uses it.
+   - Calibration helpers (`ox.calibration`): `adaptive_calibration_error` (equal-mass bins), `PlattScaling` and `IsotonicCalibration` (binary score calibration, fitted in Rust), and `TemperatureScaling.fit`, which now finds the exact NLL minimiser.
 
 8. **Synaptic Intelligence Continual Learning (`ox.PathIntegralRegularizer`, `ox.MemoryReplayBuffer`)**
    - Path-integral synaptic importance tracking $\Omega$ and reservoir sampling replay buffer.
@@ -657,7 +660,7 @@ Oxideon natively integrates 52 high-level features across 10 flagship systems an
 ### Tabular Synthetic Data Generation (`ox.synthetic_data`)
 - `GaussianCopulaSynthesizer()`: Generates tabular data preserving marginal distributions and Gaussian copula rank correlation.
 - `CTGANGenerator(latent_dim=16, output_dim=10, hidden_dim=32)`: Conditional tabular GAN generator network.
-- `DifferentialPrivacySynthesizer(epsilon=1.0, num_bins=10)`: Differentially private noisy histogram synthesizer under Laplace mechanism.
+- `DifferentialPrivacySynthesizer(epsilon=1.0, num_bins=10, bounds=None)`: noisy-histogram synthesizer under the Laplace mechanism. Pass public `bounds=(lo, hi)` for an epsilon-DP result; without them the bin edges reveal the data min and max (a warning says so).
 
 ### Evidential Deep Learning & Uncertainty (`ox.uncertainty_quant`)
 - `DirichletLoss(kl_weight=0.01)`: Places a Dirichlet prior over class predictions (Sensoy et al., NeurIPS 2018).
@@ -688,7 +691,7 @@ operations stay differentiable; the ones that go through NumPy (marked *no graph
   `broadcast_shapes`, `broadcast_to`, `broadcast_tensors`, `combinations(x, r, with_replacement)`, `msort`.
 - **Elementwise math:** `lerp`, `float_power` (float64), `addcmul`, `addcdiv`, `sgn`, `positive`, `negative`, `trunc` / `fix`,
   `frac`, `square`, `lgamma`, `mvlgamma`, `signbit`\*, `gcd`\*, `lcm`\*, `ldexp`\*, `frexp`\*, `nextafter`\*, `logspace`, `vander`.
-- **Predicates and metadata:** `isnan`, `isinf`, `isfinite`, `isposinf`, `isneginf`, `isreal`, `is_tensor`, `numel`, `result_type`.
+- **Predicates and metadata:** `isnan`, `isinf`, `isfinite`, `isposinf`, `isneginf`, `isreal`, `is_array`, `element_count`, `result_type`.
 - **Reductions:** `logsumexp` (several dims, no overflow, differentiable), `cumulative_logsumexp`, `var_mean`, `std_mean`,
   `aminmax`, `count_nonzero`, `renorm`, `scatter_reduce` (in Rust; `sum` and `mean` differentiable; `prod`, `amax`, `amin`;
   `include_self`), `histogramdd`\*.
@@ -700,7 +703,7 @@ operations stay differentiable; the ones that go through NumPy (marked *no graph
 
 ### Tensor methods (`ox.tensor_methods`)
 
-Importing oxideon also attaches 149 convenience methods to `Tensor` (`ox.tensor_methods.ADDED` lists them):
+Importing oxideon also attaches 149 convenience methods to `NdArray` (`ox.tensor_methods.ADDED` lists them):
 
 - **Method forms** of the functions above and of `amax`, `amin`, `outer`, `inner`, `dot`, `vdot`, `mv`, `allclose`, `isclose`, `unique`,
   `unique_consecutive`, `diagflat`, `deg2rad`, `rad2deg`, `histogram`, plus `x.where(cond, y)` and `x.trace()`.
@@ -709,7 +712,7 @@ Importing oxideon also attaches 149 convenience methods to `Tensor` (`ox.tensor_
   `new_full`, `reshape_as`, `sum_to_size`, `split_with_sizes`, `is_same_size`, `is_nonzero`, `element_size`.
 - **In-place forms** (`x.exp_()`, `x.clamp_min_(0)`, `x.lerp_(y, 0.1)`, `x.addcmul_(a, b, value=)`, the comparison, logical and bitwise
   ones, ...). They keep the shape, refuse a float result in an integer tensor, refuse a tensor that requires grad
-  outside `ox.no_grad()`, and refuse non-contiguous views.
+  outside `ox.gradients_off()`, and refuse non-contiguous views.
 
 `true_divide` / `divide` return a float tensor for integer inputs; note that the `/` operator on two integer
 tensors still truncates (`7 / 2 == 3`).
@@ -771,11 +774,11 @@ Extended operators, factorizations, special functions, layers, optimizers, and s
 - **`ox.special`:** `hermite_polynomial_he`, `shifted_chebyshev_polynomial_t/u/v/w`, `modified_bessel_i0`, `modified_bessel_i1`.
 - **`ox.fft`:** `hfft2`, `hfftn`, `ihfft2`, `ihfftn` (complex values as a trailing (real, imag) dimension, like the rest of `ox.fft`).
 - **`ox.nn`:** `MaxPool1d/2d/3d` and `AdaptiveMaxPool1d/2d/3d` with the new options, `LPPool3d`, `LazyConv1d`, `LazyConv3d`,
-  `LazyConvTranspose1d/2d/3d`, `CrossMapLRN2d`, `Buffer` (`self.stats = nn.Buffer(t)` registers a buffer),
-  `UninitializedParameter` / `UninitializedBuffer` / `is_lazy`, `RNNCellBase`, `LinearCrossEntropyLoss`, and the deprecated
-  `NLLLoss2d` and `Container`.
+  `LazyConvTranspose1d/2d/3d`, `CrossMapLRN2d`, `StateBuffer` (`self.stats = nn.StateBuffer(t)` registers a buffer),
+  `PendingWeight` / `PendingBuffer` / `is_lazy`, `RNNCellBase`, `LinearCrossEntropyLoss`, and the deprecated
+  `NLLLoss2d` and `UnitContainer`.
 - **`ox.optim.SparseAdam`:** lazy Adam for embedding tables (only rows with a non-zero gradient are updated).
-- **`ox.data`:** `DistributedSampler` (with `set_epoch`) and `StackDataset`.
+- **`ox.data`:** `ShardSampler` (with `set_epoch`) and `ZippedSource`.
 
 
 ## 24. Reasoning toolkit (`ox.reasoning`)
@@ -823,7 +826,7 @@ import oxideon as ox
 
 # Nested container tree transformations
 batch = {"inputs": ox.ones([4, 8]), "targets": [ox.zeros([4]), ox.ones([4])]}
-scaled = ox.tree_map(lambda t: t * 2.0, batch)
+scaled = ox.map_leaves(lambda t: t * 2.0, batch)
 ox.assert_same_structure(batch, scaled)
 ox.assert_finite(scaled)
 dims = ox.assert_shapes([(scaled["inputs"], ("B", "D")), (scaled["targets"][0], ("B",))])
@@ -834,10 +837,10 @@ y = layer(scaled["inputs"])
 flops = ox.count_flops(layer, scaled["inputs"])
 ```
 
-- **Nested Container & Tree Mapping (`ox.treemap`, `ox.utils.treemap`)** - `tree_flatten`, `tree_unflatten`, `tree_leaves`, `tree_schema`, `tree_map`, `tree_map_`, `tree_map_only`, `tree_all`, `tree_any`, `tree_all_only`, `tree_any_only`, `broadcast_tree_prefix`, `flatten_nested`, `assert_same_structure`, `pack_sequence_as`, `map_structure`, `is_nested`, `tree_is_leaf`, `register_tree_node`, `unregister_tree_node`, `TreeSchema`, and `LeafSchema`.
+- **Nested Container & Tree Mapping (`ox.treemap`, `ox.utils.treemap`)** - `flatten_tree`, `unflatten_tree`, `tree_leaf_list`, `tree_schema`, `map_leaves`, `map_leaves_inplace`, `map_leaves_of_type`, `all_leaves`, `any_leaf`, `all_leaves_of_type`, `any_leaf_of_type`, `broadcast_tree_prefix`, `flatten_nested`, `assert_same_structure`, `pack_sequence_as`, `map_structure`, `is_nested`, `is_tree_leaf`, `register_tree_node`, `unregister_tree_node`, `TreeSchema`, and `LeafSchema`.
 - **Parameterizations, Fusion & Pruning (`ox.nn.utils`)** - `weight_norm` / `remove_weight_norm`, `spectral_norm` / `remove_spectral_norm`, `bind_reparam` / `unbind_reparam` / `has_reparam` / `cache_reparam` (`ox.nn.utils.reparam`), `fuse_conv_batchnorm` / `fuse_conv_batchnorm_weights` / `fuse_linear_batchnorm` / `fuse_linear_batchnorm_weights` (`ox.nn.utils.fusion`), `ln_structured_prune` / `mask_prune` / `identity_prune` / `is_pruned` (`ox.nn.utils.prune`), `fast_init`, `apply_with_weights`, `total_norm`, `clip_grad_norm_` (`error_if_nonfinite`), `freeze_module_types`, and `freeze_by_prefix`.
-- **Dataset Combinators, Samplers & Folder/Tabular Loaders (`ox.data`, `ox.utils`)** - Functional `Dataset` pipeline methods `.map()`, `.filter()`, `.cache()`, `.repeat()`, `.take()`, `.skip()`, and `.window()` (`MappedDataset`, `FilteredDataset`, `CachedDataset`, `RepeatedDataset`, `TakenDataset`, `SkippedDataset`, `WindowedDataset`); `padded_collate`, `to_tensors`, `stratified_split`, `BalancedClassSampler`, `LengthBucketSampler`, `InfiniteDataLoader`, and `cycle_batches`; directory, sequence, and structured-file builders `image_folder_dataset`, `text_folder_dataset`, `audio_folder_dataset`, `csv_dataset`, `jsonl_dataset`, `sliding_window_dataset`, `split_dataset`, `read_wav_tensor`, `save_wav_tensor`, `VocabularyIndex`, and `build_vocabulary`; `pad_sequences`, `one_hot_encode`, `axis_normalize`, `compute_class_weight`, `compute_sample_weight`, `pack_batch`, and `unpack_batch`; plus `padding_side` support on `pad_sequence`, `unpad_sequence`, and `unpack_sequence` (`ox.nn.utils.rnn`).
+- **Dataset Combinators, Samplers & Folder/Tabular Loaders (`ox.data`, `ox.utils`)** - Functional `DataSource` pipeline methods `.map()`, `.filter()`, `.cache()`, `.repeat()`, `.take()`, `.skip()`, and `.window()` (`MappedDataset`, `FilteredDataset`, `CachedDataset`, `RepeatedDataset`, `TakenDataset`, `SkippedDataset`, `WindowedDataset`); `padded_collate`, `to_tensors`, `stratified_split`, `BalancedClassSampler`, `LengthBucketSampler`, `InfiniteDataLoader`, and `cycle_batches`; directory, sequence, and structured-file builders `image_folder_dataset`, `text_folder_dataset`, `audio_folder_dataset`, `csv_dataset`, `jsonl_dataset`, `sliding_window_dataset`, `split_dataset`, `read_wav_tensor`, `save_wav_tensor`, `VocabularyIndex`, and `build_vocabulary`; `pad_sequences`, `one_hot_encode`, `axis_normalize`, `compute_class_weight`, `compute_sample_weight`, `pack_batch`, and `unpack_batch`; plus `padding_side` support on `pad_batch`, `unpad_batch`, and `unpack_variable_batch` (`ox.nn.utils.rnn`).
 - **Checkpointing, Config Registry & EMA (`ox.utils`, `ox.serialization`)** - `save_sharded` and `load_sharded` (multi-file `.safetensors` sharding with `.safetensors.index.json` manifests), `CheckpointVault` (rotating directory checkpoints with `max_to_keep`), `ShadowWeightEMA` (`average_parameters()` evaluation swap), `fetch_artifact` and `verify_checksum` (SHA-256/MD5 verification and path-safe archive extraction), `SerializationScope` / `serialization_scope`, `register_serializable`, `serialize_config`, and `deserialize_config`.
-- **Profiling, Memory Footprint, Architecture Graphs, Hooks & Numerical Checks (`ox.utils`, `ox.testing`, `ox.profiler`)** - `FlopProfiler` and `count_flops` (`ox.utils.flops`), `MemoryFootprint` and `estimate_memory_footprint`, `MicroTimer` / `TimingReport` / `TimingComparison` (`ox.utils.timing`), `collect_runtime_info` / `format_runtime_info` (`ox.utils.sysinfo`), `HookHandle` and `ephemeral_hook` (`ox.utils.hooks`), `model_to_dot` and `model_to_mermaid` (`ox.utils.graph_viz`), `chrome_trace_handler`, `ProgressBar`, `SummaryWriter` (`add_scalar`, `add_scalars`, `add_histogram`, `add_image`, `add_images`, `add_hparams`, `add_graph`), `gradcheck`, `gradgradcheck`, `assert_finite`, and `assert_shapes`.
+- **Profiling, Memory Footprint, Architecture Graphs, Hooks & Numerical Checks (`ox.utils`, `ox.testing`, `ox.profiler`)** - `FlopProfiler` and `count_flops` (`ox.utils.flops`), `MemoryFootprint` and `estimate_memory_footprint`, `MicroTimer` / `TimingReport` / `TimingComparison` (`ox.utils.timing`), `collect_runtime_info` / `format_runtime_info` (`ox.utils.sysinfo`), `HookHandle` and `ephemeral_hook` (`ox.utils.hooks`), `model_to_dot` and `model_to_mermaid` (`ox.utils.graph_viz`), `chrome_trace_handler`, `ProgressBar`, `SummaryWriter` (`add_scalar`, `add_scalars`, `add_histogram`, `add_image`, `add_images`, `add_hparams`, `add_graph`), `check_gradients`, `check_second_gradients`, `assert_finite`, and `assert_shapes`.
 - **Vision Annotation & Image Grids (`ox.vision.utils`)** - `image_grid`, `save_image` (pure-Python PNG encoder writing to paths or binary streams), `draw_bounding_boxes` (with built-in bitmap font labels), `draw_segmentation_masks`, and `draw_keypoints` (with visibility flags and skeleton `connectivity`).
 

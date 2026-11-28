@@ -68,7 +68,10 @@ def pairwise_distances(
 
 
 class KMeans:
-    """K-Means vector quantization and clustering algorithm."""
+    """K-Means vector quantization and clustering algorithm: k-means++ seeding, Lloyd iterations until the labels
+    stop changing (or `max_iter`), best of `n_init` runs. Runs in the native engine (float64); a numpy fallback
+    (one run) covers an older compiled extension, where `tol` is relative to the data's mean feature variance (as sklearn; it
+    was an absolute centre shift, so data on a small scale stopped after one iteration)."""
 
     def __init__(
         self,
@@ -76,6 +79,7 @@ class KMeans:
         max_iter: int = 300,
         tol: float = 1e-4,
         random_state: Optional[int] = None,
+        n_init: int = 1,
     ):
         if n_clusters < 1:
             raise ValueError(f"n_clusters must be >= 1, got {n_clusters}")
@@ -83,6 +87,9 @@ class KMeans:
             raise ValueError(f"max_iter must be >= 1, got {max_iter}")
         if tol < 0.0:
             raise ValueError(f"tol must be >= 0, got {tol}")
+        if n_init < 1:
+            raise ValueError(f"n_init must be >= 1, got {n_init}")
+        self.n_init = int(n_init)
         self.n_clusters = n_clusters
         self.max_iter = max_iter
         self.tol = tol
@@ -103,6 +110,22 @@ class KMeans:
             raise ValueError(f"n_samples ({n_samples}) must be >= n_clusters ({self.n_clusters})")
 
         rng = np.random.RandomState(self.random_state)
+        try:
+            from .oxideon import _kmeans_fit
+        except ImportError:
+            _kmeans_fit = None
+        if _kmeans_fit is not None:
+            x64 = np.ascontiguousarray(x_np, dtype=np.float64)
+            seed = int(rng.randint(0, 2 ** 31 - 1))
+            centers, labels, inertia = _kmeans_fit(x64.reshape(-1).tolist(), n_samples, n_features, int(self.n_clusters),
+                                                   int(self.max_iter), self.n_init, seed)
+            self._centers64 = np.asarray(centers, dtype=np.float64).reshape(self.n_clusters, n_features)
+            self.cluster_centers_ = _from_numpy(np.ascontiguousarray(self._centers64, dtype=np.float32))
+            self.labels_ = np.asarray(labels, dtype=np.int64)
+            self.inertia_ = float(inertia)
+            return self
+        x_np = x_np.astype(np.float64)
+        tol_abs = self.tol * float(np.mean(np.var(x_np, axis=0)))  # sklearn's scale-free tolerance
 
         # Precompute x_sq once for fast GEMM-based distance evaluation: ||x - c||^2 = ||x||^2 + ||c||^2 - 2 x.c
         x_sq = np.sum(x_np ** 2, axis=1, keepdims=True)
@@ -110,10 +133,10 @@ class KMeans:
         # k-means++ initialization
         centers = [x_np[rng.choice(n_samples)]]
         for _ in range(1, self.n_clusters):
-            curr_c = np.array(centers, dtype=np.float32)
+            curr_c = np.array(centers, dtype=np.float64)
             c_sq = np.sum(curr_c ** 2, axis=1, keepdims=True).T
             dists_sq = np.maximum(0.0, x_sq + c_sq - 2.0 * np.dot(x_np, curr_c.T))
-            dists = np.min(dists_sq, axis=1)
+            dists = np.min(dists_sq, axis=1).astype(np.float64)  # float64 so the k-means++ probabilities sum to 1
             total_d = float(np.sum(dists))
             if total_d > 1e-12:
                 probs = dists / total_d
@@ -121,7 +144,7 @@ class KMeans:
             else:
                 next_center = x_np[rng.choice(n_samples)]
             centers.append(next_center)
-        centers = np.array(centers, dtype=np.float32)
+        centers = np.array(centers, dtype=np.float64)
 
         # Iterative expectation-maximization
         for it in range(self.max_iter):
@@ -137,15 +160,17 @@ class KMeans:
                 else:
                     new_centers[k] = x_np[rng.choice(n_samples)]
 
-            shift = np.linalg.norm(new_centers - centers)
+            shift = float(np.sum((new_centers - centers) ** 2))
             centers = new_centers
-            if shift < self.tol:
+            if shift <= tol_abs:
                 break
 
+        self._centers64 = np.asarray(centers, dtype=np.float64)
         self.cluster_centers_ = _from_numpy(np.ascontiguousarray(centers, dtype=np.float32))
-        self.labels_ = labels
         c_sq = np.sum(centers ** 2, axis=1, keepdims=True).T
         dists = np.maximum(0.0, x_sq + c_sq - 2.0 * np.dot(x_np, centers.T))
+        # labels from the FINAL centres (the loop's labels predate the last update), consistent with inertia_/predict
+        self.labels_ = np.argmin(dists, axis=1)
         self.inertia_ = float(np.sum(np.min(dists, axis=1)))
         return self
 
@@ -156,7 +181,11 @@ class KMeans:
         x_np = x.to_numpy() if isinstance(x, _Tensor) else np.asarray(x, dtype=np.float32)
         if x_np.ndim == 1:
             x_np = np.expand_dims(x_np, 0)
-        centers = self.cluster_centers_.to_numpy()
+        # float64 distances to the float64 centres fit() assigned with: float32 ones flipped near-ties, so
+        # predict(x) disagreed with labels_ on the training data
+        centers = getattr(self, "_centers64", None)
+        centers = self.cluster_centers_.to_numpy().astype(np.float64) if centers is None else centers
+        x_np = np.asarray(x_np, dtype=np.float64)
         x_sq = np.sum(x_np ** 2, axis=1, keepdims=True)
         c_sq = np.sum(centers ** 2, axis=1, keepdims=True).T
         dists = np.maximum(0.0, x_sq + c_sq - 2.0 * np.dot(x_np, centers.T))

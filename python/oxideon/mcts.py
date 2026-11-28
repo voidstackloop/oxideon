@@ -22,6 +22,10 @@ class MCTSConfig:
         discount: float = 1.0,
         temperature: float = 1.0,
     ):
+        if num_simulations < 1 or max_depth < 1:
+            raise ValueError("num_simulations and max_depth must be >= 1")
+        if c_puct < 0 or temperature < 0 or not 0.0 <= discount <= 1.0:
+            raise ValueError("need c_puct >= 0, temperature >= 0 and discount within [0, 1]")
         self.num_simulations = num_simulations
         self.c_puct = c_puct
         self.max_depth = max_depth

@@ -2,7 +2,7 @@
 
 Pure-Python numerical core, classical statistics, and physics simulators.
 Zero required runtime dependencies beyond NumPy and the `oxideon` core —
-SciPy/PyTorch appear only as *test oracles*, never as imports.
+SciPy/the reference library appear only as *test oracles*, never as imports.
 
 Stability: **Tier 3 — Provisional** (see `docs/API_STABILITY.md`):
 behavior is tested (71 tests in `tests/test_numerical.py`,
@@ -132,7 +132,7 @@ Function reference:
 
 ## 3. Physics simulators (`ox.physics`)
 
-Explicit PDE solvers (Rust-backed, returning `ox.Tensor`), N-body
+Explicit PDE solvers (Rust-backed, returning `ox.NdArray`), N-body
 gravity, and symplectic mechanics. 1-D counterparts live in the
 pre-existing `ox.ode_pde_solvers` module and serve as cross-check
 oracles in tests.
@@ -145,7 +145,7 @@ import oxideon as ox
 u0 = np.zeros((21, 21))
 u0[10, 10] = 1.0
 u = ox.physics.Wave2DEquation.solve(u0, c=1.0, dx=0.05, dy=0.05, dt=0.01, num_steps=5)
-print(type(u), u.to_numpy().shape)  # ox.Tensor (21, 21)
+print(type(u), u.to_numpy().shape)  # ox.NdArray (21, 21)
 
 # 2-D diffusion, insulated (Neumann) edges, mass-conserving
 v = ox.physics.Diffusion2DEquation.solve(u0, alpha=0.05, dx=0.05, dy=0.05, dt=0.01, num_steps=10)
@@ -172,8 +172,8 @@ Function reference:
 
 | Function | Purpose |
 |---|---|
-| `Wave2DEquation.solve(u0, v0, c, dx, dy, dt, num_steps)` | 2-D wave equation → `ox.Tensor` (CFL-validated) |
-| `Diffusion2DEquation.solve(u0, alpha, dx, dy, dt, num_steps)` | 2-D heat equation → `ox.Tensor` (stability-validated) |
+| `Wave2DEquation.solve(u0, v0, c, dx, dy, dt, num_steps)` | 2-D wave equation → `ox.NdArray` (CFL-validated) |
+| `Diffusion2DEquation.solve(u0, alpha, dx, dy, dt, num_steps)` | 2-D heat equation → `ox.NdArray` (stability-validated) |
 | `simulate_nbody(pos, vel, masses, dt, num_steps, g, softening, method)` | Gravity integration → `(times, positions, velocities)` trajectories |
 | `nbody_energy / nbody_momentum(...)` | Total energy / momentum (conservation checks) |
 | `hamiltonian_leapfrog(grad_potential, q0, p0, mass, dt, num_steps)` | Symplectic integration → `(times, positions, momenta)` trajectories |

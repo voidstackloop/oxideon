@@ -317,7 +317,7 @@ impl Layout {
     }
 
     /// Attempts to compute new strides for viewing `self` with `new_shape` without copying.
-    /// Implements PyTorch's `computeStride` algorithm for arbitrary strided views.
+    /// Implements the reference library's `computeStride` algorithm for arbitrary strided views.
     pub fn reshape_strides(&self, new_shape: &[usize]) -> Option<Vec<isize>> {
         let n = self.numel();
         let new_n = checked_numel(new_shape).ok()?;
@@ -675,7 +675,7 @@ impl Layout {
     }
 
     /// Extracts a diagonal view across `dim1` and `dim2` with `diag_offset`, appending
-    /// the diagonal dimension at the end (just like `torch.diagonal`). Zero-copy!
+    /// the diagonal dimension at the end. Zero-copy!
     pub fn diagonal(&self, diag_offset: isize, dim1: isize, dim2: isize) -> Result<Self> {
         let d1 = normalize_axis("diagonal", dim1, self.ndim())?;
         let d2 = normalize_axis("diagonal", dim2, self.ndim())?;

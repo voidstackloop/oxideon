@@ -2,7 +2,7 @@
 //! complex arithmetic (`complex_mul`, `complex_abs`), and Short-Time Fourier Transform (`stft`).
 //!
 //! Complex tensors of logical shape `[..., N]` are stored with a trailing dimension of size 2
-//! (`[..., N, 2]` holding `[real, imag]`, matching PyTorch's `view_as_real` convention).
+//! (`[..., N, 2]` holding `[real, imag]`, matching the reference library's `view_as_real` convention).
 //! Because $\text{DFT}^H = N \cdot \text{IDFT}$, the backward pass of [`Tensor::fft`] is
 //! `grad.ifft() * N` and the backward pass of [`Tensor::ifft`] is `grad.fft() / N`,
 //! making both operations higher-order differentiable!
@@ -37,8 +37,8 @@ impl Tensor {
         }
         if !self.dtype().is_floating_point() {
             return Err(Error::Msg(format!(
-                "fft/ifft expects a floating-point dtype, got {:?} (like torch, which \
-                 rejects integer input instead of truncating the spectrum)",
+                "fft/ifft expects a floating-point dtype, got {:?} (integer input is \
+                 rejected instead of truncating the spectrum)",
                 self.dtype()
             )));
         }
@@ -78,10 +78,10 @@ impl Tensor {
     /// Real-to-complex 1D FFT: converts a real tensor `[..., N]` into complex `[..., N, 2]`
     /// and applies [`Tensor::fft`].
     ///
-    /// NOTE — deliberate `torch.fft.rfft` divergence: this returns the FULL two-sided
-    /// `[..., N, 2]` spectrum, not torch's one-sided `[..., N/2+1]`. The Rust-side
+    /// NOTE — deliberate `rfft` divergence: this returns the FULL two-sided
+    /// `[..., N, 2]` spectrum, not the reference library's one-sided `[..., N/2+1]`. The Rust-side
     /// [`Tensor::stft`] and mel frontend consume the full spectrum; Python users get true
-    /// torch semantics from the numpy-backed `oxideon.fft.rfft` shim instead.
+    /// reference behaviour from the numpy-backed `oxideon.fft.rfft` shim instead.
     pub fn rfft(&self) -> Result<Tensor> {
         let imag = self.zeros_like()?;
         let complex = Self::stack(&[self.clone(), imag], -1)?;
@@ -615,7 +615,7 @@ mod tests {
         assert_close(&got[0..2], &[4.0, 0.0], 1e-12, "hann dc bin");
     }
 
-    /// Like torch (`torch.fft.fft` on an integer tensor raises), the FFT rejects
+    /// Like the reference library (`fft` on an integer tensor raises), the FFT rejects
     /// non-floating dtypes instead of silently truncating the spectrum back to int.
     #[test]
     fn fft_rejects_non_float_dtypes() {
@@ -649,11 +649,11 @@ mod tests {
         assert!(ok_a.complex_abs().is_ok());
     }
 
-    /// DELIBERATE torch divergence, pinned: Rust `Tensor::rfft` returns the FULL
+    /// DELIBERATE the reference library divergence, pinned: Rust `Tensor::rfft` returns the FULL
     /// two-sided `[..., N, 2]` spectrum (plain `fft` of a zero-imag signal), NOT the
-    /// one-sided `[..., N/2+1]` of `torch.fft.rfft`. Rationale: the Rust-side `stft`
+    /// one-sided `[..., N/2+1]` of `rfft`. Rationale: the Rust-side `stft`
     /// and mel frontend consume the full spectrum and slice what they need, while the
-    /// Python `oxideon.fft.rfft` shim is numpy-backed with true torch semantics — so no
+    /// Python `oxideon.fft.rfft` shim is numpy-backed with true reference behaviour — so no
     /// Python user ever sees this shape.
     #[test]
     fn rfft_returns_full_two_sided_spectrum() {

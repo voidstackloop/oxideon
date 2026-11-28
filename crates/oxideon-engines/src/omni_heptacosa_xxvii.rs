@@ -54,7 +54,7 @@ impl GrandOmniHeptacosaEngineXXVII {
             SatakeHeckeLanglandsEngine::new(12)?.ramanujan_bound_and_satake_angle(2, -24.0)?;
         let (ngo_lhs, _, _) =
             NgoFundamentalLemmaEngine::new(7)?.kappa_orbital_and_endoscopic_match(3);
-        let (sht_d, _) = DrinfeldShtukaLanglandsEngine::new(2, 5)?.shtuka_moduli_dimension(2);
+        let (sht_d, _) = DrinfeldShtukaLanglandsEngine::new(2, 5)?.shtuka_moduli_dimension(2)?;
         let (rat_k, _) =
             RatnerUnipotentFlowEngine::new(0.25)?.equidistribution_exponent_and_bound(100.0)?;
 

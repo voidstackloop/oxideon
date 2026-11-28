@@ -24,7 +24,9 @@ def _get_grad(p) -> Optional[np.ndarray]:
 
 
 def _update_param(p, new_array: np.ndarray) -> None:
-    t = _from_numpy(np.ascontiguousarray(new_array.astype(np.float32)))
+    # the parameter's own dtype: rounding every step through float32 erased small updates to float64 parameters
+    dt = np.float64 if str(getattr(p, "dtype", "")) == "f64" else np.float32
+    t = _from_numpy(np.ascontiguousarray(new_array, dtype=dt))
     if hasattr(p, "assign"):
         p.assign(t)
     elif hasattr(p, "copy_"):
@@ -40,23 +42,44 @@ def _zero_grad_param(p) -> None:
         p.set_grad(None)
 
 
-class ShampooOptimizer:
-    """Matrix preconditioned 2nd-order optimizer (Gupta et al., 2018)."""
+def _inverse_root(mat: np.ndarray, eps: float, root: int = 4) -> np.ndarray:
+    """(mat + eps I)^(-1/root) for a symmetric PSD matrix; the eigendecomposition and products run in Rust."""
+    n = mat.shape[0]
+    m = _from_numpy(np.ascontiguousarray(mat + eps * np.eye(n), dtype=np.float64))
+    w, v = m.eigh()
+    w_np = np.maximum(w.to_numpy(), eps) ** (-1.0 / root)
+    scaled = v * _from_numpy(np.ascontiguousarray(w_np[None, :], dtype=np.float64))
+    return scaled.matmul(v.transpose(0, 1)).to_numpy()
 
-    def __init__(self, params: List[Parameter], lr: float = 1e-3, beta2: float = 0.999, epsilon: float = 1e-4):
-        self.params = params
+
+class ShampooOptimizer:
+    """Shampoo (Gupta, Koren & Singer, 2018): for a matrix gradient G the step is L^(-1/4) G R^(-1/4), with L and R
+    the (EMA of) G G^T and G^T G statistics plus epsilon I. The full matrix roots are recomputed every
+    `update_freq` steps (Rust eigh). Non-matrix parameters fall back to the diagonal (Adagrad-style) form."""
+
+    def __init__(self, params: List[Parameter], lr: float = 1e-3, beta2: float = 0.999, epsilon: float = 1e-4,
+                 update_freq: int = 1):
+        if int(update_freq) < 1:
+            raise ValueError(f"update_freq must be >= 1, got {update_freq}")
+        self.params = list(params)
         self.lr = lr
         self.beta2 = beta2
         self.epsilon = epsilon
+        self.update_freq = int(update_freq)
+        self.step_count = 0
         self.left_precond: Dict[int, np.ndarray] = {}
         self.right_precond: Dict[int, np.ndarray] = {}
+        self._roots: Dict[int, tuple] = {}
+        self._diag: Dict[int, np.ndarray] = {}
 
     def step(self):
+        self.step_count += 1
         for p in self.params:
             g = _get_grad(p)
             if g is None:
                 continue
             p_id = id(p)
+            g = np.asarray(g, dtype=np.float64)
 
             if g.ndim == 2:
                 l_stat = g @ g.T
@@ -69,11 +92,19 @@ class ShampooOptimizer:
                     self.left_precond[p_id] = self.beta2 * self.left_precond[p_id] + (1 - self.beta2) * l_stat
                     self.right_precond[p_id] = self.beta2 * self.right_precond[p_id] + (1 - self.beta2) * r_stat
 
-                inv_l = 1.0 / (np.diag(self.left_precond[p_id]) ** 0.25 + self.epsilon)[:, None]
-                inv_r = 1.0 / (np.diag(self.right_precond[p_id]) ** 0.25 + self.epsilon)[None, :]
-                preconditioned_g = g * inv_l * inv_r
+                if p_id not in self._roots or (self.step_count - 1) % self.update_freq == 0:
+                    self._roots[p_id] = (
+                        _inverse_root(self.left_precond[p_id], self.epsilon),
+                        _inverse_root(self.right_precond[p_id], self.epsilon),
+                    )
+                inv_l, inv_r = self._roots[p_id]
+                preconditioned_g = inv_l @ g @ inv_r
             else:
-                preconditioned_g = g
+                # vectors / scalars: diagonal statistic, (sum g^2 + eps)^(-1/2) as in Shampoo's order-1 case
+                acc = self._diag.get(p_id)
+                acc = g * g if acc is None else self.beta2 * acc + (1 - self.beta2) * g * g
+                self._diag[p_id] = acc
+                preconditioned_g = g / np.sqrt(acc + self.epsilon)
 
             new_p = p.to_numpy() - self.lr * preconditioned_g
             _update_param(p, new_p)
@@ -127,8 +158,12 @@ class AdEMAMix:
             self.m_slow[p_id] = self.beta3 * self.m_slow[p_id] + (1.0 - self.beta3) * g
             self.v[p_id] = self.beta2 * self.v[p_id] + (1.0 - self.beta2) * (g ** 2)
 
-            m_combined = self.m_fast[p_id] + self.alpha * self.m_slow[p_id]
-            denom = np.sqrt(self.v[p_id]) + self.eps
+            # Algorithm 1 of the paper: bias-correct m1 and nu (not the slow EMA m2)
+            t = self.step_count
+            m_fast_hat = self.m_fast[p_id] / (1.0 - self.beta1 ** t)
+            v_hat = self.v[p_id] / (1.0 - self.beta2 ** t)
+            m_combined = m_fast_hat + self.alpha * self.m_slow[p_id]
+            denom = np.sqrt(v_hat) + self.eps
 
             curr_p = p.to_numpy()
             update = m_combined / denom + self.weight_decay * curr_p

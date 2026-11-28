@@ -125,9 +125,14 @@ def core_set_kcenter_greedy(
         lab.append(first)
 
     # Compute min squared distance from all points to current labeled set
-    lab_emb = emb[lab]
-    diff = emb[:, None, :] - lab_emb[None, :, :]
-    min_dists = np.min(np.sum(diff ** 2, axis=-1), axis=1)
+    # chunked |a|^2 + |b|^2 - 2 a.b: an [N, L, D] difference tensor needs ~N*L*D floats (OOM at 50k x 5k x 512)
+    emb = emb.astype(np.float64, copy=False)
+    sq = np.sum(emb ** 2, axis=1)
+    min_dists = np.full(n_total, np.inf)
+    for c0 in range(0, len(lab), 256):
+        chunk = np.asarray(lab[c0:c0 + 256], dtype=np.int64)
+        d = sq[:, None] + sq[chunk][None, :] - 2.0 * (emb @ emb[chunk].T)
+        min_dists = np.minimum(min_dists, np.maximum(d, 0.0).min(axis=1))
     min_dists[lab] = -1.0
 
     while len(selected) < n_samples and len(selected) < n_total:
@@ -137,10 +142,9 @@ def core_set_kcenter_greedy(
         selected.append(best_idx)
         min_dists[best_idx] = -1.0
         new_dists = np.sum((emb - emb[best_idx : best_idx + 1]) ** 2, axis=1)
+        # chosen points hold -1 and distances are >= 0, so the minimum keeps them excluded (re-marking every
+        # labeled and selected index each round made the loop O(k^2) in Python)
         min_dists = np.minimum(min_dists, new_dists)
-        min_dists[lab] = -1.0
-        for s in selected:
-            min_dists[s] = -1.0
 
     return np.array(selected, dtype=np.int64)
 

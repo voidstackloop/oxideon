@@ -32,12 +32,12 @@ impl Complex {
         Ok(Self { re, im })
     }
 
-    /// `abs * (cos angle + i sin angle)` (`torch.polar`).
+    /// `abs * (cos angle + i sin angle)`.
     pub fn polar(abs: &Tensor, angle: &Tensor) -> Result<Self> {
         Self::new(abs.mul(&angle.cos()?)?, abs.mul(&angle.sin()?)?)
     }
 
-    /// Interprets a real tensor `[..., 2]` as complex (`torch.view_as_complex`).
+    /// Interprets a real tensor `[..., 2]` as complex.
     pub fn from_view_as_real(t: &Tensor) -> Result<Self> {
         let nd = t.ndim();
         if nd == 0 || t.shape()[nd - 1] != 2 {
@@ -47,7 +47,7 @@ impl Complex {
         Self::new(t.narrow(ax, 0, 1)?.squeeze_axis(ax)?, t.narrow(ax, 1, 1)?.squeeze_axis(ax)?)
     }
 
-    /// The `[..., 2]` real view (`torch.view_as_real`).
+    /// The `[..., 2]` real view.
     pub fn view_as_real(&self) -> Result<Tensor> {
         Tensor::stack(&[self.re.clone(), self.im.clone()], -1)
     }
@@ -95,7 +95,7 @@ impl Complex {
         self.re.hypot(&self.im)
     }
 
-    /// Argument `atan2(im, re)` (`torch.angle`).
+    /// Argument `atan2(im, re)`.
     pub fn angle(&self) -> Result<Tensor> {
         self.im.atan2(&self.re)
     }
@@ -257,7 +257,7 @@ impl Complex {
 }
 
 impl Tensor {
-    /// Builds a complex tensor from real and imaginary parts (`torch.complex`).
+    /// Builds a complex tensor from real and imaginary parts.
     pub fn complex(re: &Tensor, im: &Tensor) -> Result<Complex> {
         Complex::new(re.clone(), im.clone())
     }

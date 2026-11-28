@@ -64,7 +64,8 @@ class SparseMultiheadAttention(Module):
         num_heads: int = 4,
         window_radius: int = 4,
         num_global: int = 2,
-        num_random: int = 2
+        num_random: int = 2,
+        seed: Optional[int] = 0,
     ):
         super().__init__()
         if embed_dim % num_heads != 0:
@@ -76,6 +77,11 @@ class SparseMultiheadAttention(Module):
         self.window_radius = window_radius
         self.num_global = num_global
         self.num_random = num_random
+        # the random links are part of the layer, fixed per sequence length (as BigBird): a fresh pattern on every
+        # call made the same input give different outputs, in training and in eval. seed=None keeps a fixed but
+        # unseeded pattern.
+        self.seed = seed
+        self._masks = {}
 
         self.q_proj = Linear(embed_dim, embed_dim)
         self.k_proj = Linear(embed_dim, embed_dim)
@@ -110,11 +116,10 @@ class SparseMultiheadAttention(Module):
         k = self.k_proj(x_3d).reshape([B, S, self.num_heads, self.head_dim]).transpose(1, 2)
         v = self.v_proj(x_3d).reshape([B, S, self.num_heads, self.head_dim]).transpose(1, 2)
 
-        mask = build_bigbird_mask(S, self.num_global, self.window_radius, self.num_random)
-        mask_penalty = ((1.0 - mask) * -1e9).astype(np.float32)
-        mask_t = _from_numpy(mask_penalty.reshape(1, 1, S, S))
-
-        scores = q.matmul(k.transpose(2, 3)) * scale + mask_t
+        mask = self.attention_mask(S)
+        scores = q.matmul(k.transpose(2, 3)) * scale
+        mask_t = _from_numpy(np.ascontiguousarray(((1.0 - mask) * -1e9).reshape(1, 1, S, S))).to(scores.dtype)
+        scores = scores + mask_t
         attn_weights = scores.softmax(-1)
 
         context = attn_weights.matmul(v).transpose(1, 2).reshape([B, S, D])
@@ -123,6 +128,15 @@ class SparseMultiheadAttention(Module):
         if single:
             return out.squeeze(0)
         return out
+
+    def attention_mask(self, seq_len: int) -> np.ndarray:
+        """The layer's fixed BigBird connectivity for `seq_len` tokens (1 = may attend)."""
+        masks = self.__dict__.setdefault("_masks", {})
+        if seq_len not in masks:
+            seed = getattr(self, "seed", 0)
+            seed = None if seed is None else int(seed) * 1_000_003 + int(seq_len)
+            masks[seq_len] = build_bigbird_mask(seq_len, self.num_global, self.window_radius, self.num_random, seed=seed)
+        return masks[seq_len]
 
 
 __all__ = [

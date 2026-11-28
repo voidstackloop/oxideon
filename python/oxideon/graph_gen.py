@@ -11,6 +11,10 @@ from .gnn import GraphData
 
 def erdos_renyi_graph(num_nodes: int, p: float, directed: bool = False, seed: Optional[int] = None) -> Tuple[Tensor, GraphData]:
     """Generates a random Erdos-Renyi G(n, p) graph."""
+    if int(num_nodes) < 1:
+        raise ValueError(f"num_nodes must be >= 1, got {num_nodes}")
+    if not (0.0 <= float(p) <= 1.0):
+        raise ValueError(f"p must be in [0, 1], got {p}")
     rng = np.random.default_rng(seed)
     if directed:
         adj = (rng.uniform(0.0, 1.0, size=(num_nodes, num_nodes)) < p).astype(np.float32)
@@ -89,8 +93,9 @@ def watts_strogatz_graph(num_nodes: int, k: int, p: float, seed: Optional[int] =
                 target = (i + j) % num_nodes
                 if adj[i, target] == 0.0:
                     continue
-                candidates = [c for c in range(num_nodes) if c != i and adj[i, c] == 0.0]
-                if candidates:
+                candidates = np.flatnonzero(adj[i] == 0.0)  # same order as the old per-node Python scan
+                candidates = candidates[candidates != i]
+                if len(candidates):
                     new_target = int(rng.choice(candidates))
                     adj[i, target] = 0.0
                     adj[target, i] = 0.0
@@ -106,6 +111,17 @@ def watts_strogatz_graph(num_nodes: int, k: int, p: float, seed: Optional[int] =
 
 def stochastic_block_model(block_sizes: List[int], prob_matrix: np.ndarray, seed: Optional[int] = None) -> Tuple[Tensor, GraphData, Tensor]:
     """Generates a Stochastic Block Model (SBM) graph with community partition structure."""
+    sizes = [int(b) for b in block_sizes]
+    if not sizes or any(b < 0 for b in sizes) or sum(sizes) < 1:
+        raise ValueError(f"block_sizes must be non-negative with a positive total, got {block_sizes}")
+    prob_check = np.asarray(prob_matrix, dtype=np.float64)
+    if prob_check.shape != (len(sizes), len(sizes)):
+        raise ValueError(f"prob_matrix must be {len(sizes)} x {len(sizes)}, got shape {prob_check.shape}")
+    if not (np.all(np.isfinite(prob_check)) and prob_check.min() >= 0.0 and prob_check.max() <= 1.0):
+        raise ValueError("prob_matrix entries must be probabilities in [0, 1]")
+    if not np.allclose(prob_check, prob_check.T):
+        # the graph is undirected and only the upper triangle was sampled, so P[j, i] was silently ignored
+        raise ValueError("prob_matrix must be symmetric for an undirected SBM")
     rng = np.random.default_rng(seed)
     num_nodes = sum(block_sizes)
 

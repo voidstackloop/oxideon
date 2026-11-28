@@ -79,15 +79,11 @@ class SelectiveScan:
         y_steps: List[Tensor] = []
 
         for t in range(seq_len):
-            # Extract timestep t via one-hot selector along L
-            sel_np = np.zeros((1, seq_len, 1), dtype=np.float32)
-            sel_np[0, t, 0] = 1.0
-            sel_t = _from_numpy(sel_np)
-
-            xt = (x * sel_t).sum(dim=1)        # (B, D)
-            dt = (delta * sel_t).sum(dim=1)    # (B, D)
-            bt = (B * sel_t).sum(dim=1)        # (B, N)
-            ct = (C * sel_t).sum(dim=1)        # (B, N)
+            # timestep t via narrow (the old one-hot product over L made the scan O(L^2))
+            xt = x.narrow(1, t, 1).squeeze(1)        # (B, D)
+            dt = delta.narrow(1, t, 1).squeeze(1)    # (B, D)
+            bt = B.narrow(1, t, 1).squeeze(1)        # (B, N)
+            ct = C.narrow(1, t, 1).squeeze(1)        # (B, N)
 
             dt_3d = dt.unsqueeze(2)            # (B, D, 1)
             bt_3d = bt.unsqueeze(1)            # (B, 1, N)
@@ -158,39 +154,30 @@ class MambaBlock(Module):
 
         projected = self.in_proj(x_3d)  # (B, L, 2 * d_inner)
 
-        # Split projected into x_branch and z_branch via projection masks
-        mask_x_np = np.zeros((2 * self.d_inner, self.d_inner), dtype=np.float32)
-        mask_x_np[:self.d_inner, :] = np.eye(self.d_inner, dtype=np.float32)
-        mask_z_np = np.zeros((2 * self.d_inner, self.d_inner), dtype=np.float32)
-        mask_z_np[self.d_inner:, :] = np.eye(self.d_inner, dtype=np.float32)
+        # split into x and z branches (narrow; the old identity-mask matmuls cost O(d_inner^2) per token)
+        x_branch = projected.narrow(-1, 0, self.d_inner)
+        z_branch = projected.narrow(-1, self.d_inner, self.d_inner)
 
-        x_branch = projected.matmul(_from_numpy(mask_x_np))
-        z_branch = projected.matmul(_from_numpy(mask_z_np))
-
-        # Causal depthwise 1D moving-window mixing across [t - d_conv + 1 .. t]
+        # causal moving-window mean over [t - d_conv + 1 .. t] as a sum of k shifted copies: O(L k), where the old
+        # dense [L, L] mixing matrix was O(L^2) memory and time (4096 tokens: a 64 MB matmul per call)
         k_win = min(self.d_conv, L)
-        causal_mat = np.zeros((L, L), dtype=np.float32)
-        for i in range(L):
-            start = max(0, i - k_win + 1)
-            causal_mat[start : i + 1, i] = 1.0 / float(i - start + 1)
-        x_conv = x_branch.transpose(1, 2).matmul(_from_numpy(causal_mat)).transpose(1, 2)
+        window = x_branch
+        for j in range(1, k_win):
+            shifted = Tensor.cat([Tensor.zeros([B, j, self.d_inner]), x_branch.narrow(1, 0, L - j)], 1)
+            window = window + shifted
+        counts = np.minimum(np.arange(1, L + 1, dtype=np.float32), float(k_win)).reshape(1, L, 1)
+        x_conv = window * _from_numpy(1.0 / counts)
         x_act = _silu_tensor(x_conv)
 
         # Dynamic delta, B, C from x_act
         ssm_params = self.x_proj(x_act)  # (B, L, d_inner + 2 * d_state)
         total_ssm = self.d_inner + 2 * self.d_state
 
-        sel_delta = np.zeros((total_ssm, self.d_inner), dtype=np.float32)
-        sel_delta[:self.d_inner, :] = np.eye(self.d_inner, dtype=np.float32)
-        sel_B = np.zeros((total_ssm, self.d_state), dtype=np.float32)
-        sel_B[self.d_inner : self.d_inner + self.d_state, :] = np.eye(self.d_state, dtype=np.float32)
-        sel_C = np.zeros((total_ssm, self.d_state), dtype=np.float32)
-        sel_C[self.d_inner + self.d_state :, :] = np.eye(self.d_state, dtype=np.float32)
-
-        delta_raw = ssm_params.matmul(_from_numpy(sel_delta))
-        delta = (delta_raw.clamp(-20.0, 20.0).exp() + 1.0).log()
-        B_mat = ssm_params.matmul(_from_numpy(sel_B))
-        C_mat = ssm_params.matmul(_from_numpy(sel_C))
+        delta_raw = ssm_params.narrow(-1, 0, self.d_inner)
+        # softplus (the clamp-at-20 version had zero gradient for large raw deltas)
+        delta = delta_raw.softplus()
+        B_mat = ssm_params.narrow(-1, self.d_inner, self.d_state)
+        C_mat = ssm_params.narrow(-1, self.d_inner + self.d_state, self.d_state)
 
         y = SelectiveScan.forward_tensor(
             x=x_act,

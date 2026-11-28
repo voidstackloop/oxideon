@@ -23,8 +23,8 @@ def main():
 
     # 2. Multi-DType Tensors & Zero-Copy Strided Views
     print("\n[2] Multi-DType Tensors & Zero-Copy Strided Views:")
-    ox.manual_seed(500)
-    base = ox.Tensor.arange(0.0, 24.0, 1.0).reshape([2, 3, 4])
+    ox.seed_everything(500)
+    base = ox.NdArray.arange(0.0, 24.0, 1.0).reshape([2, 3, 4])
     view = base.transpose(0, 2)
     print(f"    base shape={base.shape}, view shape={view.shape}, "
           f"shares_storage={view.shares_storage(base)}")
@@ -32,7 +32,7 @@ def main():
 
     # 3. Higher-Order Autograd (1st, 2nd, 3rd derivatives of x^4 at x=2)
     print("\n[3] Higher-Order Autograd (y = x^4 at x = 2.0):")
-    x = ox.Tensor.from_slice([2.0], [1], requires_grad=True)
+    x = ox.NdArray.from_slice([2.0], [1], requires_grad=True)
     y = x.powf(4.0)
     dy = ox.grad([y], [x], create_graph=True)[0]
     d2y = ox.grad([dy], [x], create_graph=True)[0]
@@ -86,7 +86,7 @@ def main():
         cooldown_tokens=5,
     )
     quantizer = ox.DynamicLlmQuantizer(policy)
-    quantizer.add_layer("demo.q_proj", ox.Tensor.randn([64, 64]))
+    quantizer.add_layer("demo.q_proj", ox.NdArray.randn([64, 64]))
     baseline_mb = quantizer.total_memory_mb()
     telemetry = ox.DynamicTelemetry(
         token_latency_ms=18.5,

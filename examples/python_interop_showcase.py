@@ -4,20 +4,20 @@
 Demonstrates seamless, bidirectional, zero-overhead and zero-copy conversions between
 Oxideon's native `Tensor` and the major Python scientific & ML ecosystems:
 1. NumPy (ndarray, np.asarray, np.array, mathematical functions, __array__, __array_interface__)
-2. PyTorch (torch.Tensor, autograd graphs, to_torch(), from_torch(), DLPack, state_dict)
+2. the external tensor library (autograd graphs, to_external_tensor(), from_external_tensor(), DLPack, state_dict)
 3. Pillow / PIL (PIL.Image, to_pil(), from_pil(), channel ordering, normalization)
 4. Pandas (DataFrames, Series, columns, to_pandas(), from_pandas())
 5. Polars (Lightning-fast DataFrame, schema, to_polars(), from_polars())
 6. NetworkX (graphs, adjacency matrices, Weisfeiler-Lehman kernels)
 7. SymPy (symbolic expressions, PDE grids, Matrix round-trips)
-8. Unified Cross-Framework Pipeline (Pandas -> Oxideon -> PyTorch -> NumPy -> PIL -> Polars)
+8. Unified Cross-Framework Pipeline (Pandas -> Oxideon -> external tensor library -> NumPy -> PIL -> Polars)
 
 Usage:
     python3 examples/python_interop_showcase.py
 """
 
 import numpy as np
-import torch
+import torch as ext  # the external tensor library bridged below
 from PIL import Image
 import pandas as pd
 import polars as pl
@@ -72,46 +72,46 @@ def test_numpy_interop():
     print(f"  ✓ Python `__array_interface__`: shape={iface['shape']}, typestr={iface['typestr']}")
 
 
-def test_pytorch_interop():
+def test_pyext_interop():
     print("\n" + "=" * 70)
-    print("2. PYTORCH & DLPACK BIDIRECTIONAL INTEROPERABILITY")
+    print("2. EXTERNAL TENSOR LIBRARY & DLPACK BIDIRECTIONAL INTEROPERABILITY")
     print("=" * 70)
 
-    # A. Oxideon -> PyTorch
+    # A. Oxideon -> the external tensor library
     ox_t = ox.Tensor([1.5, -2.5, 3.5, -4.5], shape=[2, 2], dtype="f32")
-    torch_t = ox_t.to_torch()
-    assert isinstance(torch_t, torch.Tensor)
-    assert torch_t.shape == torch.Size([2, 2])
-    assert torch.allclose(torch_t, torch.tensor([[1.5, -2.5], [3.5, -4.5]]))
-    print("  ✓ `tensor.to_torch()` and `tensor.torch()` conversion: OK")
+    ext_t = ox_t.to_external_tensor()
+    assert isinstance(ext_t, ext.Tensor)
+    assert ext_t.shape == ext.Size([2, 2])
+    assert ext.allclose(ext_t, ext.tensor([[1.5, -2.5], [3.5, -4.5]]))
+    print("  ✓ `tensor.to_external_tensor()` and `tensor.as_external_tensor()` conversion: OK")
 
-    # B. PyTorch -> Oxideon
-    orig_torch = torch.randn(3, 4, dtype=torch.float32, requires_grad=True)
-    out_torch = orig_torch * 2.0 + 1.0
-    ox_from_torch = ox.from_torch(out_torch)
-    assert ox_from_torch.shape == [3, 4]
-    assert np.allclose(ox_from_torch.numpy(), out_torch.detach().cpu().numpy())
-    print("  ✓ `ox.from_torch(autograd_tensor)` (automatic detach/cpu/numpy bridge): OK")
+    # B. the external tensor library -> Oxideon
+    orig_ext = ext.randn(3, 4, dtype=ext.float32, requires_grad=True)
+    out_ext = orig_ext * 2.0 + 1.0
+    ox_from_ext = ox.from_external_tensor(out_ext)
+    assert ox_from_ext.shape == [3, 4]
+    assert np.allclose(ox_from_ext.numpy(), out_ext.detach().cpu().numpy())
+    print("  ✓ `ox.from_external_tensor(autograd_tensor)` (automatic detach/cpu/numpy bridge): OK")
 
     # C. DLPack standard protocol
     dlpack_capsule = ox_t.__dlpack__()
     dl_device = ox_t.__dlpack_device__()
     assert dl_device == (1, 0), f"DLPack device expected (1, 0), got {dl_device}"
-    torch_from_dl = torch.from_dlpack(ox_t)
-    assert torch.allclose(torch_from_dl, torch_t)
-    print(f"  ✓ DLPack standard protocol `torch.from_dlpack(ox_tensor)`: device={dl_device}: OK")
+    ext_from_dl = ext.from_dlpack(ox_t)
+    assert ext.allclose(ext_from_dl, ext_t)
+    print(f"  ✓ DLPack standard protocol `ext.from_dlpack(ox_tensor)`: device={dl_device}: OK")
 
-    # D. PyTorch state_dict export / load (model-level interop)
+    # D. the external tensor library state_dict export / load (model-level interop)
     model = nn.Sequential(nn.Linear(8, 16), nn.GELU(), nn.Linear(16, 2))
-    torch_state = ox.export_torch_state_dict(model)
-    assert len(torch_state) > 0
-    print(f"  ✓ `ox.export_torch_state_dict(model)`: {len(torch_state)} tensors exported")
-    for k, v in torch_state.items():
-        print(f"      - {k}: torch.Tensor {list(v.shape)}")
-    first_k = list(torch_state.keys())[0]
-    torch_state[first_k] = torch_state[first_k] + 0.5
-    ox.load_torch_state_dict(model, torch_state)
-    print("  ✓ `ox.load_torch_state_dict(model, state)`: modified weights reloaded OK")
+    ext_state = ox.export_external_state_dict(model)
+    assert len(ext_state) > 0
+    print(f"  ✓ `ox.export_external_state_dict(model)`: {len(ext_state)} tensors exported")
+    for k, v in ext_state.items():
+        print(f"      - {k}: tensor {list(v.shape)}")
+    first_k = list(ext_state.keys())[0]
+    ext_state[first_k] = ext_state[first_k] + 0.5
+    ox.load_external_state_dict(model, ext_state)
+    print("  ✓ `ox.load_external_state_dict(model, state)`: modified weights reloaded OK")
 
 
 def test_pillow_interop():
@@ -239,7 +239,7 @@ def test_unified_circular_pipeline():
     print("\n" + "=" * 70)
     print("7. UNIFIED CROSS-FRAMEWORK CIRCULAR PIPELINE")
     print("=" * 70)
-    print("  Pipeline: Pandas -> Oxideon -> PyTorch -> NumPy -> Pillow -> Polars")
+    print("  Pipeline: Pandas -> Oxideon -> external tensor library -> NumPy -> Pillow -> Polars")
 
     # Step 1: Start with raw features in Pandas
     raw_df = pd.DataFrame({
@@ -256,13 +256,13 @@ def test_unified_circular_pipeline():
     ox_features = ox_t.powf(2.0).add_scalar(0.5)
     print(f"  [Step 3] Oxideon mathematical transformation executed")
 
-    # Step 4: Transfer to PyTorch for neural processing
-    torch_t = ox_features.to_torch()
-    torch_out = torch.nn.functional.relu(torch_t)
-    print(f"  [Step 4] Handed off to PyTorch: shape={torch_out.shape}, type={type(torch_out).__name__}")
+    # Step 4: Transfer to the external tensor library for neural processing
+    ext_t = ox_features.to_external_tensor()
+    ext_out = ext.nn.functional.relu(ext_t)
+    print(f"  [Step 4] Handed off to the external tensor library: shape={ext_out.shape}, type={type(ext_out).__name__}")
 
     # Step 5: Transfer back to NumPy
-    np_arr = torch_out.detach().numpy()
+    np_arr = ext_out.detach().numpy()
     print(f"  [Step 5] Ingested into NumPy: shape={np_arr.shape}, dtype={np_arr.dtype}")
 
     # Step 6: Render as a 2x2 grayscale PIL Image
@@ -281,7 +281,7 @@ def main():
     print("OXIDEON COMPREHENSIVE PYTHON ECOSYSTEM INTEROPERABILITY SUITE")
     print("=" * 70)
     test_numpy_interop()
-    test_pytorch_interop()
+    test_pyext_interop()
     test_pillow_interop()
     test_pandas_polars_interop()
     test_networkx_interop()

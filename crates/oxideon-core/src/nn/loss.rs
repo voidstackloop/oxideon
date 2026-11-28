@@ -223,7 +223,7 @@ pub fn triplet_margin_loss(
     negative: &Tensor,
     margin: f64,
 ) -> Result<Tensor> {
-    // torch.nn.functional.triplet_margin_loss measures ||a - b + eps||_2 with eps = 1e-6
+    // triplet_margin_loss measures ||a - b + eps||_2 with eps = 1e-6
     let d_pos = anchor.pairwise_distance(positive, 2.0, 1e-6, false)?;
     let d_neg = anchor.pairwise_distance(negative, 2.0, 1e-6, false)?;
     d_pos.sub(&d_neg)?.add_scalar(margin)?.relu()?.mean()
@@ -515,7 +515,7 @@ pub fn barlow_twins_loss(z_a: &Tensor, z_b: &Tensor, lambda: f64) -> Result<Tens
     invariance.add(&off_diag_sq.mul_scalar(lambda)?)
 }
 
-/// Margin Ranking Loss (`torch.nn.MarginRankingLoss`):
+/// Margin Ranking Loss:
 /// $\text{loss}(x_1, x_2, y) = \max(0, -y(x_1 - x_2) + \text{margin})$
 pub fn margin_ranking_loss(
     x1: &Tensor,
@@ -528,7 +528,7 @@ pub fn margin_ranking_loss(
     scaled.relu()?.mean()
 }
 
-/// Margin Ranking Loss module (`torch.nn.MarginRankingLoss`).
+/// Margin Ranking Loss module.
 #[derive(Clone, Copy, Debug)]
 pub struct MarginRankingLoss {
     pub margin: f64,
@@ -547,7 +547,7 @@ impl MarginRankingLoss {
     }
 }
 
-/// Hinge Embedding Loss (`torch.nn.HingeEmbeddingLoss`):
+/// Hinge Embedding Loss:
 /// $l_n = x_n$ if $y_n = 1$, and $\max(0, \text{margin} - x_n)$ if $y_n = -1$.
 pub fn hinge_embedding_loss(input: &Tensor, target: &Tensor, margin: f64) -> Result<Tensor> {
     let pos = input.clone();
@@ -556,7 +556,7 @@ pub fn hinge_embedding_loss(input: &Tensor, target: &Tensor, margin: f64) -> Res
     Tensor::where_cond(&cond, &pos, &neg)?.mean()
 }
 
-/// Hinge Embedding Loss module (`torch.nn.HingeEmbeddingLoss`).
+/// Hinge Embedding Loss module.
 #[derive(Clone, Copy, Debug)]
 pub struct HingeEmbeddingLoss {
     pub margin: f64,
@@ -575,13 +575,13 @@ impl HingeEmbeddingLoss {
     }
 }
 
-/// Soft Margin Loss (`torch.nn.SoftMarginLoss`):
+/// Soft Margin Loss:
 /// $\text{loss}(x, y) = \frac{1}{N} \sum_i \ln(1 + \exp(-y_i \cdot x_i))$
 pub fn soft_margin_loss(input: &Tensor, target: &Tensor) -> Result<Tensor> {
     input.mul(target)?.neg()?.softplus()?.mean()
 }
 
-/// Soft Margin Loss module (`torch.nn.SoftMarginLoss`).
+/// Soft Margin Loss module.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SoftMarginLoss;
 impl SoftMarginLoss {
@@ -593,7 +593,7 @@ impl SoftMarginLoss {
     }
 }
 
-/// Multi-Label Margin Loss (`torch.nn.MultiLabelMarginLoss`):
+/// Multi-Label Margin Loss:
 /// $\text{loss}(x, y) = \sum_{ij} \frac{\max(0, 1 - (x\[y\[j\]\] - x\[i\]))}{x.size(0)}$
 pub fn multilabel_margin_loss(input: &Tensor, target: &Tensor) -> Result<Tensor> {
     if input.ndim() != 2 || target.ndim() != 2 {
@@ -649,8 +649,178 @@ pub fn multilabel_margin_loss(input: &Tensor, target: &Tensor) -> Result<Tensor>
     hinge.sum()?.div_scalar((c * n) as f64)
 }
 
-/// Connectionist Temporal Classification loss (`torch.nn.CTCLoss`).
-/// Performs dynamic-programming forward evaluation in log-space. Like `reduction="mean"` in PyTorch, every sample's
+/// Negative log-likelihood of one CTC `target` over frames `0..t_len` and its gradient d nll / d log_probs for those frames
+/// (`[t_len * c]`, the reference library's `exp(lp) - exp(log(alpha beta) - lp + nll)` form, so it also matches when fed
+/// through log_softmax). `None` when no alignment exists (too few frames for the labels and their repeats).
+fn ctc_single(lp: &dyn Fn(usize, usize) -> f64, t_len: usize, c: usize, target: &[usize], blank: usize) -> Option<(f64, Vec<f64>)> {
+    let neg_inf = f64::NEG_INFINITY;
+    let lse2 = |a: f64, b: f64| -> f64 {
+        if a == neg_inf {
+            b
+        } else if b == neg_inf {
+            a
+        } else {
+            let m = a.max(b);
+            m + ((a - m).exp() + (b - m).exp()).ln()
+        }
+    };
+    let lse3 = |a: f64, b: f64, c: f64| -> f64 { lse2(lse2(a, b), c) };
+    if t_len == 0 {
+        return None;
+    }
+    let l_prime = 2 * target.len() + 1;
+    let mut ext = Vec::with_capacity(l_prime);
+    for &tok in target {
+        ext.push(blank);
+        ext.push(tok);
+    }
+    ext.push(blank);
+    // skip transition s-2 -> s is allowed between two different non-blank labels
+    let skip_ok = |s: usize| s >= 2 && ext[s] != blank && ext[s] != ext[s - 2];
+    // forward variables (they include the emission at their own time step)
+    let mut alpha = vec![vec![neg_inf; l_prime]; t_len];
+    alpha[0][0] = lp(0, blank);
+    if l_prime > 1 {
+        alpha[0][1] = lp(0, ext[1]);
+    }
+    for t in 1..t_len {
+        for s in 0..l_prime {
+            let prev1 = if s > 0 { alpha[t - 1][s - 1] } else { neg_inf };
+            let prev2 = if skip_ok(s) { alpha[t - 1][s - 2] } else { neg_inf };
+            alpha[t][s] = lse3(alpha[t - 1][s], prev1, prev2) + lp(t, ext[s]);
+        }
+    }
+    let total = if l_prime > 1 { lse2(alpha[t_len - 1][l_prime - 1], alpha[t_len - 1][l_prime - 2]) } else { alpha[t_len - 1][0] };
+    let nll = -total;
+    if !nll.is_finite() {
+        return None;
+    }
+    // backward variables (also including their own emission)
+    let mut beta = vec![vec![neg_inf; l_prime]; t_len];
+    beta[t_len - 1][l_prime - 1] = lp(t_len - 1, ext[l_prime - 1]);
+    if l_prime > 1 {
+        beta[t_len - 1][l_prime - 2] = lp(t_len - 1, ext[l_prime - 2]);
+    }
+    for t in (0..t_len - 1).rev() {
+        for s in 0..l_prime {
+            let next1 = if s + 1 < l_prime { beta[t + 1][s + 1] } else { neg_inf };
+            let next2 = if s + 2 < l_prime && skip_ok(s + 2) { beta[t + 1][s + 2] } else { neg_inf };
+            beta[t][s] = lse3(beta[t + 1][s], next1, next2) + lp(t, ext[s]);
+        }
+    }
+    let mut grad = vec![0.0f64; t_len * c];
+    let mut lab = vec![neg_inf; c];
+    for t in 0..t_len {
+        // log sum over the extended positions carrying each class of alpha * beta
+        lab.iter_mut().for_each(|v| *v = neg_inf);
+        for s in 0..l_prime {
+            lab[ext[s]] = lse2(lab[ext[s]], alpha[t][s] + beta[t][s]);
+        }
+        for k in 0..c {
+            let l = lp(t, k);
+            grad[t * c + k] = l.exp() - if lab[k] == neg_inf { 0.0 } else { (lab[k] - l + nll).exp() };
+        }
+    }
+    Some((nll, grad))
+}
+
+/// Per-sample CTC negative log-likelihood with per-sample lengths, the reference library's `reduction="none"`.
+/// `log_probs: [T, N, C]`; `targets` either `[N, S]` (padded; sample `b` uses its first `target_lengths[b]` labels) or 1-D
+/// with the targets concatenated; sample `b` reads frames `0..input_lengths[b]`. Returns `[N]`. A sample with no possible
+/// alignment gives `+inf`, or `0` with zero gradient when `zero_infinity`.
+pub fn ctc_loss_per_sample(
+    log_probs: &Tensor,
+    targets: &Tensor,
+    input_lengths: &[usize],
+    target_lengths: &[usize],
+    blank: usize,
+    zero_infinity: bool,
+) -> Result<Tensor> {
+    if log_probs.ndim() != 3 {
+        return Err(Error::Msg("ctc_loss expects log_probs [T, N, C]".into()));
+    }
+    let (t_steps, n_batch, c) = (log_probs.shape()[0], log_probs.shape()[1], log_probs.shape()[2]);
+    if blank >= c {
+        return Err(Error::Msg(format!("ctc_loss: blank index {blank} >= classes {c}")));
+    }
+    if input_lengths.len() != n_batch || target_lengths.len() != n_batch {
+        return Err(Error::Msg(format!(
+            "ctc_loss: expected {n_batch} input and target lengths, got {} and {}",
+            input_lengths.len(),
+            target_lengths.len()
+        )));
+    }
+    let tgt = targets.to_vec::<f64>()?;
+    // start offset of each sample's labels in `tgt`
+    let starts: Vec<usize> = match targets.ndim() {
+        2 => {
+            if targets.shape()[0] != n_batch {
+                return Err(Error::Msg(format!("ctc_loss: targets have {} rows for a batch of {n_batch}", targets.shape()[0])));
+            }
+            let s_len = targets.shape()[1];
+            if let Some(&bad) = target_lengths.iter().find(|&&l| l > s_len) {
+                return Err(Error::Msg(format!("ctc_loss: target length {bad} exceeds the padded target width {s_len}")));
+            }
+            (0..n_batch).map(|b| b * s_len).collect()
+        }
+        1 => {
+            let total: usize = target_lengths.iter().sum();
+            if total != tgt.len() {
+                return Err(Error::Msg(format!("ctc_loss: concatenated targets hold {} labels, target lengths sum to {total}", tgt.len())));
+            }
+            target_lengths
+                .iter()
+                .scan(0usize, |acc, &l| {
+                    let s = *acc;
+                    *acc += l;
+                    Some(s)
+                })
+                .collect()
+        }
+        _ => return Err(Error::Msg("ctc_loss expects targets [N, S] or 1-D concatenated".into())),
+    };
+    let lp_vec = log_probs.to_vec::<f64>()?;
+    let mut losses = vec![0.0f64; n_batch];
+    let mut grad = vec![0.0f64; t_steps * n_batch * c];
+    for b in 0..n_batch {
+        let t_len = input_lengths[b];
+        if t_len > t_steps {
+            return Err(Error::Msg(format!("ctc_loss: input length {t_len} of sample {b} exceeds T = {t_steps}")));
+        }
+        let mut target = Vec::with_capacity(target_lengths[b]);
+        for &v in &tgt[starts[b]..starts[b] + target_lengths[b]] {
+            if !(v >= 0.0 && v.fract() == 0.0 && (v as usize) < c) {
+                return Err(Error::Msg(format!("ctc_loss: label {v} of sample {b} is outside [0, {c})")));
+            }
+            if v as usize == blank {
+                return Err(Error::Msg(format!("ctc_loss: target {b} contains the blank label {blank}")));
+            }
+            target.push(v as usize);
+        }
+        let lp = |t: usize, k: usize| lp_vec[(t * n_batch + b) * c + k];
+        match ctc_single(&lp, t_len, c, &target, blank) {
+            Some((nll, g)) => {
+                losses[b] = nll;
+                for t in 0..t_len {
+                    grad[(t * n_batch + b) * c..(t * n_batch + b + 1) * c].copy_from_slice(&g[t * c..(t + 1) * c]);
+                }
+            }
+            None => losses[b] = if zero_infinity { 0.0 } else { f64::INFINITY },
+        }
+    }
+    let out_layout = crate::layout::Layout::contiguous(vec![n_batch]);
+    let out_storage = crate::backend::CpuStorage::F64(losses).to_dtype(&out_layout, log_probs.dtype())?;
+    let storage = crate::backend::Storage::new_cpu(out_storage).to_device(&out_layout, &log_probs.device())?;
+    let (lp_shape, lp_dtype, lp_device) = (log_probs.shape().to_vec(), log_probs.dtype(), log_probs.device());
+    Ok(Tensor::from_op(storage, out_layout, "ctc_loss", vec![log_probs.clone()], move |grad_out| {
+        let go = grad_out.to_vec::<f64>()?;
+        let g: Vec<f64> = grad.iter().enumerate().map(|(i, v)| v * go[(i / c) % n_batch]).collect();
+        Ok(vec![Some(Tensor::from_slice_on(&g, &lp_shape, &lp_device)?.to_dtype(lp_dtype)?)])
+    }))
+}
+
+/// Connectionist Temporal Classification loss.
+/// Performs dynamic-programming forward evaluation in log-space. Like `reduction="mean"` in the reference library, every sample's
 /// loss is divided by its target length before averaging over the batch.
 /// `log_probs: [T, N, C]`, `targets: [N, S]`, `blank: usize`, `zero_infinity: bool`.
 pub fn ctc_loss(
@@ -695,22 +865,9 @@ pub fn ctc_loss(
 
     let lp_vec = log_probs.to_vec::<f64>()?;
     let tgt_vec = targets.to_vec::<f64>()?;
-    let neg_inf = f64::NEG_INFINITY;
-
-    let lse2 = |a: f64, b: f64| -> f64 {
-        if a == neg_inf {
-            b
-        } else if b == neg_inf {
-            a
-        } else {
-            let m = a.max(b);
-            m + ((a - m).exp() + (b - m).exp()).ln()
-        }
-    };
-    let lse3 = |a: f64, b: f64, c: f64| -> f64 { lse2(lse2(a, b), c) };
 
     let mut batch_losses = Vec::with_capacity(n_batch);
-    // d loss / d log_probs, already scaled by the 'mean' reduction (1 / (N * target length)); PyTorch's convention
+    // d loss / d log_probs, already scaled by the 'mean' reduction (1 / (N * target length)); the reference library's convention
     // `exp(lp) - exp(log(alpha beta) - lp + nll)` is used so the result also matches when fed to log_softmax.
     let mut grad = vec![0.0f64; t_steps * n_batch * c_classes];
 
@@ -733,63 +890,16 @@ pub fn ctc_loss(
                 "ctc_loss: target {b} needs {u} frames but input has {t_steps}"
             )));
         }
-        let l_prime = 2 * u + 1;
-        let mut ext = Vec::with_capacity(l_prime);
-        for &tok in &sample_target {
-            ext.push(blank);
-            ext.push(tok);
-        }
-        ext.push(blank);
         let lp = |t: usize, cls: usize| -> f64 { lp_vec[(t * n_batch + b) * c_classes + cls] };
-        // skip transition s-2 -> s is allowed between two different non-blank labels
-        let skip_ok = |s: usize| s >= 2 && ext[s] != blank && ext[s] != ext[s - 2];
-
-        // forward variables (they include the emission at their own time step)
-        let mut alpha = vec![vec![neg_inf; l_prime]; t_steps];
-        alpha[0][0] = lp(0, blank);
-        if l_prime > 1 {
-            alpha[0][1] = lp(0, ext[1]);
-        }
-        for t in 1..t_steps {
-            for s in 0..l_prime {
-                let prev1 = if s > 0 { alpha[t - 1][s - 1] } else { neg_inf };
-                let prev2 = if skip_ok(s) { alpha[t - 1][s - 2] } else { neg_inf };
-                alpha[t][s] = lse3(alpha[t - 1][s], prev1, prev2) + lp(t, ext[s]);
-            }
-        }
-        let total_log_p = if l_prime > 1 { lse2(alpha[t_steps - 1][l_prime - 1], alpha[t_steps - 1][l_prime - 2]) } else { alpha[t_steps - 1][0] };
-
-        let loss_b = -total_log_p;
-        if loss_b.is_nan() || loss_b.is_infinite() {
+        let Some((loss_b, g)) = ctc_single(&lp, t_steps, c_classes, &sample_target, blank) else {
             batch_losses.push(if zero_infinity { 0.0 } else { 1e6 });
             continue; // an impossible alignment has no meaningful gradient
-        }
+        };
         let scale = 1.0 / ((u.max(1) * n_batch) as f64);
         batch_losses.push(loss_b / (u.max(1) as f64));
-
-        // backward variables (also including their own emission)
-        let mut beta = vec![vec![neg_inf; l_prime]; t_steps];
-        beta[t_steps - 1][l_prime - 1] = lp(t_steps - 1, ext[l_prime - 1]);
-        if l_prime > 1 {
-            beta[t_steps - 1][l_prime - 2] = lp(t_steps - 1, ext[l_prime - 2]);
-        }
-        for t in (0..t_steps - 1).rev() {
-            for s in 0..l_prime {
-                let next1 = if s + 1 < l_prime { beta[t + 1][s + 1] } else { neg_inf };
-                let next2 = if s + 2 < l_prime && skip_ok(s + 2) { beta[t + 1][s + 2] } else { neg_inf };
-                beta[t][s] = lse3(beta[t + 1][s], next1, next2) + lp(t, ext[s]);
-            }
-        }
         for t in 0..t_steps {
-            // log sum over the extended positions carrying each class of alpha * beta
-            let mut lab = vec![neg_inf; c_classes];
-            for s in 0..l_prime {
-                lab[ext[s]] = lse2(lab[ext[s]], alpha[t][s] + beta[t][s]);
-            }
             for k in 0..c_classes {
-                let l = lp(t, k);
-                let dl = l.exp() - if lab[k] == neg_inf { 0.0 } else { (lab[k] - l + loss_b).exp() };
-                grad[(t * n_batch + b) * c_classes + k] = dl * scale;
+                grad[(t * n_batch + b) * c_classes + k] = g[t * c_classes + k] * scale;
             }
         }
     }
@@ -806,7 +916,7 @@ pub fn ctc_loss(
     }))
 }
 
-/// CTC Loss module (`torch.nn.CTCLoss`).
+/// CTC Loss module.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CTCLoss {
     pub blank: usize,
@@ -821,6 +931,110 @@ impl CTCLoss {
     }
     pub fn forward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor> {
         ctc_loss(log_probs, targets, self.blank, self.zero_infinity)
+    }
+}
+
+/// Viterbi CTC forced alignment: the highest-scoring frame path through the blank-interleaved target
+/// `[blank, y1, blank, y2, ..., blank]`. `log_probs` is `[t, c]` row-major. Returns the extended-state index per
+/// frame (state `2u + 1` is target `u`). Needs `t >= targets.len() + (adjacent repeats)`, the CTC minimum.
+/// Ties keep the earlier candidate (stay, then step, then skip) and prefer ending on the final blank-free state.
+pub fn ctc_forced_align(log_probs: &[f64], t: usize, c: usize, targets: &[usize], blank: usize) -> Result<Vec<usize>> {
+    if t == 0 || c == 0 || log_probs.len() != t * c {
+        return Err(Error::Msg(format!("ctc_forced_align: log_probs must be [t, c] = [{t}, {c}], got {} values", log_probs.len())));
+    }
+    if targets.is_empty() || blank >= c || targets.iter().any(|&v| v == blank || v >= c) {
+        return Err(Error::Msg("ctc_forced_align: targets must be non-empty non-blank ids in [0, c)".into()));
+    }
+    if log_probs.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Msg("ctc_forced_align: log_probs must be finite".into()));
+    }
+    let repeats = targets.windows(2).filter(|w| w[0] == w[1]).count();
+    if t < targets.len() + repeats {
+        return Err(Error::Msg(format!(
+            "ctc_forced_align: {} targets ({repeats} adjacent repeats) need at least {} frames, got {t}",
+            targets.len(),
+            targets.len() + repeats
+        )));
+    }
+    let n_s = 2 * targets.len() + 1;
+    let ext: Vec<usize> = (0..n_s).map(|s| if s % 2 == 0 { blank } else { targets[s / 2] }).collect();
+    let mut prev = vec![f64::NEG_INFINITY; n_s];
+    let mut cur = vec![f64::NEG_INFINITY; n_s];
+    let mut back = vec![0u32; t * n_s];
+    prev[0] = log_probs[ext[0]];
+    prev[1] = log_probs[ext[1]];
+    for ti in 1..t {
+        let row = &log_probs[ti * c..(ti + 1) * c];
+        for s in 0..n_s {
+            let (mut best, mut arg) = (prev[s], s);
+            if s >= 1 && prev[s - 1] > best {
+                best = prev[s - 1];
+                arg = s - 1;
+            }
+            if s >= 2 && ext[s] != blank && ext[s] != ext[s - 2] && prev[s - 2] > best {
+                best = prev[s - 2];
+                arg = s - 2;
+            }
+            cur[s] = best + row[ext[s]];
+            back[ti * n_s + s] = arg as u32;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let mut state = if prev[n_s - 1] >= prev[n_s - 2] { n_s - 1 } else { n_s - 2 };
+    if prev[state] == f64::NEG_INFINITY {
+        return Err(Error::Msg("ctc_forced_align: no valid alignment".into()));
+    }
+    let mut path = vec![0usize; t];
+    for ti in (0..t).rev() {
+        path[ti] = state;
+        if ti > 0 {
+            state = back[ti * n_s + state] as usize;
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod forced_align_tests {
+    use super::ctc_forced_align;
+
+    #[test]
+    fn short_and_repeated_targets_align() {
+        // 3 frames for 3 distinct targets (no blanks needed); the old 2U+1 rule refused this
+        let mut lp = vec![-5.0; 3 * 4];
+        lp[1] = 0.0;
+        lp[4 + 2] = 0.0;
+        lp[8 + 3] = 0.0;
+        assert_eq!(ctc_forced_align(&lp, 3, 4, &[1, 2, 3], 0).unwrap(), vec![1, 3, 5]);
+        // a repeated label needs a blank between: [1, 1] fits in 3 frames, not 2
+        assert!(ctc_forced_align(&[-1.0; 2 * 3], 2, 3, &[1, 1], 0).is_err());
+        assert_eq!(ctc_forced_align(&[-1.0; 3 * 3], 3, 3, &[1, 1], 0).unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn per_sample_ctc_honours_lengths() {
+        use super::{ctc_loss, ctc_loss_per_sample};
+        use crate::tensor::Tensor;
+        let (t, n, c) = (6usize, 2usize, 4usize);
+        let raw: Vec<f64> = (0..t * n * c).map(|i| ((i * 37 % 11) as f64) * 0.3 - 1.5).collect();
+        let lp = Tensor::from_slice(&raw, &[t, n, c]).unwrap().log_softmax(2).unwrap();
+        let tg = Tensor::from_slice(&[1.0, 2.0, 3.0, 1.0], &[2, 2]).unwrap();
+        // full lengths: mean of nll / target length equals the batch-mean loss
+        let per = ctc_loss_per_sample(&lp, &tg, &[t, t], &[2, 2], 0, false).unwrap().to_vec::<f64>().unwrap();
+        let mean = ctc_loss(&lp, &tg, 0, false).unwrap().to_vec::<f64>().unwrap()[0];
+        assert!(((per[0] + per[1]) / 4.0 - mean).abs() < 1e-9);
+        // a shorter input reads only its first frames: same as slicing T
+        let short = ctc_loss_per_sample(&lp, &tg, &[3, t], &[2, 2], 0, false).unwrap().to_vec::<f64>().unwrap();
+        let sliced = ctc_loss_per_sample(&lp.narrow(0, 0, 3).unwrap(), &tg, &[3, 3], &[2, 2], 0, false).unwrap().to_vec::<f64>().unwrap();
+        assert!((short[0] - sliced[0]).abs() < 1e-12 && (short[1] - per[1]).abs() < 1e-12);
+        // concatenated 1-D targets with different lengths; [1, 1] in one frame is impossible -> inf, or 0
+        let flat = Tensor::from_slice(&[1.0, 1.0, 3.0], &[3]).unwrap();
+        let v = ctc_loss_per_sample(&lp, &flat, &[1, t], &[2, 1], 0, false).unwrap().to_vec::<f64>().unwrap();
+        assert!(v[0].is_infinite() && v[1].is_finite());
+        let z = ctc_loss_per_sample(&lp, &flat, &[1, t], &[2, 1], 0, true).unwrap().to_vec::<f64>().unwrap();
+        assert_eq!(z[0], 0.0);
+        assert!(ctc_loss_per_sample(&lp, &tg, &[t + 1, t], &[2, 2], 0, false).is_err());
+        assert!(ctc_loss_per_sample(&lp, &flat, &[t, t], &[2, 2], 0, false).is_err());
     }
 }
 
@@ -867,13 +1081,13 @@ mod tests {
     }
 
     #[test]
-    fn multilabel_margin_and_ctc_follow_torch_conventions() {
-        // torch.nn.functional.multilabel_margin_loss: target classes are never the "negative" side
+    fn multilabel_margin_and_ctc_follow_reference_conventions() {
+        // multilabel_margin_loss: target classes are never the "negative" side
         let x = Tensor::from_slice(&[0.3f64, -1.2, 2.5, 0.9, -0.4, 1.8], &[2, 3]).unwrap();
         let y = Tensor::from_slice(&[1.0f64, 2.0, -1.0, 0.0, 2.0, -1.0], &[2, 3]).unwrap();
         let got = multilabel_margin_loss(&x, &y).unwrap().item::<f64>().unwrap();
         assert!((got - 0.416_666_666_666_666_7).abs() < 1e-12, "{got}");
-        // torch ctc_loss(reduction="mean") divides each sample by its target length: 1.6509060634022887
+        // the reference library ctc_loss(reduction="mean") divides each sample by its target length: 1.6509060634022887
         let raw: Vec<f64> = (0..48).map(|i| ((i * 7 % 11) as f64 - 5.0) / 3.0).collect();
         let lp = Tensor::from_slice(&raw, &[6, 2, 4]).unwrap().log_softmax(2).unwrap();
         let tg = Tensor::from_slice(&[1i64, 2, 3, 2, 2, 1], &[2, 3]).unwrap();
@@ -882,8 +1096,8 @@ mod tests {
     }
 
     #[test]
-    fn classification_losses_match_torch() {
-        // all values and grads torch-verified (f64)
+    fn classification_losses_match_reference() {
+        // all values and grads reference-verified (f64)
         let logits = Tensor::from_slice(&[1.0, 2.0, 3.0, 1.0, 1.0, 1.0], &[2, 3])
             .unwrap()
             .requires_grad_(true);
@@ -908,7 +1122,7 @@ mod tests {
         // no smoothing collapses exactly onto cross_entropy
         let hard = cross_entropy_with_smoothing(&logits, &[2, 0], 0.0).unwrap();
         assert!((hard.item::<f64>().unwrap() - 0.7531091265562451).abs() <= 1e-12);
-        // extreme logits stay finite (stable formulation, torch-verified)
+        // extreme logits stay finite (stable formulation, reference-verified)
         let bl = Tensor::from_slice(&[50.0, -50.0, 0.0], &[3, 1]).unwrap();
         let bt = Tensor::from_slice(&[1.0, 0.0, 1.0], &[3, 1]).unwrap();
         let bce = binary_cross_entropy_with_logits(&bl, &bt).unwrap();
@@ -933,14 +1147,14 @@ mod tests {
         let tgt = Tensor::from_slice(&[0.0, 0.0], &[2]).unwrap();
         assert!((mse_loss(&pred, &tgt).unwrap().item::<f64>().unwrap() - 2.5).abs() <= 1e-12);
         assert!((l1_loss(&pred, &tgt).unwrap().item::<f64>().unwrap() - 1.5).abs() <= 1e-12);
-        // huber: (0.125 + 1.0 + 2.5) / 3 (torch-verified)
+        // huber: (0.125 + 1.0 + 2.5) / 3 (reference-verified)
         let ph = Tensor::from_slice(&[0.5, 1.5, 3.0], &[3]).unwrap();
         let th = Tensor::from_slice(&[0.0, 0.0, 0.0], &[3]).unwrap();
         let h = huber_loss(&ph, &th, 1.0).unwrap();
         assert!((h.item::<f64>().unwrap() - 1.2083333333333333).abs() <= 1e-12);
         assert!(huber_loss(&ph, &th, 0.0).is_err());
         assert!(huber_loss(&ph, &th, f64::INFINITY).is_err());
-        // 1 - 1/sqrt(2) (torch-verified)
+        // 1 - 1/sqrt(2) (reference-verified)
         let a = Tensor::from_slice(&[1.0, 0.0], &[1, 2]).unwrap();
         let b = Tensor::from_slice(&[1.0, 1.0], &[1, 2]).unwrap();
         let lab = Tensor::from_slice(&[1.0], &[1]).unwrap();
@@ -951,7 +1165,7 @@ mod tests {
     #[test]
     fn loss_validation_fails_closed() {
         let lp = Tensor::from_slice(&[0.0, 0.0, 0.0], &[1, 3]).unwrap();
-        // empty batch errors (torch returns NaN here: deliberate divergence)
+        // empty batch errors (the reference library returns NaN here: deliberate divergence)
         let empty = Tensor::from_slice(&[] as &[f64], &[0, 3]).unwrap();
         assert!(nll_loss(&empty, &[]).is_err());
         assert!(focal_loss(&empty, &[], 0.25, 2.0).is_err());

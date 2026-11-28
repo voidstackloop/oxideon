@@ -32,8 +32,11 @@ class CrossAttentionFusion(Module):
         self.out_proj = Linear(d_model, d_model)
         self.norm = LayerNorm(d_model)
 
-    def forward(self, query_tokens: _Tensor, kv_tokens: _Tensor) -> _Tensor:
-        """Fuses query tokens [batch, seq_q, d_model] with context kv_tokens [batch, seq_kv, d_model]."""
+    def forward(self, query_tokens: _Tensor, kv_tokens: _Tensor, key_padding_mask: Optional[object] = None) -> _Tensor:
+        """Fuses query tokens [batch, seq_q, d_model] with context kv_tokens [batch, seq_kv, d_model].
+
+        `key_padding_mask` [batch, seq_kv] (bool, True = padding, as torch) keeps padded context tokens out of the
+        attention; a row that is all padding attends to nothing and contributes zeros."""
         residual = query_tokens
         b, sq, _ = query_tokens.shape
         _, sk, _ = kv_tokens.shape
@@ -47,7 +50,17 @@ class CrossAttentionFusion(Module):
         v = self.v_proj(kv_tokens).reshape([b, sk, self.num_heads, self.head_dim]).transpose(1, 2)
 
         scores = q.matmul(k.transpose(2, 3)) * self.scale
+        keep = None
+        if key_padding_mask is not None:
+            pad = np.asarray(key_padding_mask.to_numpy() if isinstance(key_padding_mask, _Tensor) else key_padding_mask, dtype=bool)
+            if pad.shape != (b, sk):
+                raise ValueError(f"key_padding_mask must have shape {(b, sk)}, got {pad.shape}")
+            bias = np.where(pad, -1e30, 0.0)[:, None, None, :]
+            scores = scores + _from_numpy(np.ascontiguousarray(bias)).to(scores.dtype)
+            keep = _from_numpy(np.ascontiguousarray((~pad.all(axis=1)).astype(np.float64)[:, None, None, None])).to(scores.dtype)
         attn = scores.softmax(-1)
+        if keep is not None:
+            attn = attn * keep
 
         out = attn.matmul(v).transpose(1, 2).reshape([b, sq, self.d_model])
         out_proj = self.out_proj(out)

@@ -43,13 +43,19 @@ def download_url_to_file(url: str, dst: str, hash_prefix: Optional[str] = None, 
     req = urllib.request.Request(url, headers={"User-Agent": "Oxideon-Hub/1.0"})
     sha256 = hashlib.sha256()
 
-    with urllib.request.urlopen(req) as response, open(tmp_path, "wb") as f:
-        while True:
-            chunk = response.read(65536)
-            if not chunk:
-                break
-            f.write(chunk)
-            sha256.update(chunk)
+    try:
+        with urllib.request.urlopen(req) as response, open(tmp_path, "wb") as f:
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+                sha256.update(chunk)
+    except BaseException:
+        # an interrupted download (network error, Ctrl-C) used to leave a truncated .part file behind
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
     if hash_prefix is not None:
         digest = sha256.hexdigest()

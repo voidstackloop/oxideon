@@ -29,6 +29,20 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --workspace --all-targets --features python -- -D warnings
           cargo clippy --all-targets --features 'rayon,wgpu,python' -- -D warnings  # the command the README tells users to run
+          cargo clippy --workspace --all-targets --features 'python,secure-crypto,fhe' -- -D warnings  # what the wheel ships
+
+  # The vetted-crate crypto (ML-KEM, Feldman VSS, Groth16, TFHE) is behind features the plain test job never enables,
+  # yet the wheel builds with them on (pyproject.toml). tfhe needs Rust >= 1.91, newer than the crate's MSRV.
+  crypto:
+    name: cargo test (secure-crypto + fhe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test
+        run: cargo test --workspace --no-fail-fast --release --features 'python,secure-crypto,fhe'
 
   test:
     name: cargo test (${{ matrix.os }})

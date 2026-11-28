@@ -3,7 +3,7 @@
 
 Architecture:
 - Subword & Token Embedding Layer + Stylometric Feature Fusion
-- Deep Residual LayerNorm MLP Classifier (`ox.nn.Module`)
+- Deep Residual LayerNorm MLP Classifier (`ox.nn.Unit`)
 - Hugging Face `.safetensors` weight persistence via `ox.save_file`
 - Interactive and programmatic evaluation (`eval_input`) for arbitrary news headlines
 """
@@ -273,10 +273,10 @@ class NewsTextPipeline:
 
 
 # ---------------------------------------------------------------------------
-# 3. Neural Network Classifier Architecture (`ox.nn.Module`)
+# 3. Neural Network Classifier Architecture (`ox.nn.Unit`)
 # ---------------------------------------------------------------------------
 
-class FakeNewsClassifier(nn.Module):
+class FakeNewsClassifier(nn.Unit):
     """Deep Neural Network classifier combining text embedding pooling and stylometrics."""
 
     def __init__(self, vocab_size: int, embed_dim: int = 64, hidden_dim: int = 128, num_classes: int = 2):
@@ -294,7 +294,7 @@ class FakeNewsClassifier(nn.Module):
 
         self.classifier = nn.Linear(hidden_dim // 2, num_classes)
 
-    def forward(self, token_ids: ox.Tensor, stylom_features: ox.Tensor) -> ox.Tensor:
+    def forward(self, token_ids: ox.NdArray, stylom_features: ox.NdArray) -> ox.NdArray:
         # 1. Semantic Embedding Mean Pooling over sequence length
         emb = self.embedding(token_ids)
         emb_pool = emb.mean(dim=1)  # [batch, embed_dim]
@@ -328,8 +328,8 @@ def eval_input(text: str, model: FakeNewsClassifier, pipeline: NewsTextPipeline,
 
     # Preprocess text
     ids_np, stylom_np = pipeline.transform_batch([text])
-    ids_t = ox.from_numpy(ids_np)
-    stylom_t = ox.from_numpy(stylom_np)
+    ids_t = ox.from_ndarray(ids_np)
+    stylom_t = ox.from_ndarray(stylom_np)
 
     # Forward inference
     logits = model(ids_t, stylom_t)
@@ -427,10 +427,10 @@ def train_and_evaluate(save_path: str = "fake_news_detector.safetensors", epochs
 
     # Transform data
     X_train_ids, X_train_stylom = pipeline.transform_batch(train_texts)
-    y_train_np = np.array(train_labels, dtype=np.float32)
+    y_train_np = np.array(train_labels, dtype=np.int64)
 
     X_test_ids, X_test_stylom = pipeline.transform_batch(test_texts)
-    y_test_np = np.array(test_labels, dtype=np.float32)
+    y_test_np = np.array(test_labels, dtype=np.int64)
 
     # 4. Instantiate Model
     print("\n4. Initializing Deep Neural Network Classifier...")
@@ -455,9 +455,9 @@ def train_and_evaluate(save_path: str = "fake_news_detector.safetensors", epochs
         epoch_start = time.time()
         for b in range(n_batches):
             b_idx = indices[b * batch_size : (b + 1) * batch_size]
-            b_ids = ox.from_numpy(X_train_ids[b_idx])
-            b_stylom = ox.from_numpy(X_train_stylom[b_idx])
-            b_y = ox.from_numpy(y_train_np[b_idx])
+            b_ids = ox.from_ndarray(X_train_ids[b_idx])
+            b_stylom = ox.from_ndarray(X_train_stylom[b_idx])
+            b_y = ox.from_ndarray(y_train_np[b_idx])
 
             model.zero_grad()
             logits = model(b_ids, b_stylom)
@@ -484,8 +484,8 @@ def train_and_evaluate(save_path: str = "fake_news_detector.safetensors", epochs
     all_targets = []
 
     for b in range(test_batches):
-        b_ids = ox.from_numpy(X_test_ids[b * batch_size : (b + 1) * batch_size])
-        b_stylom = ox.from_numpy(X_test_stylom[b * batch_size : (b + 1) * batch_size])
+        b_ids = ox.from_ndarray(X_test_ids[b * batch_size : (b + 1) * batch_size])
+        b_stylom = ox.from_ndarray(X_test_stylom[b * batch_size : (b + 1) * batch_size])
         b_y = y_test_np[b * batch_size : (b + 1) * batch_size]
 
         logits = model(b_ids, b_stylom)

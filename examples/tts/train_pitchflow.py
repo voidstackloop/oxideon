@@ -43,7 +43,7 @@ def flow_targets(data, idx):
 
 def conditions(tts, b):
     """The frozen TinyTTS decoder states and its predicted normalised log-mel."""
-    with ox.no_grad():
+    with ox.gradients_off():
         enc, _ = tts.encode(b["ph"], b["ws"], b["voice"], b["ph_mask"])
         if getattr(tts, "variance", False):
             enc = tts.add_variance(enc, b["pbin"], b["ebin"])
@@ -63,7 +63,7 @@ def flow_loss(flow, cond, fmask, x1, fm, rng, device):
     x0 = rng.standard_normal(x1.shape).astype(np.float32)
     t = rng.random(B).astype(np.float32)
     xt = (1 - t)[:, None, None] * x0 + t[:, None, None] * x1
-    to = lambda x: ox.from_numpy(np.ascontiguousarray(x)) if device == "cpu" else ox.from_numpy(np.ascontiguousarray(x)).to_device(device)
+    to = lambda x: ox.from_ndarray(np.ascontiguousarray(x)) if device == "cpu" else ox.from_ndarray(np.ascontiguousarray(x)).to_device(device)
     v = flow(to(xt), to(flow.time_features(t, flow.dim)), cond, fmask)
     m = to(fm[..., None])
     return (((v - to(x1 - x0)) ** 2) * m).sum() / (m.sum() * float(x1.shape[-1]))
@@ -71,7 +71,7 @@ def flow_loss(flow, cond, fmask, x1, fm, rng, device):
 
 def evaluate(flow, tts, data, device, max_frames, target="pitch"):
     rng, out = np.random.default_rng(0), []
-    with ox.no_grad():
+    with ox.gradients_off():
         for idx in data.batches(rng, max_frames, shuffle=False):
             b = data.collate(idx, device)
             h, pm = conditions(tts, b)
@@ -103,7 +103,7 @@ def main():
     val_name = "val.npz" if os.path.exists(os.path.join(a.data, "val.npz")) else "validation.npz"
     train, val = Data(os.path.join(a.data, "train.npz"), meta), Data(os.path.join(a.data, val_name), meta)
     train.only = val.only = a.voice_only
-    ox.manual_seed(a.seed)
+    ox.seed_everything(a.seed)
     ch = 2 if a.target == "pitch" else meta["n_mels"]
     mk = lambda: ox.models.PitchFlow(cond_dim=tts.dim, dim=a.dim, layers=a.layers, channels=ch)
     flow, ema_flow = mk(), mk()
@@ -136,7 +136,7 @@ def main():
             opt.step()
             step += 1
             d = min(a.ema, (1 + step) / (10 + step))
-            with ox.no_grad():
+            with ox.gradients_off():
                 for pe, p in zip(ema_flow.parameters(), flow.parameters()):
                     pe.copy_(pe * d + p * (1.0 - d))
             if step % 25 == 0:

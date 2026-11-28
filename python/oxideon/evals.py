@@ -128,7 +128,7 @@ def _parse_numeric(s: str) -> float:
             denom = float(parts[1])
             if denom != 0.0:
                 return float(parts[0]) / denom
-    return float(s)
+    return float(s.strip("()").strip())
 
 
 def math_equal(prediction: str, reference: str, rel_tol: float = 1e-6) -> bool:
@@ -137,10 +137,14 @@ def math_equal(prediction: str, reference: str, rel_tol: float = 1e-6) -> bool:
     Prefers ``\\boxed{...}`` when present, else the last numeric token of the
     prediction. Compares as strings first, then as floats (including simple a/b fractions) within ``rel_tol``.
     """
-    ref = str(reference).strip().replace(",", "")
-    boxed = _BOXED.search(str(prediction))
+    from .reasoning import extract_boxed, normalize_final_answer
+
+    ref = normalize_final_answer(str(reference)).replace(",", "")
+    boxed = extract_boxed(str(prediction))
     if boxed is not None:
-        cand = boxed.group(1).strip().replace(",", "")
+        # the last boxed answer with nested braces (the old flat regex skipped \boxed{\frac{1}{2}} and graded the
+        # stray "2" after it), LaTeX normalised: \frac{a}{b} -> a/b, no $, \%, \left / \right
+        cand = normalize_final_answer(boxed).replace(",", "")
     else:
         num = _last_number(str(prediction))
         cand = num.replace(",", "") if num is not None else str(prediction).strip()
@@ -164,6 +168,13 @@ def _lcs_length(a: List[str], b: List[str]) -> int:
             f"inputs too large for exact ROUGE-L ({len(a)}x{len(b)} cells "
             f"above the limit of {_LCS_CELLS})"
         )
+    try:
+        from .oxideon import _lcs_len_ids  # Rust DP; the loop below is the fallback
+    except ImportError:
+        pass
+    else:
+        ids: Dict[str, int] = {}
+        return int(_lcs_len_ids([ids.setdefault(t, len(ids)) for t in a], [ids.setdefault(t, len(ids)) for t in b]))
     if len(a) < len(b):
         a, b = b, a
     prev = [0] * (len(b) + 1)
@@ -378,12 +389,18 @@ class MultipleChoiceTask:
 
     def _parse_letter(self, text: str, width: int) -> Optional[int]:
         valid_letters = "".join(chr(ord("A") + i) for i in range(width))
-        # 1. Explicit "answer is X" or "Answer: X" pattern
-        m = re.search(rf"(?:answer(?:\s+is)?|option|choice)\s*[:\-]?\s*\(?([{valid_letters}])\)?\b", text, re.IGNORECASE)
+        lower_letters = valid_letters.lower()
+        # 1. Explicit "answer is X" / "Answer: X": an uppercase letter, or a lowercase one that ends the phrase
+        #    ("the answer is a matter of ..." used to read as A)
+        m = re.search(
+            rf"(?i:answer(?:\s+is)?|option|choice)\s*[:\-]?\s*\(?"
+            rf"(?:([{valid_letters}])\b|([{lower_letters}])(?=\)?\s*(?:$|[.,;:!?\n])))",
+            text,
+        )
         if m:
-            return ord(m.group(1).upper()) - ord("A")
-        # 2. Standalone word-boundary valid choice letter
-        m_word = re.findall(rf"\b([{valid_letters}])\b", text.upper())
+            return ord((m.group(1) or m.group(2)).upper()) - ord("A")
+        # 2. Standalone uppercase choice letter: searching the upper-cased text turned the article "a" into A
+        m_word = re.findall(rf"\b([{valid_letters}])\b", text)
         if m_word:
             return ord(m_word[-1]) - ord("A")
         # 3. Fallback: first character if it is a valid choice letter

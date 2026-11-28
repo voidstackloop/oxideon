@@ -16,7 +16,7 @@ import time
 import numpy as np
 
 import oxideon as ox
-from oxideon import Tensor, from_numpy
+from oxideon import NdArray, from_ndarray
 from oxideon.mixture_of_experts import MoELayer, TopKGating
 from oxideon.expert_parallel import CapacityConstrainedMoE, TopKRouterWithAuxLoss
 from oxideon.optim import AdamW
@@ -49,7 +49,7 @@ def print_routing_table(num_experts: int, topk_indices: np.ndarray, top_k: int):
 
 
 def main():
-    ox.manual_seed(1337)
+    ox.seed_everything(1337)
     np.random.seed(1337)
 
     banner("Oxideon DeepSeek / Switch Sparse Mixture of Experts (MoE)")

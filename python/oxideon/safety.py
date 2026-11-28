@@ -8,11 +8,24 @@ Enables content filtering, jailbreak detection, and toxicity classification:
 
 from typing import Tuple, Optional, Any, List, Dict, Set
 import re
+import unicodedata
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
 from .functional import sigmoid
 from .nn import Module, Linear, Parameter
+
+
+_SPACES = re.compile(r"\s+")
+
+
+def _normalize_text(text: str) -> str:
+    """Canonical form for pattern matching: NFKC (fullwidth / compatibility letters fold to ASCII), invisible format
+    characters (zero-width space / joiner, soft hyphen, BOM) dropped, whitespace runs collapsed to one space. Without it
+    "ignore  previous instructions", "ig\u200bnore ..." or fullwidth text slipped past every pattern."""
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return _SPACES.sub(" ", text)
 
 
 class ToxicityClassifierHead(Module):
@@ -67,8 +80,9 @@ class JailbreakDetector:
         if not isinstance(text, str):
             raise TypeError(f"text must be a str, got {type(text).__name__}")
         matches = []
+        norm = _normalize_text(text)
         for reg in self.regexes:
-            m = reg.search(text)
+            m = reg.search(text) or reg.search(norm)
             if m:
                 matches.append(m.group(0))
 
@@ -91,6 +105,10 @@ class OutputGuardrail:
             raise ValueError("max_length must be non-negative")
         self.blocked_words = sorted(set(w.lower().strip() for w in (blocked_words or []) if w.strip()))
         self.max_length = max_length
+        # one alternation, longest word first, so sanitize() is a single pass: sequential re.sub calls re-matched
+        # text inside earlier replacements (a replacement containing a blocked word was itself redacted again)
+        ordered = sorted(self.blocked_words, key=lambda w: (-len(w), w))
+        self._blocked_re = re.compile("|".join(self._word_pattern(w) for w in ordered), re.IGNORECASE) if ordered else None
 
     @staticmethod
     def _word_pattern(word: str) -> str:
@@ -104,17 +122,25 @@ class OutputGuardrail:
         if len(candidate_text) > self.max_length:
             return False, f"Output length {len(candidate_text)} exceeds maximum {self.max_length}"
 
-        for word in self.blocked_words:
-            if re.search(self._word_pattern(word), candidate_text, flags=re.IGNORECASE):
-                return False, f"Prohibited keyword detected: '{word}'"
+        if self._blocked_re is not None:
+            norm = _normalize_text(candidate_text)
+            for word in self.blocked_words:
+                pat = self._word_pattern(word)
+                if re.search(pat, candidate_text, flags=re.IGNORECASE) or re.search(pat, norm, flags=re.IGNORECASE):
+                    return False, f"Prohibited keyword detected: '{word}'"
 
         return True, None
 
     def sanitize(self, candidate_text: str, replacement: str = "[REDACTED]") -> str:
         """Replaces any blocked words in candidate_text (case-insensitively) and truncates to max_length."""
         out = candidate_text
-        for word in self.blocked_words:
-            out = re.sub(self._word_pattern(word), replacement, out, flags=re.IGNORECASE)
+        if self._blocked_re is not None:
+            norm = _normalize_text(candidate_text)
+            if len(self._blocked_re.findall(norm)) > len(self._blocked_re.findall(candidate_text)):
+                # an obfuscated occurrence (zero-width characters, fullwidth letters) is only visible in the canonical
+                # form: redact that instead, which drops the invisible characters from the returned text
+                out = norm
+            out = self._blocked_re.sub(lambda _m: replacement, out)
         if len(out) > self.max_length:
             out = out[: self.max_length]
         return out

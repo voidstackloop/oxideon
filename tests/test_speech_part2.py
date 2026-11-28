@@ -80,7 +80,10 @@ def test_ctc_forced_align():
     assert labels == [0, 1, 1, 2, 0]
     assert segs == [(1, 2), (3, 3)]
     with pytest.raises(ValueError):
-        ox.ctc_forced_align(lp[:3], [1, 2])
+        ox.ctc_forced_align(lp[:1], [1, 2])  # fewer frames than targets
+    # 3 frames are enough for 2 distinct targets (CTC needs T >= U + repeats, not 2U + 1)
+    labels3, _ = ox.ctc_forced_align(lp[:3], [1, 2])
+    assert [v for i, v in enumerate(labels3) if v and (i == 0 or labels3[i - 1] != v)] == [1, 2]
     with pytest.raises(ValueError):
         ox.ctc_forced_align(lp, [0])
 

@@ -1,7 +1,7 @@
 //! Deployment exporters, with their verification status (`tools/verify_torchscript_export.py` and
 //! `tools/verify_deploy_exports.py` re-run these checks against the real runtimes):
-//! - **TorchScript** (`.pt`): loads with `torch.jit.load` and reproduces eager PyTorch.
-//! - **TensorFlow Lite** (`.tflite`): a FlatBuffer writer for `Linear` / `ReLU` / `GELU` / `Softmax`; runs in the LiteRT
+//! - **Script archive** (`.pt`): a scripted-module archive that external runtimes load and run.
+//! - **`.tflite` FlatBuffer**: a FlatBuffer writer for `Linear` / `ReLU` / `GELU` / `Softmax`; runs in the LiteRT
 //!   interpreter and matches NumPy.
 //! - **OpenVINO IR** (`.xml` + `.bin`): reads and runs in the OpenVINO runtime and matches NumPy.
 //! - **Core ML** (`.mlmodel`): parses with Core ML's own protobuf schema (layers, weights, shapes verified); predictions
@@ -338,7 +338,7 @@ pub fn export_coreml_mlmodel(
 // 3. TFLite (.tflite "TFL3" FlatBuffer container)
 // ---------------------------------------------------------------------------
 
-/// Serializes a sequential model (`Linear`, `Relu`, `Gelu`, `Softmax`) into a TensorFlow Lite flatbuffer (`.tflite`,
+/// Serializes a sequential model (`Linear`, `Relu`, `Gelu`, `Softmax`) into a `.tflite` FlatBuffer (`.tflite`,
 /// schema version 3) using the `FULLY_CONNECTED`, `RELU`, `GELU` and `SOFTMAX` builtin operators, float32 throughout.
 /// Softmax runs over the last axis (the only axis TFLite supports).
 pub fn serialize_tflite_flatbuffer(input_shape: &[usize], layers: &[ExportLayer]) -> Result<Vec<u8>> {
@@ -647,7 +647,7 @@ pub fn build_tensorrt_engine(dir: impl AsRef<Path>, model_name: &str, input_shap
 // 5. TorchScript Mobile / Lite (.ptl / .pt TorchScript archive)
 // ---------------------------------------------------------------------------
 
-/// Serializes `tensors` and a TorchScript `forward` body into a `.pt` archive that `torch.jit.load` accepts (see
+/// Serializes `tensors` and a TorchScript `forward` body into a loadable `.pt` script archive (see
 /// [`super::torchpt::serialize_torchscript_module`] for the body conventions). `torchscript_code` is required: a bare state
 /// dict is not a TorchScript module.
 pub fn serialize_torchscript_mobile(
@@ -666,7 +666,7 @@ fn script_attr(name: &str) -> String {
     a
 }
 
-/// Exports a sequential model as a TorchScript module (`torch.jit.load`-able): each `Linear` becomes `torch.linear`,
+/// Exports a sequential model as a loadable script module: each `Linear` becomes `torch.linear`,
 /// `Relu` / `Gelu` / `Softmax` the matching op. Weights are stored as `<layer>.weight` / `<layer>.bias`.
 pub fn serialize_torchscript_sequential(layers: &[ExportLayer]) -> Result<Vec<u8>> {
     let mut tensors = HashMap::new();

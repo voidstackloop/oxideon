@@ -58,8 +58,18 @@ def load_state_dict(model: Any, state_dict: Dict[str, Any], strict: bool = True)
             curr = model
             for p in parts[:-1]:
                 curr = getattr(curr, p)
-            t = _from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
-            if isinstance(curr, Module):
+            existing = getattr(curr, parts[-1], None)
+            # keep the destination's dtype (everything went through float32, so a float64 model lost ~8 digits on
+            # every export / load round trip); a new tensor keeps the stored array's dtype
+            if isinstance(existing, _Tensor):
+                dt = existing.to_numpy().dtype
+            else:
+                dt = arr.dtype if arr.dtype in (np.float32, np.float64) else np.float32
+            t = _from_numpy(np.ascontiguousarray(arr, dtype=dt))
+            if hasattr(existing, "assign") and list(getattr(existing, "shape", [])) == list(t.shape):
+                # in place, so optimizers holding this parameter keep updating the live tensor
+                existing.assign(t.to(existing.dtype) if hasattr(t, "to") else t)
+            elif isinstance(curr, Module):
                 setattr(curr, parts[-1], Parameter(t))
             else:
                 t.requires_grad_(True)

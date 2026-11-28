@@ -1,5 +1,5 @@
-//! Runs the operations of `benchmarks/accuracy_vs_pytorch.py` on the inputs that script wrote and stores the results, so Python can
-//! compare oxideon and PyTorch against a float64 reference.
+//! Runs the operations of `benchmarks/accuracy_vs_reference.py` on the inputs that script wrote and stores the results, so Python can
+//! compare oxideon and the reference library against a float64 reference.
 //!
 //! `cargo run --release --example accuracy_dump -- <dir>`; `<dir>/manifest.txt` has one line per input: `case name d0,d1,.. file`.
 
@@ -61,7 +61,7 @@ fn run(case: &str, t: &HashMap<String, Tensor>) -> Tensor {
 
 fn main() {
     let Some(dir) = std::env::args().nth(1) else {
-        eprintln!("usage: accuracy_dump <dir>   (the directory benchmarks/accuracy_vs_pytorch.py wrote its inputs to)");
+        eprintln!("usage: accuracy_dump <dir>   (the directory benchmarks/accuracy_vs_reference.py wrote its inputs to)");
         std::process::exit(2);
     };
     // the precision mode comes from OXIDEON_PRECISION (fastest|balanced|highest, default balanced)

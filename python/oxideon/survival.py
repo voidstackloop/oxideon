@@ -28,17 +28,21 @@ class CoxProportionalHazardsLoss:
             return _from_numpy(np.array(0.0, dtype=np.float32))
 
         h_flat = log_hazards.reshape([n])
-        # Risk set matrix R[i, j] = 1 if T_j >= T_i else 0 (handles tied durations identically)
-        risk_mask = (t_np[None, :] >= t_np[:, None]).astype(np.float32)  # [N, N]
+        # Risk set of i = {j : T_j >= T_i}. Sorted by descending time it is a prefix, so its sum of exp(h_j) is a
+        # cumulative sum read at the LAST index of i's tie group: O(n log n) time and O(n) memory (the dense
+        # [N, N] risk matrix needed ~10 GB at N = 50k).
+        order = np.argsort(-t_np, kind="stable")
+        t_sorted = t_np[order]
+        last_of_group = np.searchsorted(-t_sorted, -t_sorted, side="right") - 1
+        h_sorted = h_flat.index_select(0, _from_numpy(order.astype(np.int64)))
         h_max = float(np.max(h_flat.to_numpy()))
-        exp_h = (h_flat - h_max).exp()  # [N]
+        cum = (h_sorted - h_max).exp().cumsum(0)
+        risk_sums = cum.index_select(0, _from_numpy(last_of_group.astype(np.int64)))
+        log_risk = risk_sums.log() + h_max  # each risk set contains the subject itself, so the sum is > 0
+        h_flat = h_sorted
+        e_np = e_np[order]
 
-        # Risk set sum of exp(h_j - h_max) for each subject i
-        risk_mask_t = _from_numpy(risk_mask)
-        risk_sums = risk_mask_t.matmul(exp_h.reshape([n, 1])).reshape([n])
-        log_risk = (risk_sums + 1e-12).log() + h_max
-
-        events_t = _from_numpy(e_np.astype(np.float32))
+        events_t = _from_numpy(e_np.astype(np.float64)).to(h_flat.dtype)  # float32 broke float64 hazards
         total_events = max(float(np.sum(e_np)), 1.0)
         neg_ll = ((log_risk - h_flat) * events_t).sum() * (1.0 / total_events)
         return neg_ll
@@ -57,17 +61,19 @@ def concordance_index(risk_scores: Tensor, durations: Tensor, events: Tensor) ->
     if np.any(t < 0):
         raise ValueError("durations must be non-negative")
 
-    t_diff = t[None, :] - t[:, None]
-    permissible_mask = (e[:, None] == 1) & (t_diff > 0)
-    permissible = float(np.sum(permissible_mask))
+    # rows in blocks so memory stays O(block * n) instead of several dense [n, n] arrays
+    permissible = 0.0
+    concordant = 0.0
+    block = max(1, (1 << 22) // max(len(t), 1))
+    for start in range(0, len(t), block):
+        rows = slice(start, start + block)
+        perm = (e[rows, None] == 1) & (t[None, :] - t[rows, None] > 0)
+        r_diff = r[rows, None] - r[None, :]
+        permissible += float(np.sum(perm))
+        concordant += float(np.sum(perm & (r_diff > 0))) + 0.5 * float(np.sum(perm & (r_diff == 0)))
 
     if permissible == 0.0:
         return 0.5
-
-    r_diff = r[:, None] - r[None, :]
-    concordant = float(
-        np.sum(permissible_mask & (r_diff > 0)) + 0.5 * np.sum(permissible_mask & (r_diff == 0))
-    )
     return float(concordant / permissible)
 
 
@@ -81,26 +87,9 @@ class KaplanMeierEstimator:
         if np.any(t < 0):
             raise ValueError("durations must be non-negative")
 
-        order = np.argsort(t)
-        t_sorted = t[order]
-        e_sorted = e[order]
-
-        unique_times = np.unique(t_sorted)
-        survival_probs = []
-        s_curr = 1.0
-        n_at_risk = len(t)
-
-        for ut in unique_times:
-            mask = t_sorted == ut
-            d_i = np.sum(e_sorted[mask])
-            c_i = np.sum(1.0 - e_sorted[mask])
-
-            if n_at_risk > 0:
-                s_curr *= 1.0 - d_i / n_at_risk
-            survival_probs.append(s_curr)
-            n_at_risk -= d_i + c_i
-
-        return unique_times, np.array(survival_probs, dtype=np.float32)
+        unique_times, d_i, n_at_risk = _event_table(t, e)
+        survival = np.cumprod(1.0 - d_i / n_at_risk)
+        return unique_times, survival.astype(np.float32)
 
 
 class NelsonAalenEstimator:
@@ -113,22 +102,17 @@ class NelsonAalenEstimator:
         if np.any(t < 0):
             raise ValueError("durations must be non-negative")
 
-        order = np.argsort(t)
-        t_sorted = t[order]
-        e_sorted = e[order]
+        unique_times, d_i, n_at_risk = _event_table(t, e)
+        return unique_times, np.cumsum(d_i / n_at_risk).astype(np.float32)
 
-        unique_times = np.unique(t_sorted)
-        cum_hazard = []
-        h_curr = 0.0
-        n_at_risk = float(len(t))
 
-        for ut in unique_times:
-            mask = t_sorted == ut
-            d_i = float(np.sum(e_sorted[mask]))
-            total_i = float(np.sum(mask))
-            if n_at_risk > 0.0:
-                h_curr += d_i / n_at_risk
-            cum_hazard.append(h_curr)
-            n_at_risk -= total_i
-
-        return unique_times, np.array(cum_hazard, dtype=np.float32)
+def _event_table(t: np.ndarray, e: np.ndarray):
+    """Distinct times with their event counts and numbers at risk, vectorised (the estimators looped over the
+    distinct times with a full mask each: O(n * distinct times))."""
+    order = np.argsort(t, kind="stable")
+    t_sorted = t[order]
+    e_sorted = np.asarray(e[order], dtype=np.float64)
+    unique_times, first, counts = np.unique(t_sorted, return_index=True, return_counts=True)
+    d_i = np.add.reduceat(e_sorted, first) if len(first) else np.zeros(0)
+    n_at_risk = (len(t) - np.concatenate([[0], np.cumsum(counts)[:-1]])).astype(np.float64)
+    return unique_times, d_i, n_at_risk

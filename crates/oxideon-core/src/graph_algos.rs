@@ -86,6 +86,9 @@ impl Graph {
 
     /// Shortest distances and predecessors from `s` (non-negative weights).
     pub fn dijkstra(&self, s: usize) -> Result<(Vec<f64>, Vec<Option<usize>>)> {
+        if s >= self.n {
+            return Err(Error::Msg(format!("dijkstra: source {s} out of range for {} nodes", self.n)));
+        }
         if self.adj.iter().flatten().any(|e| e.1 < 0.0) {
             return Err(Error::Msg("dijkstra: negative edge weight (use bellman_ford)".into()));
         }
@@ -464,6 +467,13 @@ pub fn max_flow(n: usize, edges: &[(usize, usize, f64)], s: usize, t: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dijkstra_rejects_an_out_of_range_source() {
+        let g = Graph::from_edges(3, true, &[(0, 1, 1.0)]).unwrap();
+        assert!(g.dijkstra(3).is_err());
+        assert_eq!(g.dijkstra(0).unwrap().0[1], 1.0);
+    }
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "{a} vs {b}");

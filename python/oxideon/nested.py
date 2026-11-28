@@ -54,9 +54,16 @@ class NestedTensor:
         """Converts jagged nested tensor into a contiguous padded dense tensor preserving autograd."""
         shapes = [list(t.shape) for t in self._tensors]
         ndim = len(shapes[0])
+        if any(len(s) != ndim for s in shapes):
+            raise ValueError(f"all constituents must have the same number of dims, got shapes {shapes}")
         max_shape = [len(self._tensors)] + [max(s[d] for s in shapes) for d in range(ndim)]
         if output_size is not None:
-            max_shape = list(output_size)
+            want = [int(v) for v in output_size]
+            # as the reference library: the output may only be larger (a smaller size failed later with an opaque
+            # broadcast or stack error)
+            if len(want) != ndim + 1 or any(w < m for w, m in zip(want, max_shape)):
+                raise ValueError(f"output_size {tuple(want)} must have {ndim + 1} dims and be at least {tuple(max_shape)}")
+            max_shape = want
 
         has_autograd = any(getattr(t, "requires_grad", False) for t in self._tensors)
 

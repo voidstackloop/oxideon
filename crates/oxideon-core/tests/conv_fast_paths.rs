@@ -63,7 +63,7 @@ fn fast_conv_paths_match_the_generic_path() {
 /// The Winograd path sums the input channels in chains (4 deep below 32 channels, 8 deep from 32) whose totals are combined with
 /// TwoSum, the error of each combination starting the next chain. The result must stay within about a float32 half-ulp budget of the
 /// exact one (measured 0.6e-6 to 1.1e-6 on this scale, mostly from the transforms; a lost carry or a chain that skips the TwoSum shows
-/// up as several times that). It does not tell `Balanced` from `Fastest`: `benchmarks/accuracy_vs_pytorch.py` does.
+/// up as several times that). It does not tell `Balanced` from `Fastest`: `benchmarks/accuracy_vs_reference.py` does.
 #[test]
 fn winograd_channel_chains_stay_accurate() {
     for (ci, co) in [(16usize, 32usize), (64, 30), (33, 7)] {

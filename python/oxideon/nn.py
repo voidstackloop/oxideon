@@ -1,4 +1,4 @@
-"""PyTorch-style class-based neural network module architecture for Oxideon.
+"""conventional class-based neural network module architecture for Oxideon.
 
 Enables full OOP subclassing and inheritance (`class MyModel(ox.nn.Module): ...`)
 with automatic parameter tracking, state_dict serialization, training/eval modes,
@@ -48,7 +48,6 @@ from . import (
     fused_rotary_qk as _fused_rotary_qk,
     fused_layernorm as _fused_layernorm,
     barlow_twins_loss,
-    ctc_loss,
     dpo_loss,
     focal_loss,
     grpo_loss,
@@ -72,6 +71,7 @@ binary_cross_entropy_with_logits = functional.binary_cross_entropy_with_logits
 huber_loss = functional.huber_loss
 kl_div_loss = functional.kl_div_loss
 nll_loss = functional.nll_loss
+ctc_loss = functional.ctc_loss  # torch signature with per-sample lengths; the old (log_probs, targets, blank) form still works
 cosine_embedding_loss = functional.cosine_embedding_loss
 triplet_margin_loss = functional.triplet_margin_loss
 margin_ranking_loss = functional.margin_ranking_loss
@@ -699,7 +699,7 @@ class Module:
             lines.append(f"  ({name}): {child_str}")
         for name, p in self._parameters.items():
             if p is not None:
-                lines.append(f"  (param {name}): Parameter(shape={getattr(p, 'shape', [])}, dtype={getattr(p, 'dtype', 'unknown')})")
+                lines.append(f"  (param {name}): {type(p).__name__}(shape={getattr(p, 'shape', [])}, dtype={getattr(p, 'dtype', 'unknown')})")
         if len(lines) == 1:
             return f"{type(self).__name__}()"
         lines.append(")")
@@ -951,7 +951,7 @@ class _Loss(Module):
         self.reduction = reduction
 
     def _reduce_native_mean(self, value, count, name):
-        """Honors torch-style `reduction` for native kernels that always mean-reduce.
+        """Honors conventional `reduction` for native kernels that always mean-reduce.
 
         `count` is the number of elements the native mean was taken over, so
         ``'sum' == mean * count``. ``'none'`` is rejected: the native kernel
@@ -1110,7 +1110,7 @@ class BCELoss(_Loss):
         from . import functional as F
         if self.weight is None:
             return F.binary_cross_entropy(input, target, reduction=self.reduction)
-        # torch applies `weight` elementwise BEFORE reduction; weighting the
+        # the reference library applies `weight` elementwise BEFORE reduction; weighting the
         # reduced scalar is only equivalent for scalar weights.
         unreduced = F.binary_cross_entropy(input, target, reduction="none")
         return F._apply_reduction(unreduced * self.weight, self.reduction, "binary_cross_entropy")
@@ -1153,7 +1153,8 @@ class GaussianNLLLoss(_Loss):
 
 
 class CTCLoss(_Loss):
-    """Connectionist Temporal Classification Loss module."""
+    """Connectionist Temporal Classification Loss module: `forward(log_probs [T, N, C], targets [N, S] or 1-D concatenated,
+    input_lengths, target_lengths)` with per-sample lengths (see `functional.ctc_loss`)."""
     def __init__(self, blank: int = 0, reduction: str = "mean", zero_infinity: bool = False):
         super().__init__(reduction=reduction)
         self.blank = blank
@@ -1178,21 +1179,13 @@ class CTCLoss(_Loss):
         tlen = _as_1d_int(target_lengths, "target_lengths")
         if len(ilen) != N or len(tlen) != N:
             raise ValueError(f"CTCLoss: expected {N} input/target lengths, got {len(ilen)}/{len(tlen)}")
-        if not bool(np.all(ilen == T)):
-            raise ValueError(
-                f"CTCLoss: native kernel requires full input lengths (all == T={T}), got {ilen.tolist()}"
-            )
-        if not bool(np.all(tlen == tlen[0])):
-            raise ValueError(f"CTCLoss: native kernel requires equal target lengths, got {tlen.tolist()}")
-        S = int(tlen[0])
-        t_flat = _as_1d_int(targets, "targets")
-        if t_flat.shape[0] != N * S:
-            raise ValueError(f"CTCLoss: targets have {t_flat.shape[0]} elements, expected {N * S}")
-        tgt_ns = _from_numpy(np.ascontiguousarray(t_flat.reshape(N, S)))
-        out = F.ctc_loss(log_probs, tgt_ns, blank=self.blank, zero_infinity=self.zero_infinity)
-        # The native kernel mean-reduces over all N*S target positions (torch
-        # CTCLoss 'mean' semantics for equal lengths), so 'sum' rescales by N*S.
-        return self._reduce_native_mean(out, N * S, "CTCLoss")
+        if np.any(ilen > T):
+            raise ValueError(f"CTCLoss: input lengths must be <= T={T}, got {ilen.tolist()}")
+        _as_1d_int(targets, "targets")
+        # per-sample lengths (inputs shorter than T and targets of different lengths, padded [N, S] or concatenated 1-D);
+        # this used to demand full-length inputs and equal target lengths
+        return F.ctc_loss(log_probs, targets, ilen, tlen, blank=self.blank, reduction=self.reduction,
+                          zero_infinity=self.zero_infinity)
 
 
 # ---------------------------------------------------------------------------
@@ -1644,7 +1637,7 @@ class MultiheadAttention(Module):
         if attn_mask is not None:
             mask_np = attn_mask.to_numpy() if isinstance(attn_mask, _Tensor) else np.asarray(attn_mask)
             if mask_np.dtype == bool or mask_np.dtype == np.bool_:
-                # In PyTorch MHA, bool attn_mask True entries are masked out (-inf).
+                # In the reference library MHA, bool attn_mask True entries are masked out (-inf).
                 keep = _from_numpy(np.ascontiguousarray(np.where(mask_np, 0.0, 1.0), dtype=np.float32))
                 scores = scores * keep + (1.0 - keep) * -1e9
             elif isinstance(attn_mask, _Tensor):
@@ -1904,7 +1897,7 @@ def _batch_norm_train_stats(x, num_features):
     """Differentiable batch mean/var over all dims but 1 (mirrors F.batch_norm).
 
     Returns (mean_b, var_b, mean_c, unbiased_var_c): broadcastable Tensors for
-    the norm path plus flat [C] numpy stats for the running update (torch
+    the norm path plus flat [C] numpy stats for the running update (the reference library
     parity: biased var normalizes, unbiased var feeds the running average).
     """
     c = num_features
@@ -1921,7 +1914,7 @@ def _batch_norm_train_stats(x, num_features):
 
 
 class _BatchNormNd(Module):
-    """Batch normalisation with PyTorch's state: `running_mean`, `running_var` and `num_batches_tracked` are buffers (they are in
+    """Batch normalisation with the reference library's state: `running_mean`, `running_var` and `num_batches_tracked` are buffers (they are in
     `state_dict()` and move with the module); `momentum=None` uses a cumulative moving average."""
     _ndims = (2, 3)
 
@@ -2541,7 +2534,7 @@ class LocalResponseNorm(Module):
 
 class _ConvNd(Module):
     """Shared implementation of Conv1d / Conv2d / Conv3d: tuple kernel sizes, stride, dilation, groups, 'same' / 'valid' padding,
-    `padding_mode` ('zeros', 'reflect', 'replicate', 'circular'), PyTorch's default initialisation."""
+    `padding_mode` ('zeros', 'reflect', 'replicate', 'circular'), the reference library's default initialisation."""
     _n = 1
 
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, dilation=1, groups=1, bias=True,
@@ -3639,7 +3632,7 @@ def _native_module_api() -> None:
             orig = getattr(cls, name, None)
             if orig is None:
                 setattr(cls, name, lambda self, mode=True: self)
-            else:  # the native method returns None; PyTorch returns the module so calls chain
+            else:  # the native method returns None; the reference library returns the module so calls chain
                 def chained(self, *a, _o=orig, **k):
                     _o(self, *a, **k)
                     return self
@@ -3888,12 +3881,12 @@ class _MaxPoolNd(Module):
 
 
 class MaxPool1d(_MaxPoolNd):
-    """1-D max pooling (kernel_size, stride, padding, dilation, return_indices, ceil_mode as in PyTorch)."""
+    """1-D max pooling (kernel_size, stride, padding, dilation, return_indices, ceil_mode)."""
     _nd = 1
 
 
 class MaxPool2d(_MaxPoolNd):
-    """2-D max pooling (kernel_size, stride, padding, dilation, return_indices, ceil_mode as in PyTorch)."""
+    """2-D max pooling (kernel_size, stride, padding, dilation, return_indices, ceil_mode)."""
     _nd = 2
 
     def __init__(self, kernel_size=2, stride=None, padding=0, dilation=1, return_indices: bool = False, ceil_mode: bool = False):
@@ -3901,7 +3894,7 @@ class MaxPool2d(_MaxPoolNd):
 
 
 class MaxPool3d(_MaxPoolNd):
-    """3-D max pooling (kernel_size, stride, padding, dilation, return_indices, ceil_mode as in PyTorch)."""
+    """3-D max pooling (kernel_size, stride, padding, dilation, return_indices, ceil_mode)."""
     _nd = 3
 
 
@@ -4029,7 +4022,7 @@ class LazyConvTranspose3d(_LazyConvNd):
 
 
 def _cross_map_window(channels: int, size: int) -> np.ndarray:
-    """W[c, j] = 1 when channel j enters channel c's sum in PyTorch's legacy CrossMapLRN2d (whose window is slightly
+    """W[c, j] = 1 when channel j enters channel c's sum in the reference library's legacy CrossMapLRN2d (whose window is slightly
     asymmetric), found by running its running-sum recurrence on indicator vectors."""
     pre_pad = int((size - 1) / 2 + 1)
     w = np.zeros((channels, channels), dtype=np.float32)
@@ -4044,7 +4037,7 @@ def _cross_map_window(channels: int, size: int) -> np.ndarray:
 
 
 class CrossMapLRN2d(Module):
-    """PyTorch's legacy cross-channel local response normalization for 4-D input:
+    """the reference library's legacy cross-channel local response normalization for 4-D input:
     y = x * (k + alpha / size * sum of x^2 over neighbouring channels) ** -beta."""
 
     def __init__(self, size: int, alpha: float = 1e-4, beta: float = 0.75, k: float = 1.0):

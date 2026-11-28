@@ -29,13 +29,13 @@ def put(x, device):
 def batch(tokens, B, T, rng, device):
     starts = rng.integers(0, len(tokens) - T - 1, size=B)
     rows = np.stack([tokens[s:s + T + 1] for s in starts]).astype(np.int64)
-    return put(ox.from_numpy(np.ascontiguousarray(rows)), device)
+    return put(ox.from_ndarray(np.ascontiguousarray(rows)), device)
 
 
 def evaluate(model, tokens, B, T, device, batches=20):
     rng = np.random.default_rng(1234)
     losses = []
-    with ox.no_grad():
+    with ox.gradients_off():
         for _ in range(batches):
             x = batch(tokens, B, T, rng, device)
             losses.append(float(model.loss(x[:, :-1], x[:, 1:]).item()))
@@ -47,8 +47,8 @@ def generate(model, tok, prompt, n, device, temperature=0.8, top_k=40, seed=0):
     ids = tok.encode(prompt).ids
     for _ in range(n):
         ctx = ids[-model.max_seq_len:]
-        x = put(ox.from_numpy(np.asarray([ctx], dtype=np.int64)), device)
-        with ox.no_grad():
+        x = put(ox.from_ndarray(np.asarray([ctx], dtype=np.int64)), device)
+        with ox.gradients_off():
             logits = model(x)[0, -1].to("cpu").to_numpy().astype(np.float64) / temperature
         keep = np.argsort(logits)[-top_k:]
         p = np.exp(logits[keep] - logits[keep].max())
@@ -81,7 +81,7 @@ def main():
     train = np.load(os.path.join(a.data, "train.npy"))
     val = np.load(os.path.join(a.data, "val.npy"))
     d, L, H = SIZES[a.size]
-    ox.manual_seed(a.seed)
+    ox.seed_everything(a.seed)
     model = ox.models.GPT(vocab_size=tok.get_vocab_size(), max_seq_len=a.seq_len, embed_dim=d, num_layers=L, num_heads=H)
     if a.device != "cpu":
         model.to(device=a.device)

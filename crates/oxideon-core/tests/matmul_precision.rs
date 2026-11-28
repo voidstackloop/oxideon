@@ -166,7 +166,7 @@ fn fastest_gelu_stays_close_to_exact() {
             })
             .fold(0.0, f64::max);
         assert!(worst < 1.0, "{mode:?}: gelu error is {worst} times the bound");
-        // infinities and NaN behave as PyTorch's: gelu(-inf) is NaN (-inf * 0), gelu(+inf) is +inf
+        // infinities and NaN behave as usual: gelu(-inf) is NaN (-inf * 0), gelu(+inf) is +inf
         let special = Tensor::from_slice(&[f32::NEG_INFINITY, f32::INFINITY, f32::NAN], &[3]).unwrap().gelu().unwrap().to_vec::<f32>().unwrap();
         assert!(special[0].is_nan() && special[1] == f32::INFINITY && special[2].is_nan(), "{mode:?}: {special:?}");
     }

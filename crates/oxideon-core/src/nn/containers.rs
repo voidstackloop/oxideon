@@ -1,16 +1,16 @@
 //! Neural network containers and structural combinators:
-//! - [`Identity`] (`torch.nn.Identity`)
+//! - [`Identity`]
 //! - [`LambdaModule`] (wraps any closure `Fn(&Tensor) -> Result<Tensor>` into a [`Module`])
 //! - [`Residual`] (residual skip wrapper $x + f(x)$ or $g(x) + f(x)$)
-//! - [`ModuleList`] (`torch.nn.ModuleList`)
-//! - [`ModuleDict`] (`torch.nn.ModuleDict`)
+//! - [`ModuleList`]
+//! - [`ModuleDict`]
 //! - [`ParallelAdd`] and [`ParallelCat`] (multi-branch parallel execution with sum or concat merge)
 
 use crate::error::{Error, Result};
 use crate::nn::Module;
 use crate::tensor::Tensor;
 
-/// Identity module (`torch.nn.Identity`): returns its input unchanged.
+/// Identity module: returns its input unchanged.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Identity;
 
@@ -115,7 +115,7 @@ impl<M: Module> Module for Residual<M> {
     }
 }
 
-/// Indexable list of neural network sub-modules (`torch.nn.ModuleList`) that registers
+/// Indexable list of neural network sub-modules that registers
 /// all parameters and propagates `.train(mode)` / `.eval()`.
 #[derive(Default)]
 pub struct ModuleList {
@@ -190,7 +190,7 @@ impl Module for ModuleList {
     }
 }
 
-/// Ordered dictionary of named neural network sub-modules (`torch.nn.ModuleDict`).
+/// Ordered dictionary of named neural network sub-modules.
 #[derive(Default)]
 pub struct ModuleDict {
     entries: Vec<(String, Box<dyn Module + Send + Sync>)>,

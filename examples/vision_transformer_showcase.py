@@ -56,7 +56,7 @@ def main():
 
     # 2. Forward Pass Verification
     batch_size = 8
-    dummy_images = ox.Tensor.randn([batch_size, in_channels, img_size, img_size])
+    dummy_images = ox.NdArray.randn([batch_size, in_channels, img_size, img_size])
 
     t0 = time.perf_counter()
     logits = vit(dummy_images)
@@ -74,13 +74,13 @@ def main():
     # Generate synthetic training batch
     num_steps = 5
     for step in range(1, num_steps + 1):
-        x_batch = ox.Tensor.randn([batch_size, in_channels, img_size, img_size])
+        x_batch = ox.NdArray.randn([batch_size, in_channels, img_size, img_size])
         # One-hot target distributions
         target_labels = np.random.randint(0, num_classes, size=batch_size)
         y_batch = np.zeros((batch_size, num_classes), dtype=np.float32)
         for i, lbl in enumerate(target_labels):
             y_batch[i, lbl] = 1.0
-        y_target = ox.Tensor.from_numpy(y_batch)
+        y_target = ox.NdArray.from_numpy(y_batch)
 
         # Forward pass
         pred_logits = vit(x_batch)

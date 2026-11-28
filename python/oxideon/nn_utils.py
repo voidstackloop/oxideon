@@ -108,13 +108,25 @@ def total_norm(
         raise ValueError(f"total_norm requires norm_type > 0 or inf, got {norm_type}")
 
     with _no_grad():
-        if norm_type == float("inf"):
-            val = max(float(t.abs().max().item()) for t in tensor_list)
+        tensor_list = [t for t in tensor_list if int(np.prod(t.shape)) > 0]
+        if not tensor_list:
+            return _make_tensor(0.0, dtype="float32")
+        # per-tensor max magnitude; Python's max() would silently drop a NaN, so check explicitly
+        maxes = [float(t.abs().max().item()) for t in tensor_list]
+        if any(math.isnan(m) for m in maxes):
+            val = float("nan")
+        elif norm_type == float("inf") or any(math.isinf(m) for m in maxes):
+            val = max(maxes)
         else:
+            # scale by the max magnitude so |x|^p neither overflows nor underflows in float32
+            # (plain sum(|x|^2) turns 1e20 into inf and 1e-25 into 0)
+            big = max(maxes)
             acc = 0.0
-            for t in tensor_list:
-                acc += float(t.abs().powf(norm_type).sum().item())
-            val = acc ** (1.0 / norm_type)
+            if big > 0.0:
+                for t, m in zip(tensor_list, maxes):
+                    if m > 0.0:
+                        acc += (m / big) ** norm_type * float((t.abs() / m).powf(norm_type).sum().item())
+            val = big * acc ** (1.0 / norm_type)
 
     if error_if_nonfinite and (math.isnan(val) or math.isinf(val)):
         raise RuntimeError(f"Total norm of order {norm_type} is non-finite ({val}).")
@@ -730,6 +742,9 @@ def ln_structured_prune(
             raise ValueError(f"float amount must be in [0, 1], got {amount}")
         k = int(round(num_channels * float(amount)))
 
+    n = float(n)
+    if math.isnan(n) or (n <= 0.0 and n != float("-inf")):
+        raise ValueError(f"n must be > 0 or +-inf, got {n}")
     axes = tuple(i for i in range(arr.ndim) if i != d)
     if n == float("inf"):
         norms = np.max(np.abs(arr), axis=axes)

@@ -127,8 +127,11 @@ def volume_render(
         [t[:, 1:] - t[:, :-1], _Tensor.full([r, 1], 1e10)], -1
     )
     alpha = 1.0 - (-density * dists).exp()
+    # exclusive cumulative product, as in the reference NeRF: T_i = prod_{j<i} (1 - alpha_j + 1e-10). Same value as
+    # dividing the inclusive cumprod by (1 - alpha_i + 1e-10), without dividing by ~1e-10 for opaque samples.
     trans = (1.0 - alpha + 1e-10).cumprod(-1)
-    transmittance = trans / (1.0 - alpha + 1e-10)
+    transmittance = _Tensor.cat([_Tensor.ones([r, 1]), trans.narrow(-1, 0, s.shape[1] - 1)], -1) if s.shape[1] > 1 \
+        else _Tensor.ones([r, 1])
     weights = alpha * transmittance
     rgb = (weights.unsqueeze(-1) * c).sum(-2)
     depth = (weights * t).sum(-1)
@@ -158,12 +161,11 @@ def sample_pdf(
     cdf = np.cumsum(pdf, axis=-1)
     cdf = np.concatenate([np.zeros_like(cdf[..., :1]), cdf], axis=-1)
     u = np.random.default_rng(seed).random((t.shape[0], n_samples))
-    inds = (
-        np.stack(
-            [np.searchsorted(cdf[i], u[i], side="right") for i in range(t.shape[0])]
-        ).astype(np.int64)
-        - 1
-    )
+    # one vectorized searchsorted: rows are offset by 2 * row index (each cdf row lies in [0, 1])
+    n_r, n_c = cdf.shape
+    offs = 2.0 * np.arange(n_r, dtype=np.float64)[:, None]
+    inds = (np.searchsorted((cdf + offs).ravel(), (u + offs).ravel(), side="right").reshape(n_r, -1)
+            - n_c * np.arange(n_r)[:, None]).astype(np.int64) - 1
     inds = np.clip(inds, 0, t.shape[1] - 1)
     below = np.take_along_axis(t, inds, axis=-1)
     above = np.take_along_axis(t, np.clip(inds + 1, 0, t.shape[1] - 1), axis=-1)

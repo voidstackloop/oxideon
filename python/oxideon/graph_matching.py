@@ -108,7 +108,7 @@ def graduated_assignment(adj1: Tensor, adj2: Tensor, max_iter: int = 20) -> Tens
 def hungarian_matching(soft_assignment: Tensor) -> Tensor:
     r"""
     Projects a soft assignment matrix `(N, M)` onto a discrete binary permutation/matching matrix
-    maximizing total similarity $\sum_{i, j} S_{i, j} P_{i, j}$ via exact Kuhn-Munkres (or greedy fallback).
+    maximizing total similarity $\sum_{i, j} S_{i, j} P_{i, j}$ via exact Kuhn-Munkres (a greedy matching only when the scores contain inf/NaN).
     """
     s = np.asarray(soft_assignment.to_numpy(), dtype=np.float64)
     if s.ndim != 2:
@@ -118,19 +118,12 @@ def hungarian_matching(soft_assignment: Tensor) -> Tensor:
     if n == 0 or m == 0:
         return _from_numpy(perm)
 
-    # Exact dynamic programming for small N <= 10, greedy maximum-weight bipartite matching for larger
-    if n == m and n <= 8:
-        import itertools
-        best_score = -np.inf
-        best_p = None
-        for p in itertools.permutations(range(m)):
-            score = sum(s[i, p[i]] for i in range(n))
-            if score > best_score:
-                best_score = score
-                best_p = p
-        if best_p is not None:
-            for i, j in enumerate(best_p):
-                perm[i, j] = 1.0
+    # exact Kuhn-Munkres for every size (it was brute force over n! permutations up to 8 and a greedy, non-optimal
+    # matching for anything larger or rectangular); greedy remains only for non-finite scores
+    if np.all(np.isfinite(s)):
+        from .vision.ops.tracking import linear_sum_assignment
+        rows, cols = (t.to_numpy().astype(np.int64) for t in linear_sum_assignment(-s))
+        perm[rows, cols] = 1.0
         return _from_numpy(perm)
 
     used_rows = set()

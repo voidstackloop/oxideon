@@ -3,8 +3,8 @@
 //! Provides seamless bidirectional zero-copy and zero-overhead conversions between
 //! Oxideon's native [`Tensor`] and:
 //! - **NumPy** (`ndarray`, `np.asarray`, `np.array`, `__array__`, `__array_interface__`)
-//! - **PyTorch** (`torch.Tensor`, `to_torch()`, `from_torch()`, `to("cuda")`)
-//! - **DLPack** Standard (`__dlpack__`, `__dlpack_device__` for PyTorch, JAX, CuPy, Arrow, Polars)
+//! - **External tensor library** (`to_external_tensor()`, `from_external_tensor()`, `to("cuda")`)
+//! - **DLPack** Standard (`__dlpack__`, `__dlpack_device__` for CuPy, Arrow, Polars and other tensor libraries)
 //! - **PIL / Pillow** (`PIL.Image`, `to_pil()`, `from_pil()`, RGB, RGBA, Grayscale L)
 //! - **Pandas** (`pd.DataFrame`, `to_pandas()`, `from_pandas()`)
 //! - **Polars** (`pl.DataFrame`, `to_polars()`, `from_polars()`)
@@ -298,7 +298,7 @@ pub fn from_numpy_impl(
     Ok(PyTensor { inner })
 }
 
-/// Converts a [`PyTensor`] to a `torch.Tensor`.
+/// Converts a [`PyTensor`] to the external tensor library's tensor type.
 #[cfg(feature = "python")]
 pub fn to_torch_impl<'py>(
     py: Python<'py>,
@@ -307,7 +307,7 @@ pub fn to_torch_impl<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let torch = py
         .import("torch")
-        .map_err(|_| PyImportError::new_err("to_torch() requires PyTorch: pip install torch"))?;
+        .map_err(|_| PyImportError::new_err("to_external_tensor() needs the optional external tensor package installed"))?;
     let np_arr = tensor.numpy(py)?;
     let torch_t = torch.call_method1("from_numpy", (np_arr,))?;
     if let Some(dev) = device {
@@ -317,7 +317,7 @@ pub fn to_torch_impl<'py>(
     }
 }
 
-/// Converts a `torch.Tensor` into an Oxideon [`PyTensor`].
+/// Converts an external tensor library's tensor into an Oxideon [`PyTensor`].
 #[cfg(feature = "python")]
 pub fn from_torch_impl(
     py: Python<'_>,
@@ -483,7 +483,7 @@ pub fn from_polars_impl(py: Python<'_>, df: &Bound<'_, PyAny>, device: &str) -> 
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "python")]
-/// Imports any object that speaks the DLPack protocol (`__dlpack__`: NumPy >= 1.22, PyTorch, JAX, CuPy, ...) or a raw
+/// Imports any object that speaks the DLPack protocol (`__dlpack__`: NumPy >= 1.22, CuPy, other tensor libraries, ...) or a raw
 /// `"dltensor"` capsule. CPU data is **not copied**: the tensor aliases the producer's memory (writes through either side are
 /// visible to the other) and the producer's buffer lives until the last handle to the tensor is dropped.
 #[pyfunction]

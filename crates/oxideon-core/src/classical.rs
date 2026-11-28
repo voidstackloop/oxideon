@@ -111,7 +111,7 @@ impl KMeans {
         for _ in 0..max_iter.max(1) {
             let mut changed = false;
             for (i, p) in x.iter().enumerate() {
-                let l = (0..k).min_by(|&a, &b| sq_dist(p, &centers[a]).total_cmp(&sq_dist(p, &centers[b]))).unwrap();
+                let l = nearest(p, &centers);
                 changed |= labels[i] != l;
                 labels[i] = l;
             }
@@ -129,13 +129,31 @@ impl KMeans {
                 break;
             }
         }
+        // final assignment step, so the labels belong to the returned centres when max_iter cut Lloyd short
+        // (after convergence it reproduces the same labels)
+        for (l, p) in labels.iter_mut().zip(x) {
+            *l = nearest(p, &centers);
+        }
         let inertia = x.iter().zip(&labels).map(|(p, &l)| sq_dist(p, &centers[l])).sum();
         Self { centers, labels, inertia }
     }
 
     pub fn predict(&self, x: &Matrix) -> Vec<usize> {
-        x.iter().map(|p| (0..self.centers.len()).min_by(|&a, &b| sq_dist(p, &self.centers[a]).total_cmp(&sq_dist(p, &self.centers[b]))).unwrap()).collect()
+        x.iter().map(|p| nearest(p, &self.centers)).collect()
     }
+}
+
+/// Index of the centre closest to `p` (the first one on ties).
+fn nearest(p: &[f64], centers: &Matrix) -> usize {
+    let (mut best, mut best_d) = (0, f64::INFINITY);
+    for (c, ctr) in centers.iter().enumerate() {
+        let d = sq_dist(p, ctr);
+        if d < best_d {
+            best = c;
+            best_d = d;
+        }
+    }
+    best
 }
 
 /// Density-based clustering; noise points get `None`.
@@ -399,7 +417,13 @@ mod tests {
         assert!((crate::metrics_more::adjusted_rand_index(&km.labels, &y).unwrap() - 1.0).abs() < 1e-12);
         assert_eq!(km.predict(&vec![vec![7.5, 8.2]])[0], km.labels[30]);
         assert!(KMeans::fit(&x, 0, 10, 1, 1).is_err());
-        let db = Dbscan { eps: 1.5, min_samples: 4 }.fit_predict(&x).unwrap();
+        // cut short after one Lloyd step: labels must still belong to the returned centres
+        let noise: Matrix = (0..400).map(|i| vec![((i * 37) % 101) as f64 / 7.0, ((i * 53) % 97) as f64 / 5.0]).collect();
+        let short = KMeans::fit(&noise, 6, 1, 1, 3).unwrap();
+        assert_eq!(short.predict(&noise), short.labels);
+        let inertia: f64 = noise.iter().zip(&short.labels).map(|(p, &l)| sq_dist(p, &short.centers[l])).sum();
+        assert!((inertia - short.inertia).abs() < 1e-9 * inertia.max(1.0));
+        let db =Dbscan { eps: 1.5, min_samples: 4 }.fit_predict(&x).unwrap();
         let labels: Vec<usize> = db.iter().map(|l| l.expect("no noise in clean blobs")).collect();
         assert!((crate::metrics_more::adjusted_rand_index(&labels, &y).unwrap() - 1.0).abs() < 1e-12);
         let mut with_outlier = x.clone();

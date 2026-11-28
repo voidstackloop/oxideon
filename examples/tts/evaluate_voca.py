@@ -23,7 +23,7 @@ from prepare_voca import decode, SR, HOP  # noqa: E402
 
 
 def stats(wav):
-    f0, conf = (t.to_numpy() for t in ox.audio.pitch_track(ox.from_numpy(np.ascontiguousarray(wav.astype(np.float32))), SR, HOP, 60.0, 500.0))
+    f0, conf = (t.to_numpy() for t in ox.audio.pitch_track(ox.from_ndarray(np.ascontiguousarray(wav.astype(np.float32))), SR, HOP, 60.0, 500.0))
     v = conf > 0.7
     return dict(seconds=len(wav) / SR, voiced=float(v.mean()), f0_median=float(np.median(f0[v])) if v.any() else 0.0,
                 f0_p5=float(np.percentile(f0[v], 5)) if v.any() else 0.0, f0_p95=float(np.percentile(f0[v], 95)) if v.any() else 0.0), f0, v
@@ -34,15 +34,15 @@ def oracle(wav, meta):
     n_fft, nm = meta["n_fft"], meta["n_mels"]
     spec = ox.audio.Spectrogram(n_fft=n_fft, hop_length=HOP, power=1.0)
     fb = ox.audio.mel_filter_bank(n_mels=nm, n_fft=n_fft, sample_rate=SR).astype(np.float32)
-    mag = spec(ox.from_numpy(np.ascontiguousarray(wav))).to_numpy()
+    mag = spec(ox.from_ndarray(np.ascontiguousarray(wav))).to_numpy()
     logmel = np.log(np.maximum(fb @ mag, 1e-5)).T.astype(np.float32)
-    f0, conf = (t.to_numpy() for t in ox.audio.pitch_track(ox.from_numpy(np.ascontiguousarray(wav)), SR, HOP, 60.0, 450.0))
+    f0, conf = (t.to_numpy() for t in ox.audio.pitch_track(ox.from_ndarray(np.ascontiguousarray(wav)), SR, HOP, 60.0, 450.0))
     f0, conf = f0[:len(logmel)], conf[:len(logmel)]
     logmel = logmel[:len(f0)]
     env = ox.audio.mel_envelope(logmel, nm, n_fft, SR)
     ours = ox.audio.harmonic_synth(f0.astype(np.float32), (conf > 0.7).astype(np.float32), env, SR, n_fft, HOP).to_numpy()
     m = np.maximum(np.linalg.pinv(fb) @ np.exp(logmel).T, 0).astype(np.float32)
-    gl = ox.audio.griffin_lim(ox.from_numpy(np.ascontiguousarray(m)), n_fft=n_fft, hop_length=HOP, n_iter=60, seed=0).to_numpy()
+    gl = ox.audio.griffin_lim(ox.from_ndarray(np.ascontiguousarray(m)), n_fft=n_fft, hop_length=HOP, n_iter=60, seed=0).to_numpy()
     return ours, gl
 
 

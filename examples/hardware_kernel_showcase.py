@@ -19,7 +19,7 @@ import time
 import numpy as np
 
 import oxideon as ox
-from oxideon import Tensor, from_numpy
+from oxideon import NdArray, from_ndarray
 from oxideon.kernels import inspect_kernel
 
 
@@ -30,7 +30,7 @@ def banner(title: str) -> None:
 
 
 def main():
-    ox.manual_seed(42)
+    ox.seed_everything(42)
     np.random.seed(42)
 
     banner("Oxideon Unified Multi-Backend Hardware Kernel Engine")
@@ -65,8 +65,8 @@ def main():
     freqs = np.linspace(0.1, 1.0, d // 2, dtype=np.float32)
     pos = np.arange(s, dtype=np.float32)[:, None]
     phase = pos * freqs[None, :]
-    cos = from_numpy(np.cos(phase))
-    sin = from_numpy(np.sin(phase))
+    cos = from_ndarray(np.cos(phase))
+    sin = from_ndarray(np.sin(phase))
 
     t0 = time.perf_counter()
     q_rotated = ox.fused_rope(q, cos, sin)

@@ -461,8 +461,24 @@ def test_load_refuses_unsafe_pickle_fallback(tmp_path):
     pt = tmp_path / "c.pt"
     ox.save({"epoch": 3}, str(pt))
     assert ox.load(str(pt))["epoch"] == 3  # trusted .pt roundtrip still works
+    # plain containers + tensors pass the weights-only allowlist
+    ox.save({"epoch": 3, "w": ox.from_numpy(np.ones(2, np.float32))}, str(pt))
+    got = ox.load(str(pt), weights_only=True)
+    assert got["epoch"] == 3 and got["w"].to_numpy().tolist() == [1.0, 1.0]
+    # a pickle that calls an arbitrary global is refused
+    import pickle
+
+    evil = tmp_path / "evil.pt"
+    evil.write_bytes(pickle.dumps(_PickleCallsGlobal()))
     with pytest.raises(ValueError, match="weights_only"):
-        ox.load(str(pt), weights_only=True)
+        ox.load(str(evil), weights_only=True)
+
+
+class _PickleCallsGlobal:
+    def __reduce__(self):
+        import os
+
+        return (os.getcwd, ())
 
 
 def test_mode_without_scipy_and_correct_indices():
@@ -631,13 +647,13 @@ def test_normalize_device_keeps_index_and_to_native():
         t.to(123)
 
 
-def test_jvp_central_difference_documented_and_accurate():
+def test_jvp_exact_documented_and_accurate():
     from oxideon.primitives import _FunctionalAutograd as FA
-    assert "finite" in FA.jvp.__doc__.lower()
+    assert "exact" in FA.jvp.__doc__.lower()
     x = ox.from_numpy(np.array([1.0, 2.0], dtype=np.float32))
     v = ox.from_numpy(np.array([1.0, 1.0], dtype=np.float32))
     _, j = FA.jvp(lambda t: (t * t).sum(), x, v)
-    assert abs(float(j.to_numpy().reshape(-1)[0]) - 6.0) < 1e-2
+    assert abs(float(j.to_numpy().reshape(-1)[0]) - 6.0) < 1e-5
 
 
 def test_hessian_unused_input_gives_zeros():

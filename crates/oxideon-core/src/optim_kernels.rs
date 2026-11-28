@@ -2,7 +2,7 @@
 //! (`oxideon.optim.RMSprop`, `Adagrad`, `Adadelta`, `Adamax`, `NAdam`, `RAdam`, `ASGD`, `Lion`, `Lamb`, `Adafactor`,
 //! `Rprop`). Python keeps the per-parameter scalars (step counts, schedules) and calls [`optim_step`] once per
 //! parameter; all per-element arithmetic happens here, in `f64`, with the results returned in the parameter's dtype.
-//! The formulas follow `torch.optim` where PyTorch has the optimizer.
+//! The formulas follow `optim` where the reference library has the optimizer.
 
 use std::collections::HashMap;
 
@@ -45,7 +45,7 @@ pub fn optim_step(
         }
         Ok(())
     };
-    // L2-style weight decay (added to the gradient), used by the torch algorithms below
+    // L2-style weight decay (added to the gradient), used by the reference library algorithms below
     let couple_wd = |g: &mut [f64], p: &[f64]| {
         if wd != 0.0 {
             for (gi, pi) in g.iter_mut().zip(p) {
@@ -287,6 +287,24 @@ pub fn optim_step(
                 let sgn = if gi > 0.0 { 1.0 } else if gi < 0.0 { -1.0 } else { 0.0 };
                 p[i] -= sgn * size[i];
                 prev[i] = gi;
+            }
+        }
+        // states: accumulator (sum of squared gradients), linear; h: lr, lr_power (<= 0), l1, l2, l2_shrinkage.
+        // FTRL-Proximal (McMahan et al. 2013): the weight is the closed-form minimiser of the regularised linear model.
+        "ftrl" => {
+            need(2)?;
+            let (lr, pw) = (get(h, "lr")?, get(h, "lr_power")?);
+            let (l1, l2, shrink) = (opt(h, "l1", 0.0), opt(h, "l2", 0.0), opt(h, "l2_shrinkage", 0.0));
+            let (a, b) = s.split_at_mut(1);
+            let (acc, lin) = (&mut a[0], &mut b[0]);
+            for i in 0..n {
+                let gs = g[i] + 2.0 * shrink * p[i]; // the shrinkage gradient feeds the linear term only
+                let new_acc = acc[i] + g[i] * g[i];
+                let sigma = (new_acc.powf(-pw) - acc[i].powf(-pw)) / lr;
+                lin[i] += gs - sigma * p[i];
+                let quad = new_acc.powf(-pw) / lr + 2.0 * l2;
+                p[i] = if lin[i].abs() > l1 { (lin[i].clamp(-l1, l1) - lin[i]) / quad } else { 0.0 };
+                acc[i] = new_acc;
             }
         }
         other => return Err(Error::Msg(format!("optim_step: unknown optimizer '{other}'"))),

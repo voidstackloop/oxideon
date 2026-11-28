@@ -1972,8 +1972,8 @@ mod tests {
     }
 
     #[test]
-    fn flash_attention_matches_torch() -> Result<()> {
-        // all values torch-verified (f64, F.scaled_dot_product_attention)
+    fn flash_attention_matches_reference() -> Result<()> {
+        // all values reference-verified (f64, F.scaled_dot_product_attention)
         let q = Tensor::from_slice(&[1.0, 0.0, 0.0, 1.0], &[1, 1, 2, 2])?;
         let k = Tensor::from_slice(&[1.0, 0.0, 1.0, 1.0], &[1, 1, 2, 2])?;
         let v = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2])?;
@@ -2097,7 +2097,7 @@ mod tests {
         let q = arange4(1, 1, 2, 2, 0.0)?;
         let k = arange4(1, 1, 2, 2, 1.0)?;
         let v = arange4(1, 1, 2, 2, 2.0)?;
-        // empty KV attends to nothing: zeros, matching torch (verified).
+        // empty KV attends to nothing: zeros (verified).
         let ke = Tensor::from_slice(&[] as &[f64], &[1, 1, 0, 2])?;
         let ve = Tensor::from_slice(&[] as &[f64], &[1, 1, 0, 2])?;
         let y = flash_attention(&q, &ke, &ve, 2, 2, false)?.to_vec::<f64>()?;

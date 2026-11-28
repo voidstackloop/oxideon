@@ -250,7 +250,7 @@ fn sample_param_jacobian<M: Module>(model: &M, params: &[Tensor], x: &Tensor) ->
     Tensor::stack(&rows, 0)
 }
 
-/// JAX / `torch.func.vmap`-style vectorizing map: applies a single-example function `f`
+/// the reference library / `vmap`-style vectorizing map: applies a single-example function `f`
 /// across slices of `x` along `in_axis` (using zero-copy `select` views) and stacks the
 /// results along `out_axis`, preserving first- and higher-order autograd.
 pub fn vmap<F>(f: F, x: &Tensor, in_axis: isize, out_axis: isize) -> Result<Tensor>

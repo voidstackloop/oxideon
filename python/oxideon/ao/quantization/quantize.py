@@ -5,6 +5,7 @@ import copy
 
 from ...oxideon import Tensor as _Tensor
 from ...nn import Module, Linear, Conv2d
+from ..._naming import internal_name as _internal_name
 from .observer import ObserverBase, MinMaxObserver
 from .fake_quantize import FakeQuantize
 from .qconfig import QConfig, get_default_qconfig, get_default_qat_qconfig
@@ -63,7 +64,7 @@ def prepare(
             fqn = f"{prefix}{name}"
             if isinstance(sub, _QuantizedLayerWrapper):
                 continue
-            if isinstance(sub, (Linear, Conv2d)) or sub.__class__.__name__ in ("Linear", "Conv2d"):
+            if isinstance(sub, (Linear, Conv2d)) or _internal_name(type(sub)) in ("Linear", "Conv2d"):
                 qcfg = (
                     (qconfig_dict.get(fqn) if qconfig_dict else None)
                     or (qconfig_dict.get(name) if qconfig_dict else None)

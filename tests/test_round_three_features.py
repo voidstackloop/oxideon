@@ -276,7 +276,7 @@ def test_feature_9_export():
 
     # DOT serialization
     dot_str = export.to_dot(model)
-    assert "digraph Sequential" in dot_str
+    assert "digraph Series" in dot_str
     assert "Linear" in dot_str
 
 

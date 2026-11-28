@@ -41,7 +41,7 @@ def main():
         t = int(val.frames[i])
         b = val.collate([int(i)], "cpu")
         noise = np.random.default_rng(0).standard_normal((1, t * meta["hop"]))
-        with ox.no_grad():
+        with ox.gradients_off():
             enc, _ = tts.encode(b["ph"], b["ws"], b["voice"], b["ph_mask"])
             hidden = tts.decode_hidden(enc, b["A"], b["phase"], b["fmask"])
             _, aux = tts.outputs(hidden)

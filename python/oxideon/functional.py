@@ -50,7 +50,7 @@ def _to_np(x: Any) -> np.ndarray:
 
 
 def _apply_reduction(loss: _Tensor, reduction: str, name: str) -> _Tensor:
-    """Applies a torch-style loss reduction, rejecting unknown modes loudly."""
+    """Applies a standard loss reduction ('mean', 'sum', or 'none'), rejecting unknown modes loudly."""
     if reduction == "mean":
         return loss.mean()
     if reduction == "sum":
@@ -170,11 +170,14 @@ def softmin(input: _Tensor, dim: int = -1) -> _Tensor:
 
 
 def softplus(input: _Tensor, beta: float = 1.0, threshold: float = 20.0) -> _Tensor:
-    """Applies element-wise Softplus: 1/beta * ln(1 + exp(beta * x))."""
-    if beta == 1.0:
-        return input.softplus()
-    scaled = input * float(beta)
-    return (scaled.softplus()) / float(beta)
+    """Applies element-wise Softplus: 1/beta * ln(1 + exp(beta * x)), and x itself where beta * x > threshold (the
+    reference library's linear region; `threshold` used to be ignored)."""
+    sp = input.softplus() if beta == 1.0 else (input * float(beta)).softplus() / float(beta)
+    linear = _to_np(input) * float(beta) > float(threshold)
+    if not linear.any():
+        return sp
+    m = _wrap(linear.astype(np.float64), like=input)
+    return sp + (input - sp) * m
 
 
 def softsign(input: _Tensor) -> _Tensor:
@@ -340,12 +343,22 @@ def scaled_dot_product_attention(
     dropout_p: float = 0.0,
     is_causal: bool = False,
     scale: Optional[float] = None,
+    enable_gqa: bool = False,
 ) -> _Tensor:
     """Computes scaled dot-product attention with support for causal masking, additive/boolean masks, and dropout.
 
     Mathematically: Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k) + mask) V.
-    Supports (..., L, d_k) queries, (..., S, d_k) keys, and (..., S, d_v) values.
+    Supports (..., L, d_k) queries, (..., S, d_k) keys, and (..., S, d_v) values. With `enable_gqa`, keys and values
+    with fewer heads (dim -3) than the query are shared by consecutive query heads (grouped-query attention).
     """
+    if enable_gqa and len(query.shape) >= 3 and len(key.shape) >= 3:
+        hq, hk = int(query.shape[-3]), int(key.shape[-3])
+        if hk != hq:
+            if hk == 0 or hq % hk:
+                raise ValueError(f"scaled_dot_product_attention: {hq} query heads are not a multiple of {hk} key/value heads")
+            groups = _from_numpy(np.repeat(np.arange(hk, dtype=np.int64), hq // hk))
+            key = key.index_select(len(key.shape) - 3, groups)
+            value = value.index_select(len(value.shape) - 3, groups)
     # CUDA: the fused kernel (forward and backward never store the L x S scores); None when it does not apply
     from . import oxideon as _ext
     _fused_attention = getattr(_ext, "_fused_attention", None)  # absent in an older compiled extension
@@ -1472,11 +1485,25 @@ def pad(input: _Tensor, pad: Sequence[int], mode: str = "constant", value: float
     """Pads tensor with pad tuple (pad_left, pad_right, pad_top, pad_bottom, ...) over trailing dimensions."""
     if len(pad) % 2 != 0:
         raise ValueError(f"pad: length must be even, got {len(pad)}")
-    if any(p < 0 for p in pad):
-        raise ValueError("pad: padding must be non-negative")
     if mode not in ("constant", "reflect", "replicate", "circular"):
         raise ValueError(f"pad: unknown mode {mode!r}")
+    pad = [int(v) for v in pad]
     cur = _as_tensor(input)
+    if any(v < 0 for v in pad):
+        if mode != "constant":
+            raise ValueError(f"pad: negative padding (cropping) is only supported in 'constant' mode, got {mode!r}")
+        if len(pad) // 2 > cur.ndim:
+            raise ValueError(f"pad: padding length {len(pad)} exceeds tensor rank {cur.ndim}")
+        # a negative amount removes that many entries from the side (the reference library's behaviour)
+        for i in range(len(pad) // 2):
+            axis = cur.ndim - 1 - i
+            lo, hi = max(-pad[2 * i], 0), max(-pad[2 * i + 1], 0)
+            if lo or hi:
+                keep = int(cur.shape[axis]) - lo - hi
+                if keep < 0:
+                    raise ValueError(f"pad: cropping {lo + hi} entries from a dimension of size {int(cur.shape[axis])}")
+                cur = cur.narrow(axis, lo, keep)
+        pad = [max(v, 0) for v in pad]
     ndim = cur.ndim
     num_pairs = len(pad) // 2
     if num_pairs > ndim:
@@ -1574,8 +1601,11 @@ def interpolate(
     mode: str = "nearest",
     align_corners: Optional[bool] = None,
     recompute_scale_factor: Optional[bool] = None,
+    antialias: bool = False,
 ) -> _Tensor:
-    """Down/up samples the input to either the given size or the given scale_factor."""
+    """Down/up samples the input to either the given size or the given scale_factor. `antialias=True` (4-D input,
+    'bilinear' or 'bicubic') widens the filter by the downscale factor, as the reference library and PIL do, so
+    downsampling averages instead of aliasing."""
     ndim = input.ndim
     expect = max(ndim - 2, 0)
     if size is not None:
@@ -1593,6 +1623,16 @@ def interpolate(
         raise ValueError(f"interpolate: expected {expect} spatial size(s) for a {ndim}D input, got {list(target_spatial)}")
     if any(v <= 0 for v in target_spatial):
         raise ValueError(f"interpolate: spatial sizes must be positive, got {target_spatial}")
+    if antialias:
+        if mode not in ("bilinear", "bicubic") or ndim != 4:
+            raise ValueError(f"interpolate: antialias needs a 4-D input and mode 'bilinear' or 'bicubic', got {ndim}-D {mode!r}")
+        x = _as_tensor(input)
+        sf = scale_arg if (scale_arg is not None and recompute_scale_factor is not True) else [None, None]
+        ac = bool(align_corners)
+        wh = _aa_resample_matrix(int(x.shape[2]), target_spatial[0], sf[0], ac, mode == "bicubic")
+        ww = _aa_resample_matrix(int(x.shape[3]), target_spatial[1], sf[1], ac, mode == "bicubic")
+        y = x.matmul(_wrap(ww.T, like=x))  # [N, C, H, W_out]
+        return y.transpose(2, 3).matmul(_wrap(wh.T, like=x)).transpose(2, 3)
 
     if isinstance(input, _Tensor) and hasattr(input, "interpolate") and mode in (
         "nearest", "nearest-exact", "linear", "bilinear", "trilinear", "bicubic", "area"
@@ -1619,6 +1659,35 @@ def interpolate(
             idx_x = (np.arange(target_spatial[2]) * arr.shape[4] // target_spatial[2]).astype(np.int64)
             return input.index_select(2, _from_numpy(idx_z)).index_select(3, _from_numpy(idx_y)).index_select(4, _from_numpy(idx_x))
     return interpolate(input, size=target_spatial, mode="nearest")
+
+
+def _aa_resample_matrix(in_size: int, out_size: int, scale_factor: Optional[float], align_corners: bool, cubic: bool) -> np.ndarray:
+    """[out, in] weights of the reference library's antialiased resampling along one axis: a triangle (bilinear) or Keys
+    cubic (a = -0.5) filter whose support grows with the downscale factor, normalised per output sample."""
+    if align_corners:
+        scale = (in_size - 1) / (out_size - 1) if out_size > 1 else 0.0
+    else:
+        scale = 1.0 / scale_factor if scale_factor else in_size / out_size
+    if cubic:
+        def filt(t: np.ndarray) -> np.ndarray:
+            t = np.abs(t)
+            a = -0.5
+            return np.where(t < 1, ((a + 2) * t - (a + 3)) * t * t + 1, np.where(t < 2, (((t - 5) * t + 8) * t - 4) * a, 0.0))
+    else:
+        def filt(t: np.ndarray) -> np.ndarray:
+            return np.maximum(0.0, 1.0 - np.abs(t))
+    half = 2.0 if cubic else 1.0
+    support = half * scale if scale >= 1.0 else half
+    inv = 1.0 / scale if scale >= 1.0 else 1.0
+    out = np.zeros((out_size, in_size))
+    for i in range(out_size):
+        center = scale * (i + 0.5)
+        lo = max(int(center - support + 0.5), 0)  # int() truncates toward zero like the reference's int64 cast
+        hi = min(int(center + support + 0.5), in_size)
+        w = filt((np.arange(lo, hi) - center + 0.5) * inv)
+        total = w.sum()
+        out[i, lo:hi] = w / total if total != 0 else w
+    return out
 
 
 def unfold(
@@ -1726,7 +1795,13 @@ def grid_sample(
     padding_mode: str = "zeros",
     align_corners: bool = False,
 ) -> _Tensor:
-    """Given an input and a flow-field grid, computes the output using input pixel values and pixel locations from grid."""
+    """Samples `input [N, C, H, W]` at the normalised (x, y) locations of `grid [N, H_out, W_out, 2]`, as the reference
+    library: `mode` 'bilinear', 'nearest' (round half to even) or 'bicubic' (A = -0.75); `padding_mode` 'zeros', 'border'
+    or 'reflection'. Differentiable in the input and (except 'nearest') in the grid. Only bilinear/zeros used to work."""
+    if mode not in ("bilinear", "nearest", "bicubic"):
+        raise ValueError(f"grid_sample: mode must be 'bilinear', 'nearest' or 'bicubic', got {mode!r}")
+    if padding_mode not in ("zeros", "border", "reflection"):
+        raise ValueError(f"grid_sample: padding_mode must be 'zeros', 'border' or 'reflection', got {padding_mode!r}")
     if (
         isinstance(input, _Tensor)
         and isinstance(grid, _Tensor)
@@ -1735,6 +1810,8 @@ def grid_sample(
         and padding_mode == "zeros"
     ):
         return input.grid_sample(grid, align_corners=bool(align_corners))
+    if isinstance(input, _Tensor) or isinstance(grid, _Tensor):
+        return _grid_sample_tensor(_as_tensor(input), _as_tensor(grid), mode, padding_mode, bool(align_corners))
     arr = _to_np(input)
     g = _to_np(grid)
     N, C, H_in, W_in = arr.shape
@@ -1778,6 +1855,95 @@ def grid_sample(
     return _wrap(out, like=input)
 
 
+def _gs_reflect(v: np.ndarray, twice_low: float, twice_high: float) -> Tuple[np.ndarray, np.ndarray]:
+    """The reference library's reflect_coordinates, plus the slope (+1 / -1) of the map at each point."""
+    if twice_low == twice_high:
+        return np.zeros_like(v), np.zeros_like(v)
+    lo, span = twice_low / 2.0, (twice_high - twice_low) / 2.0
+    d = v - lo
+    a = np.abs(d)
+    extra = np.fmod(a, span)
+    even = np.floor(a / span) % 2 == 0
+    out = np.where(even, extra + lo, span - extra + lo)
+    return out, np.where(d < 0, -1.0, 1.0) * np.where(even, 1.0, -1.0)
+
+
+def _gs_pad_coord(v: np.ndarray, size: int, padding_mode: str, align_corners: bool) -> Tuple[np.ndarray, np.ndarray]:
+    """Source coordinate after the padding rule (the reference library's compute_coordinates) and its slope d out / d v
+    (0 where clipped, as its clip_coordinates_set_grad)."""
+    if padding_mode == "zeros":
+        return v, np.ones_like(v)
+    slope = np.ones_like(v)
+    if padding_mode == "reflection":
+        v, slope = _gs_reflect(v, 0.0, 2.0 * (size - 1)) if align_corners else _gs_reflect(v, -1.0, 2.0 * size - 1.0)
+    inside = (v > 0) & (v < size - 1)
+    return np.clip(v, 0, size - 1), slope * inside
+
+
+def _grid_sample_tensor(input: _Tensor, grid: _Tensor, mode: str, padding_mode: str, align_corners: bool) -> _Tensor:
+    """grid_sample from tensor ops: native gathers of the input plus interpolation weights built from the grid, so the
+    gradient reaches both. Padding is a piecewise-linear map of the coordinate, applied as value + slope * (x - x0)."""
+    if len(input.shape) != 4 or len(grid.shape) != 4 or int(grid.shape[3]) != 2 or int(grid.shape[0]) != int(input.shape[0]):
+        raise ValueError(f"grid_sample: expected input [N, C, H, W] and grid [N, H_out, W_out, 2], got {list(input.shape)} and {list(grid.shape)}")
+    n, c, h, w = (int(v) for v in input.shape)
+    ho, wo = int(grid.shape[1]), int(grid.shape[2])
+    if str(grid.dtype) != str(input.dtype):
+        grid = grid.to_dtype(str(input.dtype))
+    const = lambda a: _wrap(np.ascontiguousarray(a, dtype=np.float64), like=input)  # noqa: E731
+    gx = grid.narrow(3, 0, 1).reshape([n, ho, wo])
+    gy = grid.narrow(3, 1, 1).reshape([n, ho, wo])
+    if align_corners:
+        ix, iy = (gx + 1.0) * ((w - 1) / 2.0), (gy + 1.0) * ((h - 1) / 2.0)
+    else:
+        ix, iy = ((gx + 1.0) * float(w) - 1.0) / 2.0, ((gy + 1.0) * float(h) - 1.0) / 2.0
+    ixv, iyv = ix.detach().to_numpy().astype(np.float64), iy.detach().to_numpy().astype(np.float64)
+    src = input.permute([0, 2, 3, 1]).reshape([n * h * w, c])
+    base = (np.arange(n, dtype=np.int64) * h * w)[:, None, None]
+
+    def tap(xi: np.ndarray, yi: np.ndarray, weight: Optional[_Tensor]) -> _Tensor:
+        valid = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
+        flat = base + np.clip(yi, 0, h - 1) * w + np.clip(xi, 0, w - 1)
+        vals = src.index_select(0, _from_numpy(_contig(flat.reshape(-1).astype(np.int64)))).reshape([n, ho, wo, c])
+        scale = const(valid.astype(np.float64)) if weight is None else weight * const(valid.astype(np.float64))
+        return vals * scale.unsqueeze(-1)
+
+    if mode == "bicubic":
+        # coordinates stay unpadded; each of the 4 x 4 taps is padded on its own (get_value_bounded)
+        x0, y0 = np.floor(ixv), np.floor(iyv)
+        tx, ty = ix - const(x0), iy - const(y0)
+        a = -0.75
+
+        def near(t: _Tensor) -> _Tensor:  # |t| <= 1
+            return ((t * (a + 2.0) - (a + 3.0)) * t * t) + 1.0
+
+        def far(t: _Tensor) -> _Tensor:  # 1 < |t| < 2
+            return ((t * a - 5.0 * a) * t + 8.0 * a) * t - 4.0 * a
+
+        cx = [far(tx + 1.0), near(tx), near(tx * -1.0 + 1.0), far(tx * -1.0 + 2.0)]
+        cy = [far(ty + 1.0), near(ty), near(ty * -1.0 + 1.0), far(ty * -1.0 + 2.0)]
+        out = None
+        for j in range(4):
+            yj = _gs_pad_coord(y0 - 1.0 + j, h, padding_mode, align_corners)[0]
+            for i in range(4):
+                xi = _gs_pad_coord(x0 - 1.0 + i, w, padding_mode, align_corners)[0]
+                term = tap(xi.astype(np.int64), yj.astype(np.int64), cx[i] * cy[j])
+                out = term if out is None else out + term
+        return out.permute([0, 3, 1, 2])
+
+    px, sx = _gs_pad_coord(ixv, w, padding_mode, align_corners)
+    py, sy = _gs_pad_coord(iyv, h, padding_mode, align_corners)
+    if mode == "nearest":
+        return tap(np.rint(px).astype(np.int64), np.rint(py).astype(np.int64), None).permute([0, 3, 1, 2])
+    ix_p = ix * const(sx) + const(px - sx * ixv)
+    iy_p = iy * const(sy) + const(py - sy * iyv)
+    x0, y0 = np.floor(px), np.floor(py)
+    tx, ty = ix_p - const(x0), iy_p - const(y0)
+    ux, uy = tx * -1.0 + 1.0, ty * -1.0 + 1.0
+    x0i, y0i = x0.astype(np.int64), y0.astype(np.int64)
+    out = tap(x0i, y0i, ux * uy) + tap(x0i + 1, y0i, tx * uy) + tap(x0i, y0i + 1, ux * ty) + tap(x0i + 1, y0i + 1, tx * ty)
+    return out.permute([0, 3, 1, 2])
+
+
 def affine_grid(theta: _Tensor, size: Sequence[int], align_corners: bool = False) -> _Tensor:
     """Generates a 2D flow field given a batch of affine matrices theta of shape (N, 2, 3)."""
     if isinstance(theta, _Tensor) and hasattr(_Tensor, "affine_grid") and len(size) == 4:
@@ -1811,19 +1977,48 @@ def embedding(
     scale_grad_by_freq: bool = False,
     sparse: bool = False,
 ) -> _Tensor:
-    """A simple lookup table that looks up embeddings in a fixed dictionary and size."""
-    # Differentiable path via one-hot matmul (stays in the autograd graph).
-    # max_norm/norm_type/scale_grad_by_freq/sparse match torch defaults (no-ops here,
-    # as in the previous implementation).
-    idx_np = _to_np(input).astype(int)
+    """Looks up rows of `weight` for the indices in `input`: a differentiable gather in weight's own dtype (it was a one-hot
+    float32 matmul, which failed for float64 weights and cost O(n * vocab)). As in the reference library, rows at
+    `padding_idx` come back as stored but receive no gradient, and `max_norm` rescales (in place) every referenced row
+    whose `norm_type`-norm exceeds it."""
+    idx_np = np.asarray(_to_np(input))
+    if idx_np.dtype.kind == "f" and idx_np.size and not np.all(idx_np == np.floor(idx_np)):
+        raise ValueError("embedding: indices must be integers")
+    idx_np = idx_np.astype(np.int64)
     w = weight if isinstance(weight, _Tensor) else _from_numpy(_contig(_to_np(weight)))
-    oh = one_hot(_from_numpy(_contig(idx_np)), num_classes=w.shape[0])
-    oh_f = oh.to_dtype("f32") if str(oh.to_numpy().dtype) != "float32" else oh
-    res = oh_f.matmul(w)
+    vocab = int(w.shape[0])
+    if idx_np.size and (idx_np.min() < 0 or idx_np.max() >= vocab):
+        raise IndexError(f"embedding: index out of range for a table of {vocab} rows (got {int(idx_np.min())}..{int(idx_np.max())})")
+    if max_norm is not None:
+        _embedding_renorm(w, np.unique(idx_np), float(max_norm), float(norm_type))
+    rows = _from_numpy(_contig(idx_np.reshape(-1)))
+    res = w.index_select(0, rows).reshape(list(idx_np.shape) + [int(v) for v in w.shape[1:]])
     if padding_idx is not None:
-        mask = _from_numpy(_contig((idx_np != padding_idx).astype(np.float32)))
-        res = res * mask.unsqueeze(-1)
+        pad = int(padding_idx) + (vocab if int(padding_idx) < 0 else 0)
+        if not 0 <= pad < vocab:
+            raise ValueError(f"embedding: padding_idx {padding_idx} is outside a table of {vocab} rows")
+        hit = idx_np == pad
+        if hit.any():
+            shape = list(idx_np.shape) + [1] * (len(w.shape) - 1)
+            keep = _wrap((~hit).astype(np.float64).reshape(shape), like=w)
+            drop = _wrap(hit.astype(np.float64).reshape(shape), like=w)
+            res = res * keep + (res * drop).detach()
     return res
+
+
+def _embedding_renorm(w: _Tensor, rows: np.ndarray, max_norm: float, norm_type: float) -> None:
+    """In-place `max_norm` renormalisation of the referenced rows of an embedding table (no gradient, as the reference library)."""
+    from .primitives import no_grad
+    arr = w.detach().to_numpy()
+    sub = arr[rows].reshape(len(rows), -1).astype(np.float64)
+    norms = np.linalg.norm(sub, ord=norm_type, axis=1)
+    big = norms > max_norm
+    if not big.any():
+        return
+    arr = np.array(arr, copy=True)
+    arr[rows[big]] = (sub[big] * (max_norm / (norms[big] + 1e-7))[:, None]).reshape(arr[rows[big]].shape).astype(arr.dtype)
+    with no_grad():
+        w.assign(_from_numpy(np.ascontiguousarray(arr)).to(w.dtype))
 
 
 def embedding_bag(
@@ -1839,42 +2034,66 @@ def embedding_bag(
     include_last_offset: bool = False,
     padding_idx: Optional[int] = None,
 ) -> _Tensor:
-    """Computes sums or means of bags of embeddings without instantiating intermediate embeddings."""
+    """Sums, means or maxima of bags of embeddings: `input` is [B, L] (B bags of L indices), or 1-D with `offsets` giving
+    each bag's start (with `include_last_offset`, the last offset ends the last bag). As in the reference library, indices
+    equal to `padding_idx` are left out of their bag (and of the mean's count), empty bags give zeros, and
+    `per_sample_weights` (same shape as `input`) scale the rows in 'sum' mode. One gather plus a segment reduction (it was a
+    Python loop over bags, and float64 tables failed)."""
     if mode not in ("sum", "mean", "max"):
         raise ValueError(f"embedding_bag: unknown mode {mode!r}, must be 'sum', 'mean', or 'max'")
-    input = _as_tensor(input)
     weight = _as_tensor(weight)
-
+    idx = np.asarray(_to_np(input)).astype(np.int64)
     if offsets is None:
-        if input.ndim != 2:
-            raise ValueError(f"embedding_bag: input must be 2D when offsets is None, got {input.ndim}D")
-        emb = embedding(input, weight, padding_idx=padding_idx)
-        if mode == "sum":
-            return emb.sum(dim=1)
-        elif mode == "mean":
-            return emb.mean(dim=1)
-        else:
-            return emb.max(dim=1).values
-
-    off = _to_np(offsets).astype(int)
-    idx = _to_np(input).astype(int)
-    num_bags = len(off) - 1 if include_last_offset else len(off)
-    bags = []
-    for b in range(num_bags):
-        start = off[b]
-        end = off[b + 1] if b + 1 < len(off) else len(idx)
-        bag_indices = _from_numpy(_contig(idx[start:end]))
-        bag_emb = embedding(bag_indices, weight, padding_idx=padding_idx)
-        if per_sample_weights is not None:
-            psw = _as_tensor(per_sample_weights).narrow(0, start, end - start)
-            bag_emb = bag_emb * psw.unsqueeze(-1)
-        if mode == "sum":
-            bags.append(bag_emb.sum(dim=0))
-        elif mode == "mean":
-            bags.append(bag_emb.mean(dim=0))
-        else:
-            bags.append(bag_emb.max(dim=0).values)
-    return _native_stack(bags, dim=0)
+        if idx.ndim != 2:
+            raise ValueError(f"embedding_bag: input must be 2D when offsets is None, got {idx.ndim}D")
+        bounds = np.arange(0, idx.size + 1, max(idx.shape[1], 1)) if idx.shape[1] else np.zeros(idx.shape[0] + 1, np.int64)
+        idx = idx.reshape(-1)
+    else:
+        if idx.ndim != 1:
+            raise ValueError(f"embedding_bag: input must be 1D when offsets are given, got {idx.ndim}D")
+        off = np.asarray(_to_np(offsets)).astype(np.int64).reshape(-1)
+        bounds = off if include_last_offset else np.append(off, idx.size)
+        if bounds.size < 1 or (bounds.size > 1 and (bounds[0] != 0 or np.any(np.diff(bounds) < 0) or bounds[-1] > idx.size)):
+            raise ValueError("embedding_bag: offsets must start at 0, be non-decreasing and stay within the input")
+    num_bags = max(int(bounds.size) - 1, 0)
+    bag_of = np.repeat(np.arange(num_bags), np.diff(bounds)) if num_bags else np.zeros(0, np.int64)
+    idx = idx[: bag_of.size]
+    vocab = int(weight.shape[0])
+    keep = np.ones(idx.size, dtype=bool)
+    if padding_idx is not None:
+        keep = idx != int(padding_idx) + (vocab if int(padding_idx) < 0 else 0)
+    sel = np.nonzero(keep)[0]
+    dim = int(weight.shape[1])
+    zero_out = _wrap(np.zeros((num_bags, dim)), like=weight)
+    if sel.size == 0:
+        return zero_out
+    emb = embedding(_from_numpy(_contig(idx[sel])), weight, max_norm=max_norm, norm_type=norm_type)
+    if per_sample_weights is not None:
+        if mode != "sum":
+            raise ValueError("embedding_bag: per_sample_weights are only supported with mode='sum'")
+        psw = _as_tensor(per_sample_weights).reshape([-1])
+        if int(psw.shape[0]) != int(bag_of.size):
+            raise ValueError(f"embedding_bag: per_sample_weights need {bag_of.size} entries, got {int(psw.shape[0])}")
+        emb = emb * psw.index_select(0, _from_numpy(_contig(sel.astype(np.int64)))).unsqueeze(-1)
+    bags = bag_of[sel]
+    bag_t = _from_numpy(_contig(bags.astype(np.int64)))
+    if mode in ("sum", "mean"):
+        out = zero_out.index_add(0, bag_t, emb)
+        if mode == "mean":
+            cnt = np.maximum(np.bincount(bags, minlength=num_bags), 1).astype(np.float64)
+            out = out / _wrap(cnt[:, None], like=weight)
+        return out
+    # max: per (bag, column) gather of the first maximal row; empty bags read an appended zero row
+    vals = emb.detach().to_numpy()
+    k = vals.shape[0]
+    seg = np.full((num_bags, dim), -np.inf)
+    np.maximum.at(seg, bags, vals)
+    rows = np.where(vals == seg[bags], np.arange(k)[:, None], k)
+    first = np.full((num_bags, dim), k, dtype=np.int64)
+    np.minimum.at(first, bags, rows)
+    padded = _native_cat([emb, _wrap(np.zeros((1, dim)), like=weight)], 0)
+    flat = (first * dim + np.arange(dim)[None, :]).reshape(-1)
+    return padded.reshape([-1]).index_select(0, _from_numpy(_contig(flat))).reshape([num_bags, dim])
 
 
 def one_hot(tensor: _Tensor, num_classes: int = -1) -> _Tensor:
@@ -1887,7 +2106,7 @@ def one_hot(tensor: _Tensor, num_classes: int = -1) -> _Tensor:
             raise ValueError("one_hot: cannot infer num_classes from an empty tensor (pass num_classes explicitly)")
         c = int(np.max(arr)) + 1
     # eye[arr] would silently wrap out-of-range ids (NumPy negative indexing);
-    # torch raises, so validate first.
+    # validate index bounds explicitly first.
     if arr.size:
         lo, hi = int(np.min(arr)), int(np.max(arr))
         if lo < 0 or hi >= c:
@@ -1925,7 +2144,7 @@ def cross_entropy(
     reduction: str = "mean",
     label_smoothing: float = 0.0,
 ) -> _Tensor:
-    """Cross entropy loss supporting PyTorch-compatible reductions, ignore_index, weights, soft targets, and label smoothing."""
+    """Cross entropy loss supporting 'mean'/'sum'/'none' reductions, ignore_index, class weights, soft targets, and label smoothing."""
     if reduction not in ("mean", "sum", "none"):
         raise ValueError(f"cross_entropy: reduction must be 'mean', 'sum' or 'none', got {reduction!r}")
     if not (0.0 <= label_smoothing < 1.0):
@@ -2069,7 +2288,7 @@ def binary_cross_entropy_with_logits(
     reduction: str = "mean",
     pos_weight: Optional[_Tensor] = None,
 ) -> _Tensor:
-    """Binary cross entropy with logits supporting PyTorch-compatible reduction modes."""
+    """Binary cross entropy with logits supporting 'mean', 'sum', and 'none' reduction modes."""
     if reduction not in ("mean", "sum", "none"):
         raise ValueError(f"binary_cross_entropy_with_logits: reduction must be 'mean', 'sum' or 'none', got {reduction!r}")
     if reduction == "mean" and weight is None and pos_weight is None:
@@ -2093,7 +2312,7 @@ def huber_loss(
     reduction: Union[str, float] = "mean",
     delta: float = 1.0,
 ) -> _Tensor:
-    """Computes Huber loss with transition threshold `delta` and PyTorch-compatible `reduction`."""
+    """Computes Huber loss with transition threshold `delta` and 'mean'/'sum'/'none' `reduction`."""
     if isinstance(reduction, (int, float)):
         delta = float(reduction)
         reduction = "mean"
@@ -2146,7 +2365,7 @@ def kl_div(
     reduction: str = "mean",
     log_target: bool = False,
 ) -> _Tensor:
-    """Computes the Kullback-Leibler divergence loss matching `torch.nn.functional.kl_div`."""
+    """Computes the Kullback-Leibler divergence loss across 'mean', 'batchmean', 'sum', and 'none' reductions."""
     if size_average is False or reduce is False:
         reduction = "sum" if reduce is True else ("none" if reduce is False else "sum")
     return _kl_div_impl(input, target, reduction=reduction, log_target=log_target)
@@ -2383,7 +2602,52 @@ def gaussian_nll_loss(
     return _apply_reduction(loss, reduction, "gaussian_nll_loss")
 
 
-ctc_loss = _native_ctc_loss
+def ctc_loss(
+    log_probs: _Tensor,
+    targets: _Tensor,
+    input_lengths: Any = None,
+    target_lengths: Any = None,
+    blank: int = 0,
+    reduction: str = "mean",
+    zero_infinity: bool = False,
+) -> _Tensor:
+    """Connectionist Temporal Classification loss with the reference library's signature: `log_probs [T, N, C]` (log-softmax
+    output), `targets` `[N, S]` (padded) or 1-D (concatenated), and per-sample `input_lengths` / `target_lengths`.
+    'mean' divides each sample's loss by its target length (at least 1) and averages over the batch, 'sum' adds, 'none'
+    returns [N]. An impossible alignment gives inf, or 0 (and no gradient) with `zero_infinity`.
+
+    The older form `ctc_loss(log_probs, targets[N, S], blank, zero_infinity)` (no lengths: every sample uses all T
+    frames and labels outside [0, C) are padding) still works and returns the 'mean' loss."""
+    # older positional form ctc_loss(log_probs, targets, blank, zero_infinity): an int where input_lengths go, and either
+    # nothing or a bool where target_lengths go
+    if (input_lengths is None or isinstance(input_lengths, (int, np.integer))) and (
+        target_lengths is None or isinstance(target_lengths, (bool, np.bool_))
+    ):
+        legacy_blank = int(input_lengths) if input_lengths is not None else int(blank)
+        legacy_zero = bool(target_lengths) if target_lengths is not None else bool(zero_infinity)
+        return _native_ctc_loss(log_probs, _as_tensor(targets), blank=legacy_blank, zero_infinity=legacy_zero)
+    if input_lengths is None or target_lengths is None:
+        raise ValueError("ctc_loss: pass both input_lengths and target_lengths")
+
+    def lengths(x: Any, label: str) -> np.ndarray:
+        arr = np.asarray(_to_np(x)).reshape(-1)
+        if arr.size and (arr.dtype.kind not in "iub" and not np.all(arr == np.floor(arr))):
+            raise ValueError(f"ctc_loss: {label} must be integers")
+        arr = arr.astype(np.int64)
+        if arr.size and arr.min() < 0:
+            raise ValueError(f"ctc_loss: {label} must be non-negative")
+        return arr
+
+    il, tl = lengths(input_lengths, "input_lengths"), lengths(target_lengths, "target_lengths")
+    if reduction not in ("mean", "sum", "none"):
+        raise ValueError(f"ctc_loss: reduction must be 'mean', 'sum' or 'none', got {reduction!r}")
+    from .oxideon import _ctc_loss_per_sample
+    per = _ctc_loss_per_sample(log_probs, _as_tensor(targets), il.tolist(), tl.tolist(), blank=int(blank), zero_infinity=bool(zero_infinity))
+    if reduction == "none":
+        return per
+    if reduction == "sum":
+        return per.sum()
+    return (per / _wrap(np.maximum(tl, 1).astype(np.float64), like=per)).mean()
 
 
 def cosine_similarity(x1: _Tensor, x2: _Tensor, dim: int = -1, eps: float = 1e-8) -> _Tensor:
@@ -2508,7 +2772,7 @@ def multi_head_attention_forward(
     average_attn_weights: bool = True,
     is_causal: bool = False,
 ) -> Tuple[_Tensor, Optional[_Tensor]]:
-    """Functional Multi-Head Attention forward function matching torch.nn.functional.multi_head_attention_forward."""
+    """Functional Multi-Head Attention forward operator."""
     tgt_len, bsz, embed_dim = query.shape
     src_len = key.shape[0]
     head_dim = embed_dim // num_heads
@@ -2847,7 +3111,7 @@ adaptive_max_pool2d = _adaptive_front(adaptive_max_pool2d_with_indices)
 adaptive_max_pool3d = _adaptive_front(adaptive_max_pool3d_with_indices)
 for _f, _nd in ((max_pool1d, 1), (max_pool2d, 2), (max_pool3d, 3)):
     _f.__name__ = f"max_pool{_nd}d"
-    _f.__doc__ = (f"{_nd}-D max pooling (kernel_size, stride, padding, dilation, ceil_mode as in PyTorch); with "
+    _f.__doc__ = (f"{_nd}-D max pooling (kernel_size, stride, padding, dilation, ceil_mode); with "
                   "return_indices=True also the indices into the flattened spatial input.")
 for _f, _nd in ((adaptive_max_pool1d, 1), (adaptive_max_pool2d, 2), (adaptive_max_pool3d, 3)):
     _f.__name__ = f"adaptive_max_pool{_nd}d"
@@ -2890,12 +3154,12 @@ def multi_margin_loss(input: _Tensor, target: _Tensor, p: int = 1, margin: float
     m = (x - xy + float(margin)).relu()
     if p == 2:
         m = m * m
-    not_y = np.ones((n, c), dtype=np.float32)
+    not_y = np.ones((n, c))
     not_y[np.arange(n), y] = 0.0
-    m = m * _from_numpy(not_y)
+    m = m * _wrap(not_y, like=x)
     if weight is not None:
-        w = weight.detach().to_numpy().reshape(-1)[y].reshape(n, 1).astype(np.float32)
-        m = m * _from_numpy(_contig(w))
+        w = _to_np(weight.detach() if isinstance(weight, _Tensor) else weight).reshape(-1)[y].reshape(n, 1)
+        m = m * _wrap(np.asarray(w, dtype=np.float64), like=x)
     loss = m.sum(1) * (1.0 / c)
     if unbatched:
         loss = loss.reshape([])
@@ -2920,7 +3184,7 @@ def multilabel_margin_loss(input: _Tensor, target: _Tensor, size_average=None, r
     is_target = (listed > 0).astype(np.float32)
     mask = listed[:, :, None] * (1.0 - is_target)[:, None, :]  # (n, j, i)
     diff = x.reshape([n, c, 1]) - x.reshape([n, 1, c])
-    hinge = (1.0 - diff).relu() * _from_numpy(_contig(mask))
+    hinge = (1.0 - diff).relu() * _wrap(mask.astype(np.float64), like=x)
     loss = hinge.sum(2).sum(1) * (1.0 / c)
     if unbatched:
         loss = loss.reshape([])
@@ -2999,7 +3263,7 @@ def upsample_nearest(input: _Tensor, size=None, scale_factor=None) -> _Tensor:
 
 
 def upsample_bilinear(input: _Tensor, size=None, scale_factor=None) -> _Tensor:
-    """Deprecated: `interpolate(..., mode="bilinear", align_corners=True)` (note align_corners=True, as in PyTorch)."""
+    """Deprecated: `interpolate(..., mode="bilinear", align_corners=True)`."""
     return interpolate(input, size=size, scale_factor=scale_factor, mode="bilinear", align_corners=True)
 
 

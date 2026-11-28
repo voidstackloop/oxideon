@@ -15,15 +15,15 @@ import oxideon as ox
 
 
 def main() -> None:
-    ox.manual_seed(0)
+    ox.seed_everything(0)
 
     # --- Tiny regression task: y = 2x + 1 + noise ---
     x_np = np.linspace(-1.0, 1.0, 64, dtype=np.float32).reshape(-1, 1)
     y_np = (2.0 * x_np + 1.0 + 0.05 * np.random.default_rng(0).standard_normal((64, 1))).astype(np.float32)
-    x = ox.tensor(x_np)
-    y = ox.tensor(y_np)
+    x = ox.from_data(x_np)
+    y = ox.from_data(y_np)
 
-    model = ox.nn.Sequential(ox.nn.Linear(1, 8), ox.nn.Linear(8, 1))
+    model = ox.nn.Series(ox.nn.Linear(1, 8), ox.nn.Linear(8, 1))
     params = list(model.parameters())
 
     # --- Two param groups at different LRs, one StepLR over both ---
@@ -65,7 +65,7 @@ def main() -> None:
         ckpt = os.path.join(tmp, "model.safetensors")
         ox.save(model.state_dict(), ckpt)
 
-        fresh = ox.nn.Sequential(ox.nn.Linear(1, 8), ox.nn.Linear(8, 1))
+        fresh = ox.nn.Series(ox.nn.Linear(1, 8), ox.nn.Linear(8, 1))
         ox.load(ckpt, model=fresh, strict=True)
         for (k1, t1), (k2, t2) in zip(
             sorted(model.state_dict().items()), sorted(fresh.state_dict().items())

@@ -27,6 +27,7 @@ class TopKRouterWithAuxLoss(Module):
         self.aux_loss_weight = aux_loss_weight
         self.gate = Linear(hidden_dim, num_experts)
         self._last_probs_tensor: Optional[_Tensor] = None
+        self.last_aux_loss: Optional[_Tensor] = None
 
     def forward(self, x: _Tensor) -> Tuple[np.ndarray, np.ndarray, float]:
         """Args:
@@ -34,6 +35,10 @@ class TopKRouterWithAuxLoss(Module):
 
         Returns:
             Tuple of (top_k_weights [num_tokens, top_k], top_k_indices [num_tokens, top_k], aux_loss)
+
+        `aux_loss` is a float for logging; `self.last_aux_loss` holds the same value as a Tensor that is
+        differentiable w.r.t. the gate (Switch: E * sum_e f_e * P_e with the dispatch fractions f_e held
+        constant), which is what to add to the training loss - a float carries no gradient to the router.
         """
         x_in = x.unsqueeze(0) if x.ndim == 1 else x
         logits_t = self.gate(x_in)  # [N, E]
@@ -55,6 +60,8 @@ class TopKRouterWithAuxLoss(Module):
         P_e = np.mean(probs, axis=0)
 
         aux_loss = float(self.num_experts * np.sum(f_e * P_e) * self.aux_loss_weight)
+        f_t = _from_numpy(np.ascontiguousarray(f_e.astype(np.float32))).to(probs_t.dtype)
+        self.last_aux_loss = (probs_t.sum(0) * f_t).sum() * float(self.num_experts * self.aux_loss_weight / num_tokens)
         return top_weights, top_indices, aux_loss
 
 
@@ -77,6 +84,7 @@ class CapacityConstrainedMoE(Module):
         self.capacity_factor = capacity_factor
 
         self.router = TopKRouterWithAuxLoss(hidden_dim, num_experts, top_k=top_k)
+        self.last_aux_loss: Optional[_Tensor] = None
 
         self.experts = ModuleList([
             ModuleList([
@@ -101,14 +109,20 @@ class CapacityConstrainedMoE(Module):
 
         expert_capacity = int(math.ceil((self.capacity_factor * num_tokens * self.top_k) / self.num_experts))
 
-        # Build capacity-constrained mask of shape [num_tokens, num_experts]
+        self.last_aux_loss = self.router.last_aux_loss
+
+        # Build capacity-constrained mask of shape [num_tokens, num_experts]. Slots fill first choices before
+        # second choices (GShard / Switch): token-major order let token i's 2nd choice take the last place an
+        # expert had before token j's 1st choice got there.
         cap_mask = np.zeros((num_tokens, self.num_experts), dtype=np.float32)
+        assigned: Dict[int, np.ndarray] = {}
         for e_idx in range(self.num_experts):
             token_matches, slot_matches = np.where(indices == e_idx)
             if len(token_matches) == 0:
                 continue
-            assigned_tokens = token_matches[:expert_capacity]
-            cap_mask[assigned_tokens, e_idx] = 1.0
+            order = np.lexsort((token_matches, slot_matches))[:expert_capacity]
+            assigned[e_idx] = np.sort(token_matches[order])
+            cap_mask[assigned[e_idx], e_idx] = 1.0
 
         # Renormalize selected top-k probabilities per token (for non-dropped slots)
         topk_full_mask = np.zeros((num_tokens, self.num_experts), dtype=np.float32)
@@ -120,32 +134,26 @@ class CapacityConstrainedMoE(Module):
         else:
             norm_probs_t = None
 
-        total_out: Optional[_Tensor] = None
+        # Sparse dispatch: each expert runs on its own tokens only (gather, expert, scatter-add). It used to run
+        # every expert on every token and zero the unrouted rows: num_experts / top_k times the needed compute.
+        total_out = x_in * 0.0
         for e_idx, expert in enumerate(self.experts):
-            if not np.any(cap_mask[:, e_idx] > 0):
+            if e_idx not in assigned:
                 continue
+            tok = assigned[e_idx]
+            tok_t = _from_numpy(np.ascontiguousarray(tok, dtype=np.int64))
 
-            h = x_in
+            h = x_in.index_select(0, tok_t)
             for layer in expert:
                 h = layer(h)
 
             if norm_probs_t is not None:
-                e_col = np.zeros((1, self.num_experts), dtype=np.float32)
-                e_col[0, e_idx] = 1.0
-                w_e = (norm_probs_t * _from_numpy(e_col)).sum(dim=-1, keepdim=True)
+                w_e = norm_probs_t.index_select(0, tok_t).narrow(1, e_idx, 1)
             else:
-                w_np = np.zeros((num_tokens, 1), dtype=np.float32)
-                token_matches, slot_matches = np.where(indices == e_idx)
-                assigned_tokens = token_matches[:expert_capacity]
-                assigned_slots = slot_matches[:expert_capacity]
-                w_np[assigned_tokens, 0] = weights[assigned_tokens, assigned_slots]
-                w_e = _from_numpy(w_np)
+                slot = np.argmax(indices[tok] == e_idx, axis=1)
+                w_e = _from_numpy(weights[tok, slot].reshape(-1, 1).astype(np.float32))
 
-            contrib = h * w_e
-            total_out = contrib if total_out is None else (total_out + contrib)
-
-        if total_out is None:
-            total_out = x_in * 0.0
+            total_out = total_out.index_add(0, tok_t, h * w_e)
 
         return total_out.reshape(orig_shape), aux_loss
 

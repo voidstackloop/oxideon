@@ -1,6 +1,6 @@
 """Learning Rate Schedulers for Oxideon Optimizers.
 
-Provides PyTorch-compatible schedules:
+Provides learning rate schedules:
 - `StepLR`
 - `ExponentialLR`
 - `CosineAnnealingLR`
@@ -80,7 +80,7 @@ class _LRScheduler:
         return self._last_lr
 
     def _live_lrs(self) -> List[float]:
-        """Current learning rates straight from the optimizer (torch parity for non-decay steps)."""
+        """Current learning rates straight from the optimizer (used for non-decay steps)."""
         groups = getattr(self.optimizer, "param_groups", None)
         if isinstance(groups, (list, tuple)) and len(groups) > 0:
             return [float(g["lr"]) for g in groups]
@@ -175,7 +175,7 @@ class ExponentialLR(_LRScheduler):
         return self.base_lrs[0] * (self.gamma ** max(0, self.last_epoch - 1))
 
     def get_lr(self) -> List[float]:
-        # torch parity: the construction step lands on base_lr, afterwards each
+        # The construction step lands on base_lr; afterwards each
         # step compounds the *live* lr (external edits are picked up).
         if self._constructing and self.last_epoch == 0:
             self._constructing = False
@@ -202,7 +202,7 @@ class CosineAnnealingLR(_LRScheduler):
         super().__init__(optimizer, last_epoch)
 
     def get_lr(self) -> List[float]:
-        # torch parity: no clamp at T_max; the schedule oscillates past it.
+        # No clamp at T_max; the schedule oscillates past it.
         if self.last_epoch == 0:
             return self.base_lrs
         return [
@@ -233,7 +233,7 @@ class CosineAnnealingWarmRestarts(_LRScheduler):
         self.T_0 = T_0
         self.T_mult = T_mult
         self.eta_min = eta_min
-        # torch parity: T_cur tracks last_epoch so that the base-class
+        # T_cur tracks last_epoch so that the base-class
         # __init__ step() lands on T_cur=0 (base_lr), not T_cur=1.
         self.T_cur = last_epoch
         self.T_i = self.T_0
@@ -314,7 +314,7 @@ class LinearLR(_LRScheduler):
 
 
 class OneCycleLR(_LRScheduler):
-    """The 1cycle policy (Smith & Topin, 2019), as `torch.optim.lr_scheduler.OneCycleLR`: the learning rate rises from
+    """The 1cycle policy (Smith & Topin, 2019): the learning rate rises from
     `max_lr / div_factor` to `max_lr` and falls to `initial_lr / final_div_factor`; with `cycle_momentum` the momentum
     (or Adam's beta1) moves inversely between `max_momentum` and `base_momentum`.
 
@@ -392,7 +392,7 @@ class ReduceLROnPlateau:
         factor (float): Factor by which the learning rate will be reduced. new_lr = lr * factor. Default: 0.1.
         patience (int): Number of epochs with no improvement after which learning rate will be reduced. Default: 10.
         threshold (float): Threshold for measuring the new optimum. Default: 1e-4.
-        threshold_mode (str): One of `rel`, `abs`. In `rel` mode (torch default),
+        threshold_mode (str): One of `rel`, `abs`. In `rel` mode (default),
             the threshold is relative to the best value. Default: `rel`.
         min_lr (float): A scalar lower bound on the learning rate. Default: 0.0.
     """
@@ -552,7 +552,7 @@ class PolynomialLR(_LRScheduler):
 
 
 class CyclicLR(_LRScheduler):
-    """Cyclical learning rate policy (Smith, 2017), as `torch.optim.lr_scheduler.CyclicLR`: `mode` is "triangular",
+    """Cyclical learning rate policy (Smith, 2017): `mode` is "triangular",
     "triangular2" or "exp_range" (with `gamma`), or pass `scale_fn` and `scale_mode` ("cycle" | "iterations"). With
     `cycle_momentum` the momentum (or Adam's beta1) cycles inversely between `max_momentum` and `base_momentum`."""
 
@@ -768,3 +768,42 @@ __all__ = [
     "MultiplicativeLR",
     "SequentialLR",
 ]
+
+
+class PiecewiseConstantLR(_LRScheduler):
+    """Step-wise constant learning rate: `values[i]` (absolute rates, one more than `boundaries`) while
+    `boundaries[i-1] <= epoch < boundaries[i]`."""
+
+    def __init__(self, optimizer: Any, boundaries: Sequence[int], values: Sequence[float], last_epoch: int = -1):
+        if len(values) != len(boundaries) + 1:
+            raise ValueError("PiecewiseConstantLR: needs exactly one more value than boundaries")
+        if list(boundaries) != sorted(boundaries):
+            raise ValueError("PiecewiseConstantLR: boundaries must be increasing")
+        self.boundaries = [int(b) for b in boundaries]
+        self.values = [float(v) for v in values]
+        super().__init__(optimizer, last_epoch)
+
+    def get_lr(self) -> List[float]:
+        import bisect
+        v = self.values[bisect.bisect_right(self.boundaries, self.last_epoch)]
+        return [v for _ in self.base_lrs]
+
+
+class InverseTimeDecayLR(_LRScheduler):
+    """`base_lr / (1 + decay_rate * epoch / decay_steps)`, or with `staircase` the epoch is floored to whole
+    `decay_steps` first."""
+
+    def __init__(self, optimizer: Any, decay_steps: int, decay_rate: float, staircase: bool = False, last_epoch: int = -1):
+        if decay_steps <= 0:
+            raise ValueError("InverseTimeDecayLR: decay_steps must be positive")
+        self.decay_steps, self.decay_rate, self.staircase = int(decay_steps), float(decay_rate), bool(staircase)
+        super().__init__(optimizer, last_epoch)
+
+    def get_lr(self) -> List[float]:
+        t = max(self.last_epoch, 0) / self.decay_steps
+        if self.staircase:
+            t = float(int(t))
+        return [base / (1.0 + self.decay_rate * t) for base in self.base_lrs]
+
+
+__all__ += ["PiecewiseConstantLR", "InverseTimeDecayLR"]

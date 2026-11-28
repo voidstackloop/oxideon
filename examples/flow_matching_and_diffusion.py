@@ -18,7 +18,7 @@ import time
 import numpy as np
 
 import oxideon as ox
-from oxideon import Tensor, from_numpy
+from oxideon import NdArray, from_ndarray
 from oxideon.flow import RealNVP, AffineCouplingLayer
 from oxideon.diffusion import DDPMScheduler, SinusoidalPositionalEmbedding
 from oxideon.diffusion_sampler import (
@@ -36,7 +36,7 @@ def banner(title: str) -> None:
 
 
 def main():
-    ox.manual_seed(42)
+    ox.seed_everything(42)
     np.random.seed(42)
 
     banner("Oxideon Normalizing Flows & High-Order Diffusion Schedulers")
@@ -107,10 +107,10 @@ def main():
     }
 
     # Dummy score-matching network model: predicts noise residual
-    class DummyEpsilonModel(ox.nn.Module):
+    class DummyEpsilonModel(ox.nn.Unit):
         def __init__(self, d: int):
             super().__init__()
-            self.net = ox.nn.Sequential(
+            self.net = ox.nn.Series(
                 ox.nn.Linear(d, 32),
                 ox.nn.SiLU(),
                 ox.nn.Linear(32, d),
@@ -143,7 +143,7 @@ def main():
     # Step 4: Differentiable Score-Matching Training Loop
     # -----------------------------------------------------------------------
     print("\n[Step 4] Differentiable Score-Matching Autograd Optimization...")
-    score_net = ox.nn.Sequential(
+    score_net = ox.nn.Series(
         ox.nn.Linear(dim, 32),
         ox.nn.GELU(),
         ox.nn.Linear(32, dim),

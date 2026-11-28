@@ -69,7 +69,10 @@ def test_quad_limit_warning():
 
 def test_quad_validation():
     with pytest.raises(ValueError, match="finite"):
-        quad(math.sin, 0.0, float("inf"))
+        quad(math.sin, 0.0, float("inf"), method="simpson")  # Simpson stays finite-only
+    assert quad(lambda x: math.exp(-x), 0.0, float("inf"))[0] == pytest.approx(1.0, rel=1e-10)
+    with pytest.raises(ValueError, match="method"):
+        quad(math.sin, 0.0, 1.0, method="trapezoid")
     with pytest.raises(ValueError, match="scalar"):
         quad(lambda x: np.array([x, x]), 0.0, 1.0)
     with pytest.raises(ValueError, match="failed"):

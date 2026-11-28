@@ -49,7 +49,8 @@ def set_debug(enabled: bool = True):
     _GLOBAL_DEBUG = bool(enabled)
     if _GLOBAL_DEBUG:
         _GLOBAL_LOG_LEVEL = LogLevel.DEBUG
-    else:
+    elif _GLOBAL_LOG_LEVEL == LogLevel.DEBUG:
+        # only undo what debug mode set: a WARNING/ERROR threshold chosen by the caller stays
         _GLOBAL_LOG_LEVEL = LogLevel.INFO
 
 
@@ -66,12 +67,14 @@ def disable_debug():
 @contextmanager
 def debug_mode(enabled: bool = True):
     """Context manager for locally toggling debug mode."""
-    prev = is_debug()
+    global _GLOBAL_DEBUG, _GLOBAL_LOG_LEVEL
+    prev, prev_level = _GLOBAL_DEBUG, _GLOBAL_LOG_LEVEL
     set_debug(enabled)
     try:
         yield
     finally:
-        set_debug(prev)
+        # restore the threshold too: set_debug(prev) alone reset a caller's WARNING level to INFO
+        _GLOBAL_DEBUG, _GLOBAL_LOG_LEVEL = prev, prev_level
 
 
 def set_log_level(level: Union[str, int, LogLevel]):
@@ -86,9 +89,14 @@ def set_log_level(level: Union[str, int, LogLevel]):
             "error": LogLevel.ERROR,
             "critical": LogLevel.CRITICAL,
         }
-        _GLOBAL_LOG_LEVEL = level_map.get(level.lower(), LogLevel.INFO)
+        key = level.strip().lower()
+        if key not in level_map:
+            raise ValueError(f"unknown log level {level!r}; expected one of {sorted(level_map)}")
+        _GLOBAL_LOG_LEVEL = level_map[key]
     elif isinstance(level, (int, LogLevel)):
         _GLOBAL_LOG_LEVEL = LogLevel(int(level))
+    else:
+        raise TypeError(f"log level must be a str or int, got {type(level).__name__}")
 
 
 class OxideonLogger:
@@ -98,19 +106,32 @@ class OxideonLogger:
         self.stream = stream or sys.stdout
         self._step_start_time = time.perf_counter()
 
+    def _use_color(self) -> bool:
+        # ANSI codes only on a terminal: files, pipes and StringIO get plain text (NO_COLOR is honoured)
+        if os.environ.get("NO_COLOR"):
+            return False
+        isatty = getattr(self.stream, "isatty", None)
+        try:
+            return bool(isatty()) if callable(isatty) else False
+        except (ValueError, OSError):  # closed or detached stream
+            return False
+
     def _log(self, level: LogLevel, msg: str, extra: Optional[Dict[str, Any]] = None):
         if level < _GLOBAL_LOG_LEVEL:
             return
 
         ts = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        color = _COLORS.get(level, "")
+        if self._use_color():
+            color, bold, dim, reset = _COLORS.get(level, ""), _BOLD, _DIM, _RESET
+        else:
+            color = bold = dim = reset = ""
         lvl_name = level.name.ljust(8)
-        header = f"{_DIM}[{ts}]{_RESET} {color}{_BOLD}[{lvl_name}]{_RESET} {_BOLD}[{self.name}]{_RESET}"
+        header = f"{dim}[{ts}]{reset} {color}{bold}[{lvl_name}]{reset} {bold}[{self.name}]{reset}"
 
         full_msg = f"{header} {msg}"
         if extra:
             extra_str = " | ".join([f"{k}={v}" for k, v in extra.items()])
-            full_msg += f" {_DIM}({extra_str}){_RESET}"
+            full_msg += f" {dim}({extra_str}){reset}"
 
         print(full_msg, file=self.stream, flush=True)
 
@@ -140,9 +161,10 @@ class OxideonLogger:
         lr: Optional[float] = None,
     ):
         """Logs a formatted real-time training step with throughput and loss."""
-        pct = (step / max(total_steps, 1)) * 100.0
+        frac = min(max(step / max(total_steps, 1), 0.0), 1.0)  # step past the end must not overflow the bar
+        pct = frac * 100.0
         bar_len = 16
-        filled = int(round(bar_len * (step / max(total_steps, 1))))
+        filled = int(round(bar_len * frac))
         bar = "=" * filled + (">" if filled < bar_len else "") + "." * (bar_len - filled - (1 if filled < bar_len else 0))
 
         extra_parts = [f"loss={loss:.4f}"]
@@ -152,7 +174,7 @@ class OxideonLogger:
             extra_parts.append(f"{samples_per_sec:.1f} samples/s")
         if metrics:
             for k, v in metrics.items():
-                extra_parts.append(f"{k}={v:.4f}")
+                extra_parts.append(f"{k}={float(v):.4f}")  # numpy scalars / 0-d tensors format too
 
         details = " | ".join(extra_parts)
         msg = f"Epoch {epoch:02d} [{bar}] {step}/{total_steps} ({pct:5.1f}%) | {details}"

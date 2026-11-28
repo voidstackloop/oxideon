@@ -22,10 +22,11 @@ pub struct EtaleWeilZetaEngine {
 impl EtaleWeilZetaEngine {
     /// Constructs an Étale Weil Zeta engine for an elliptic curve over $\mathbb{F}_q$ and verifies the Hasse bound $|a_1| \le 2\sqrt{q}$.
     pub fn new(field_q: u64, point_count_f_q: u64) -> Result<Self> {
-        if field_q < 2 {
-            return Err(Error::Msg("field_q must be >= 2".to_string()));
+        if field_q < 2 || field_q > i64::MAX as u64 / 2 {
+            return Err(Error::Msg(format!("field_q must be in 2..={}", i64::MAX / 2)));
         }
-        let a1 = (field_q as i64) + 1 - (point_count_f_q as i64);
+        let a1 = i64::try_from(i128::from(field_q) + 1 - i128::from(point_count_f_q))
+            .map_err(|_| Error::Msg("point_count_f_q is far outside the Hasse-Weil bound".to_string()))?;
         let bound = 2.0 * (field_q as f64).sqrt();
         if (a1.abs() as f64) > bound + 1e-9 {
             return Err(Error::Msg(format!(
@@ -46,21 +47,27 @@ impl EtaleWeilZetaEngine {
                 "Extension degree r must be in 1..=20".to_string(),
             ));
         }
-        let q = self.field_q as i64;
-        let mut t_prev2 = 2_i64;
-        let mut t_prev1 = self.frobenius_trace;
+        let ovf = || Error::Msg("result does not fit the return type (integer overflow)".to_string());
+        let q = i128::from(self.field_q);
+        let a1 = i128::from(self.frobenius_trace);
+        let mut t_prev2 = 2_i128;
+        let mut t_prev1 = a1;
         for _ in 2..=degree_r {
-            let t_curr = self.frobenius_trace * t_prev1 - q * t_prev2;
+            let t_curr = a1
+                .checked_mul(t_prev1)
+                .zip(q.checked_mul(t_prev2))
+                .and_then(|(x, y)| x.checked_sub(y))
+                .ok_or_else(ovf)?;
             t_prev2 = t_prev1;
             t_prev1 = t_curr;
         }
         let tr = if degree_r == 1 {
-            self.frobenius_trace
+            a1
         } else {
             t_prev1
         };
-        let qr = (self.field_q as i64).pow(degree_r as u32);
-        Ok((1 + qr - tr) as u64)
+        let qr = q.checked_pow(degree_r as u32).ok_or_else(ovf)?;
+        u64::try_from(1 + qr - tr).map_err(|_| ovf())
     }
 
     /// Evaluates the rational Weil Zeta function $Z(E / \mathbb{F}_q, T) = \frac{1 - a_1 T + q T^2}{(1 - T)(1 - q T)}$.

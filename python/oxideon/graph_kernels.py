@@ -56,9 +56,12 @@ def weisfeiler_lehman_kernel(
         for lbl in curr_labels[g_idx]:
             histograms[g_idx][lbl] = histograms[g_idx].get(lbl, 0) + 1
 
-    # WL color refinement iterations
-    for _ in range(num_iterations):
+    # WL color refinement iterations. New colours come from an exact signature -> id dictionary shared by all graphs
+    # (the compression step of Shervashidze et al.): a 32-bit truncated hash merged unrelated subtrees once there were
+    # ~10^5 distinct signatures.
+    for it in range(num_iterations):
         new_labels: List[List[str]] = []
+        sig_to_id: Dict[Tuple[str, Tuple[str, ...]], str] = {}
         for g_idx in range(num_graphs):
             adj = adjs[g_idx]
             n_nodes = adj.shape[0]
@@ -66,9 +69,8 @@ def weisfeiler_lehman_kernel(
 
             for v in range(n_nodes):
                 neighbors = np.where(np.abs(adj[v]) > 0)[0]
-                neigh_labels = sorted([curr_labels[g_idx][u] for u in neighbors])
-                combined = f"{curr_labels[g_idx][v]}_" + "_".join(neigh_labels)
-                label_hash = hashlib.md5(combined.encode()).hexdigest()[:8]
+                sig = (curr_labels[g_idx][v], tuple(sorted(curr_labels[g_idx][u] for u in neighbors)))
+                label_hash = sig_to_id.setdefault(sig, f"wl{it}_{len(sig_to_id)}")
                 g_new_lbls.append(label_hash)
 
                 histograms[g_idx][label_hash] = histograms[g_idx].get(label_hash, 0) + 1
@@ -116,12 +118,10 @@ def shortest_path_kernel(
         dist[edges] = 1.0
         for k in range(n):
             dist = np.minimum(dist, dist[:, k : k + 1] + dist[k : k + 1, :])
-        for i in range(n):
-            for j in range(i + 1, n):
-                d = dist[i, j]
-                if np.isfinite(d):
-                    d_int = int(round(d))
-                    histograms[g_idx][d_int] = histograms[g_idx].get(d_int, 0) + 1
+        # histogram of the finite upper-triangle distances in one pass (was a Python loop over all n^2 / 2 pairs)
+        upper = dist[np.triu_indices(n, 1)]
+        lengths, counts = np.unique(np.rint(upper[np.isfinite(upper)]).astype(np.int64), return_counts=True)
+        histograms[g_idx] = {int(d): int(c) for d, c in zip(lengths, counts)}
 
     all_lengths = sorted(list({k for h in histograms for k in h.keys()}))
     if not all_lengths:

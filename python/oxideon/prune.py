@@ -75,6 +75,8 @@ def prune_l1_unstructured(module: Any, name: str = "weight", amount: float = 0.3
     if param is None:
         raise AttributeError(f"Module {module} has no parameter named '{name}'")
 
+    if not (0.0 <= amount <= 1.0):
+        raise ValueError(f"amount must be between 0 and 1, got {amount}")
     arr = param.to_numpy().copy()
     flat = np.abs(arr).flatten()
     k = int(len(flat) * amount)
@@ -119,6 +121,9 @@ def prune_structured(
         raise AttributeError(f"Module {module} has no parameter named '{name}'")
 
     arr = param.to_numpy().copy()
+    if not -arr.ndim <= dim < arr.ndim:
+        raise ValueError(f"dim {dim} out of range for a {arr.ndim}-D parameter")
+    dim = dim % arr.ndim
     axes = tuple(i for i in range(arr.ndim) if i != dim)
     norms = np.sum(np.abs(arr), axis=axes)
 
@@ -170,17 +175,16 @@ def global_unstructured_pruning(
 
     flat_scores = np.concatenate(all_scores)
     k = int(len(flat_scores) * amount)
-    if k == 0:
-        threshold = -float("inf")
-    else:
-        threshold = float(np.partition(flat_scores, k - 1)[k - 1])
+    # exactly k pruned even when scores tie at the cut (a "> threshold" test would prune every tied entry)
+    flat_mask = np.ones(len(flat_scores), dtype=np.float32)
+    if k > 0:
+        flat_mask[np.argsort(flat_scores, kind="stable")[:k]] = 0.0
 
     offset = 0
     for (mod, name), arr, shape in zip(parameters, arrays, shapes):
         size = arr.size
-        scores = flat_scores[offset : offset + size].reshape(shape)
+        mask = flat_mask[offset : offset + size].reshape(shape)
         offset += size
-        mask = (scores > threshold).astype(np.float32)
         _store_pruning_mask(mod, name, mask, arr)
 
 
@@ -284,6 +288,9 @@ def prune_sparsegpt(
         mask[rows, top] = 1.0
     if keep == 0 or keep == in_dim:
         return _store_pruning_mask(module, name, mask, arr)
+    # OBS compensation must use the upper Cholesky factor of H^-1 (H^-1 = U^T U): row c of U is the update
+    # direction after columns < c were fixed, i.e. H^-1 re-conditioned on every pruned column.
+    hinv = np.linalg.cholesky(hinv).T
     comp = arr.copy()
     for start in range(0, in_dim, blocksize):
         stop = min(start + blocksize, in_dim)

@@ -21,7 +21,7 @@ pub struct SparseCoo {
 impl SparseCoo {
     /// Constructs a coalesced [`SparseCoo`] matrix, summing any duplicate `(row, col)` entries.
     ///
-    /// NOTE — deliberate `torch.sparse` divergence: exact zeros are dropped from
+    /// NOTE — deliberate `sparse` divergence: exact zeros are dropped from
     /// storage while `coalesce()` keeps explicit zeros. Values (`to_dense`,
     /// `spmm`) are identical either way; only `nnz` differs.
     pub fn new(indices: Vec<(usize, usize)>, values: Vec<f64>, shape: [usize; 2]) -> Result<Self> {
@@ -645,8 +645,104 @@ impl SparseCsrParam {
     }
 }
 
+/// Building CSR matrices from diagonals, matrix-vector products, and iterative solves.
+impl SparseCsr {
+    /// Builds a `shape` matrix whose diagonal at `offsets[i]` (0 = main, > 0 above, < 0 below) holds `diagonals[i]`,
+    /// read from its top-left end: entry `t` of an offset-`o` diagonal sits at `(t, t + o)` for `o >= 0` and at
+    /// `(t - o, t)` for `o < 0`. A diagonal longer than the matrix allows is cut; a shorter one fills its start.
+    /// Repeated offsets add up.
+    pub fn from_diagonals(diagonals: &[Vec<f64>], offsets: &[isize], shape: [usize; 2]) -> Result<Self> {
+        if diagonals.len() != offsets.len() {
+            return Err(Error::Msg(format!("from_diagonals: {} diagonals but {} offsets", diagonals.len(), offsets.len())));
+        }
+        let [m, n] = shape;
+        let mut rows: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); m];
+        for (d, &o) in diagonals.iter().zip(offsets) {
+            let (r0, c0) = if o >= 0 { (0usize, o as usize) } else { ((-o) as usize, 0usize) };
+            if r0 >= m || c0 >= n {
+                if d.iter().any(|&v| v != 0.0) {
+                    return Err(Error::Msg(format!("from_diagonals: offset {o} lies outside a {m}x{n} matrix")));
+                }
+                continue;
+            }
+            let len = (m - r0).min(n - c0);
+            for (t, &v) in d.iter().take(len).enumerate() {
+                if v != 0.0 {
+                    *rows[r0 + t].entry(c0 + t).or_insert(0.0) += v;
+                }
+            }
+        }
+        let mut row_ptr = vec![0usize];
+        let (mut col_idx, mut values) = (Vec::new(), Vec::new());
+        for r in rows {
+            for (c, v) in r {
+                col_idx.push(c);
+                values.push(v);
+            }
+            row_ptr.push(col_idx.len());
+        }
+        Self::new(row_ptr, col_idx, values, shape)
+    }
+
+    /// `y = A x`.
+    pub fn matvec(&self, x: &[f64]) -> Result<Vec<f64>> {
+        if x.len() != self.shape[1] {
+            return Err(Error::ShapeMismatch { op: "SparseCsr::matvec", expected: vec![self.shape[1]], got: vec![x.len()] });
+        }
+        Ok((0..self.shape[0]).map(|r| (self.row_ptr[r]..self.row_ptr[r + 1]).map(|e| self.values[e] * x[self.col_idx[e]]).sum()).collect())
+    }
+
+    /// The main diagonal (zeros where nothing is stored).
+    pub fn diagonal(&self) -> Vec<f64> {
+        let k = self.shape[0].min(self.shape[1]);
+        (0..k).map(|r| (self.row_ptr[r]..self.row_ptr[r + 1]).filter(|&e| self.col_idx[e] == r).map(|e| self.values[e]).sum()).collect()
+    }
+
+    /// Solves `A x = b` iteratively. `method`: `"cg"` (symmetric positive definite, Jacobi-preconditioned),
+    /// `"bicgstab"` or `"gmres"` (general square systems). Returns the solution and its convergence report.
+    pub fn solve(&self, b: &[f64], method: &str, tol: f64, max_iter: usize) -> Result<crate::iterative::Solve> {
+        let [m, n] = self.shape;
+        if m != n || b.len() != n {
+            return Err(Error::Msg(format!("SparseCsr::solve: needs a square matrix and b of length {n} (got {m}x{n}, b {})", b.len())));
+        }
+        let mv = |x: &[f64]| self.matvec(x).expect("length checked");
+        match method {
+            "cg" => {
+                let d = self.diagonal();
+                let pre = if d.iter().all(|&v| v > 0.0) { Some(d) } else { None };
+                crate::iterative::cg(mv, b, None, pre.as_deref(), tol, max_iter)
+            }
+            "bicgstab" => crate::iterative::bicgstab(mv, b, tol, max_iter),
+            "gmres" => crate::iterative::gmres(mv, b, 30.min(n.max(1)), tol, max_iter.div_ceil(30).max(1)),
+            _ => Err(Error::Msg(format!("SparseCsr::solve: unknown method {method:?} (cg, bicgstab, gmres)"))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn csr_from_diagonals_and_solves() {
+        let n = 50;
+        let a = SparseCsr::from_diagonals(&[vec![-1.0; n - 1], vec![4.0; n], vec![-1.0; n - 1]], &[-1, 0, 1], [n, n]).unwrap();
+        assert_eq!(a.nnz(), 3 * n - 2);
+        let x_true: Vec<f64> = (0..n).map(|i| (i as f64 * 0.3).sin()).collect();
+        let b = a.matvec(&x_true).unwrap();
+        for m in ["cg", "bicgstab", "gmres"] {
+            let s = a.solve(&b, m, 1e-10, 500).unwrap();
+            assert!(s.converged, "{m} did not converge");
+            let err = s.x.iter().zip(&x_true).map(|(p, q)| (p - q).abs()).fold(0.0f64, f64::max);
+            assert!(err < 1e-7, "{m}: max error {err}");
+        }
+        // rectangular + offsets outside: entry layout check
+        let r = SparseCsr::from_diagonals(&[vec![1.0, 2.0], vec![5.0, 6.0, 7.0]], &[1, -1], [3, 4]).unwrap();
+        let d = r.to_dense(DType::F64, &Device::Cpu).unwrap().to_vec::<f64>().unwrap();
+        assert_eq!(d, vec![0.0, 1.0, 0.0, 0.0, 5.0, 0.0, 2.0, 0.0, 0.0, 6.0, 0.0, 0.0]);
+        assert_eq!(a.diagonal(), vec![4.0; n]);
+        assert!(SparseCsr::from_diagonals(&[vec![1.0]], &[5], [3, 3]).is_err());
+        assert!(a.solve(&b, "lu", 1e-8, 10).is_err() && r.solve(&[1.0; 3], "cg", 1e-8, 10).is_err());
+    }
+
     use super::*;
 
     fn assert_close(got: &[f64], want: &[f64], tol: f64, what: &str) {

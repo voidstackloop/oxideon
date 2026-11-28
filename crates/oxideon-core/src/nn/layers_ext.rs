@@ -1,6 +1,6 @@
-//! Layer utilities from `torch.nn` that were missing: [`embedding`] with `padding_idx` / `max_norm`,
+//! Layer utilities from `nn` that were missing: [`embedding`] with `padding_idx` / `max_norm`,
 //! [`fuse_conv_bn`] (folding an inference-mode batch norm into the preceding convolution), and [`ConvPadded`]
-//! (convolutions with reflect / replicate / circular padding, `padding_mode` in PyTorch).
+//! (convolutions with reflect / replicate / circular padding, `padding_mode` in the reference library).
 
 use super::functional_ext::{PadMode, pad_mode};
 use super::{BatchNorm2d, Conv2d, Module};
@@ -9,7 +9,7 @@ use crate::tensor::{Tensor, no_grad};
 
 /// Embedding lookup `[..] -> [.., dim]`. Rows addressed by `padding_idx` are looked up normally but receive no
 /// gradient. With `max_norm = Some((max, p))` the referenced rows whose `p`-norm exceeds `max` are rescaled in
-/// place first, as `torch.nn.functional.embedding` does.
+/// place first, as `embedding` does.
 pub fn embedding(weight: &Tensor, indices: &Tensor, padding_idx: Option<i64>, max_norm: Option<(f64, f64)>) -> Result<Tensor> {
     let rows = weight.shape()[0] as i64;
     let flat_idx = indices.to_vec::<i64>()?;

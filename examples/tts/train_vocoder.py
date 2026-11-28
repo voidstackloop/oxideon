@@ -24,11 +24,11 @@ from train_tts import Data  # noqa: E402
 from synthesize_voca import load, vocoder_features, write_wav  # noqa: E402
 
 F = ox.functional
-Parameter, Module, ModuleList = ox.nn.Parameter, ox.nn.Module, ox.nn.ModuleList
+Parameter, Module, ModuleList = ox.nn.Weight, ox.nn.Unit, ox.nn.UnitList
 
 
 def put(x, device):
-    t = ox.from_numpy(np.ascontiguousarray(x))
+    t = ox.from_ndarray(np.ascontiguousarray(x))
     return t if device == "cpu" else t.to_device(device) if device.startswith("cuda") else t.to(device)
 
 
@@ -51,7 +51,7 @@ class Spectra:
             self.cache[n] = put(stft_basis(n), self.device)
         B = int(x.shape[0])
         z = x.narrow(1, 0, 1) * 0.0
-        xp = ox.Tensor.cat([z.expand([B, n // 2])] + [x] + [z.expand([B, n // 2])], 1).reshape([B, 1, -1])
+        xp = ox.NdArray.cat([z.expand([B, n // 2])] + [x] + [z.expand([B, n // 2])], 1).reshape([B, 1, -1])
         s = F.conv1d(xp, self.cache[n], stride=hop)
         nb = n // 2 + 1
         re, im = s.narrow(1, 0, nb), s.narrow(1, nb, nb)
@@ -69,7 +69,7 @@ def _conv_stack(mod, chans, kernels, strides, pads):
     convs = []
     for (ci, co), k, s, p in zip(zip(chans[:-1], chans[1:]), kernels, strides, pads):
         fan = ci * k[0] * k[1]
-        convs.append((Parameter(ox.Tensor.randn([co, ci, k[0], k[1]]) * (1.0 / math.sqrt(fan))), Parameter(ox.Tensor.zeros([co])), s, p))
+        convs.append((Parameter(ox.NdArray.randn([co, ci, k[0], k[1]]) * (1.0 / math.sqrt(fan))), Parameter(ox.NdArray.zeros([co])), s, p))
     for i, (w, b, s, p) in enumerate(convs):
         setattr(mod, f"w{i}", w)
         setattr(mod, f"b{i}", b)
@@ -97,7 +97,7 @@ class PeriodDisc(Module):
         B, N = int(x.shape[0]), int(x.shape[1])
         p = self.period
         if N % p:
-            x = ox.Tensor.cat([x, (x.narrow(1, 0, 1) * 0.0).expand([B, p - N % p])], 1)
+            x = ox.NdArray.cat([x, (x.narrow(1, 0, 1) * 0.0).expand([B, p - N % p])], 1)
         return _run_stack(self, x.reshape([B, 1, -1, p]))
 
 
@@ -156,7 +156,7 @@ def compute_gta(tts, data, device, path, max_frames=12000):
     if os.path.exists(path):
         return np.load(path, mmap_mode="r")
     out = np.zeros(data.mel.shape, np.float16)
-    with ox.no_grad():
+    with ox.gradients_off():
         for idx in data.batches(np.random.default_rng(0), max_frames, shuffle=False):
             b = data.collate(idx, device)
             enc, _ = tts.encode(b["ph"], b["ws"], b["voice"], b["ph_mask"])
@@ -199,7 +199,7 @@ def main():
     del tts
     seg_tr = Segments(train, np.load(os.path.join(a.data, "audio_train.npz")), gta_tr, meta, a.frames)
     seg_va = Segments(val, np.load(os.path.join(a.data, f"audio_{val_name}.npz")), gta_va, meta, a.frames)
-    ox.manual_seed(a.seed)
+    ox.seed_everything(a.seed)
     gen = ox.models.NeuralVocoder(n_in=82, dim=a.dim, layers=a.layers, n_fft=meta["n_fft"], hop=meta["hop"])
     spectra = Spectra(a.device, sr, meta["n_mels"])
     disc = Discriminators(spectra)
@@ -267,7 +267,7 @@ def main():
             log.write(json.dumps(rec) + "\n")
             log.flush()
         if step % a.eval_every == 0 or time.time() - t0 >= a.minutes * 60:
-            with ox.no_grad():
+            with ox.gradients_off():
                 vm = float(np.mean([float((spectra.logmel(gen(put(vX[k:k + 8], a.device))) - spectra.logmel(put(vY[k:k + 8], a.device))).abs().mean().item())
                                     for k in range(0, len(vX), 8)]))
                 i = int(seg_va.ok[0])

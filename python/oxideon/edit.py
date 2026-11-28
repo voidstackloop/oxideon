@@ -146,7 +146,7 @@ class NPOLoss(Module):
         r_t = reference_logps if isinstance(reference_logps, _Tensor) else _from_numpy(np.ascontiguousarray(r_raw.astype(np.float32)))
 
         z_t = (p_t - r_t) * (-self.beta)
-        loss_t = (z_t.sigmoid() + 1e-12).log().mean() * (-1.0)
+        loss_t = (z_t * -1.0).softplus().mean()  # -log sigmoid(z), stable (the 1e-12 floor zeroed the gradient)
         loss_val = float(loss_t.to_numpy().item())
         metrics = {
             "npo_loss": loss_val,

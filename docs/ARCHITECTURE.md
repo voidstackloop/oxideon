@@ -55,7 +55,7 @@ Oxideon natively supports 8 primitive numerical types across all unary, binary, 
 
 ## 3. Higher-Order Functional Autograd & Symbolic Compilation
 
-The autograd subsystem supports higher-order differentiation by expressing backward gradient rules in terms of differentiable `Tensor` operations.
+The autograd subsystem supports higher-order differentiation by expressing backward gradient rules in terms of differentiable `NdArray` operations.
 
 ```mermaid
 flowchart LR
@@ -200,7 +200,7 @@ graph TD
         DDP["DistributedDataParallel (DDP)"] --> BucketSync["Bucketed Gradient All-Reduce"]
     end
 
-    FastReader --> DataLoader["ox.DataLoader"]
+    FastReader --> DataLoader["ox.BatchLoader"]
     DataLoader --> DDP
 ```
 
@@ -281,6 +281,6 @@ For detailed guides, refer to the following specialized manuals:
 - [Cloud & Distributed Training Manual](CLOUD_AND_DEPLOYMENT.md): AWS S3, GCP Cloud Storage, DDP, and distributed execution.
 - [Scientific AI & Mathematical Modules Manual](SCIENTIFIC_AI_MODULES.md): NOTEARS, graph kernels, evidential regression, and survival analysis.
 - [Benchmarks & Performance Analysis](BENCHMARKS.md): Detailed complexity proofs, microbenchmarks, and empirical speedups.
-- [Numerical Accuracy vs PyTorch](NUMERICAL_ACCURACY.md): worst/mean float32 error against a float64 reference, the matmul precision modes, and how to reproduce.
+- [Numerical Accuracy vs a reference implementation](NUMERICAL_ACCURACY.md): worst/mean float32 error against a float64 reference, the matmul precision modes, and how to reproduce.
 - [Getting Started & Hands-on Tutorial](TUTORIAL.md): Step-by-step developer tutorial from tensor basics to foundation models.
 - [Engines Catalog & Milestone Taxonomy](ENGINES_CATALOG.md): Complete list of all 1,000 engines across 100 decadal eras.

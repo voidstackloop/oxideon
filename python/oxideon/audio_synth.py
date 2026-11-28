@@ -69,6 +69,13 @@ class BiquadFilter:
         self.cutoff_hz = float(cutoff_hz)
         self.q = float(q)
         self.sample_rate = int(sample_rate)
+        if self.sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+        if not (0.0 < self.cutoff_hz < 0.5 * self.sample_rate):
+            # at or past Nyquist the RBJ design degenerates (a0 -> 1, sin(w0) <= 0) into a NaN or unstable filter
+            raise ValueError(f"cutoff_hz must be in (0, {0.5 * self.sample_rate}) for sample_rate {self.sample_rate}, got {cutoff_hz}")
+        if not (self.q > 0.0 and np.isfinite(self.q)):
+            raise ValueError(f"q must be a finite positive number, got {q}")
         self._compute_coefficients()
 
     def _compute_coefficients(self):
@@ -115,7 +122,20 @@ class BiquadFilter:
         self.a2 = a2 / a0
 
     def apply(self, signal: Tensor) -> Tensor:
-        x = signal.to_numpy()
+        """Filters along the last axis (each leading index is an independent channel)."""
+        x = signal.to_numpy() if isinstance(signal, Tensor) else np.asarray(signal, dtype=np.float32)
+        try:
+            from .oxideon import _lfilter
+        except ImportError:
+            _lfilter = None
+        if _lfilter is not None and x.ndim >= 1:
+            # the per-sample recursion runs in Rust (dsp::lfilter, the same transposed direct form II)
+            b = [self.b0, self.b1, self.b2]
+            a = [1.0, self.a1, self.a2]
+            x_2d = x.reshape(-1, x.shape[-1]) if x.ndim > 1 else x.reshape(1, -1)
+            rows = [np.asarray(_lfilter(b, a, row.astype(np.float64).tolist())) for row in x_2d]
+            y = np.stack(rows).reshape(x.shape) if rows else np.zeros_like(x)
+            return _from_numpy(np.ascontiguousarray(y, dtype=np.float32))
         y = np.zeros_like(x)
 
         if x.ndim == 1:

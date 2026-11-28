@@ -42,7 +42,7 @@ class GaussianActor(Module):
             action = mean.tanh()
             log_prob = (mean * 0.0 + log_std * 0.0).sum(dim=-1)
         else:
-            eps = _from_numpy(np.random.randn(*mean.shape).astype(np.float32))
+            eps = _from_numpy(np.random.randn(*mean.shape)).to(mean.dtype)  # float32 noise broke float64 actors
             u = mean + std * eps
             action = u.tanh()
 
@@ -50,8 +50,9 @@ class GaussianActor(Module):
             log_2pi = 1.8378770664093456
             log_prob_u = ((eps * eps + log_std * 2.0 + log_2pi) * (-0.5)).sum(dim=-1)
 
-            # Correction for tanh squashing: - sum log(1 - tanh(u)^2 + 1e-6)
-            squash_correction = (1.0 - action * action + 1e-6).log().sum(dim=-1)
+            # tanh Jacobian, log(1 - tanh(u)^2) = 2 (log 2 - u - softplus(-2u)), the stable form: the old
+            # log(1 - tanh(u)^2 + 1e-6) saturated at log(1e-6) once |u| > ~7 and was off by up to 1e-6 / (1 - a^2)
+            squash_correction = ((u * -2.0).softplus() + u - 0.6931471805599453).sum(dim=-1) * -2.0
             log_prob = log_prob_u - squash_correction
 
         if single:
@@ -100,6 +101,7 @@ class SACLoss:
 
     def critic_loss(self, q1: Tensor, q2: Tensor, target_q: Tensor) -> Tensor:
         t = target_q.reshape(list(q1.shape)) if list(target_q.shape) != list(q1.shape) else target_q
+        t = t.detach()  # the bootstrap target is a constant (a graph here trained the target network too)
         diff1 = q1 - t
         diff2 = q2 - t
         return ((diff1 * diff1).mean() + (diff2 * diff2).mean()) * 0.5

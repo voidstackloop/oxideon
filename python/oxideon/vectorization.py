@@ -40,7 +40,7 @@ from .oxideon import (
 from .sparse import CSRTensor, COOTensor
 
 
-# Standard English Stop Words (scikit-learn / NLTK standard union)
+# Standard English Stop Words
 ENGLISH_STOP_WORDS: frozenset[str] = frozenset({
     "a", "about", "above", "across", "after", "afterwards", "again", "against", "all",
     "almost", "alone", "along", "already", "also", "although", "always", "am", "among",
@@ -960,7 +960,8 @@ class ContextualPoolingVectorizer:
             mask_np = attention_mask.to_numpy() if hasattr(attention_mask, "to_numpy") else np.asarray(attention_mask)
             if mask_np.ndim == 2:
                 mask_np = mask_np[:, :, None]
-            mask_t = _from_numpy(np.ascontiguousarray(mask_np, dtype=np.float32))
+            mask_t = _from_numpy(np.ascontiguousarray(mask_np, dtype=np.float64))
+        mask_t = mask_t.to(hidden_states.dtype)  # float32 masks broke float64 hidden states
 
         if self.pooling == "cls":
             pooled = hidden_states.narrow(1, 0, 1).squeeze(1)

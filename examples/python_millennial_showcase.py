@@ -23,8 +23,8 @@ def main():
 
     # 2. Multi-DType Tensors & Zero-Copy Strided Views
     print("\n[2] Multi-DType Tensors & Zero-Copy Strided Views:")
-    ox.manual_seed(1000)
-    base = ox.Tensor.arange(0.0, 24.0, 1.0).reshape([2, 3, 4])
+    ox.seed_everything(1000)
+    base = ox.NdArray.arange(0.0, 24.0, 1.0).reshape([2, 3, 4])
     view = base.transpose(0, 2)
     print(f"    base shape={base.shape}, view shape={view.shape}, "
           f"shares_storage={view.shares_storage(base)}")
@@ -35,7 +35,7 @@ def main():
 
     # 3. Higher-Order Autograd (1st, 2nd, 3rd derivatives of x^4 at x=3)
     print("\n[3] Higher-Order Autograd (y = x^4 at x = 3.0):")
-    x = ox.Tensor.from_slice([3.0], [1], requires_grad=True)
+    x = ox.NdArray.from_slice([3.0], [1], requires_grad=True)
     y = x.powf(4.0)
     dy = ox.grad([y], [x], create_graph=True)[0]
     d2y = ox.grad([dy], [x], create_graph=True)[0]

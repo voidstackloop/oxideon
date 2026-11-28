@@ -119,14 +119,16 @@ def test_feature_4_privacy():
     # DP-SGD optimizer
     model = ox.nn.Sequential(ox.nn.Linear(4, 2))
     base_opt = ox.optim.Adam(model.parameters(), lr=0.01)
-    dp_opt = privacy.DP_SGD(base_opt, noise_multiplier=0.1, max_grad_norm=1.0)
+    dp_opt = privacy.DP_SGD(base_opt, noise_multiplier=0.1, max_grad_norm=1.0, sample_rate=0.01)
 
     x = ox.randn([2, 4])
     y = ox.from_numpy(np.array([0, 1], dtype=np.int64))
-    dp_opt.zero_grad()
-    loss = ox.cross_entropy(model(x), y)
-    loss.backward()
+    for i in range(2):
+        dp_opt.zero_grad()
+        ox.cross_entropy(model(x[i:i + 1]), y[i:i + 1]).backward()
+        dp_opt.accumulate()
     dp_opt.step()
+    assert dp_opt.steps == 1 and dp_opt.epsilon(1e-5) > 0.0
 
 
 def test_feature_5_genetic():

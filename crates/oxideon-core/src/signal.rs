@@ -1,4 +1,4 @@
-//! Signal-processing helpers from `torch.fft` and `torch.signal`: window functions ([`hann_window`], [`hamming_window`],
+//! Signal-processing helpers from `fft` and `signal`: window functions ([`hann_window`], [`hamming_window`],
 //! [`blackman_window`], [`bartlett_window`], [`kaiser_window`]), frequency grids ([`fftfreq`], [`rfftfreq`]),
 //! [`fftshift`] / [`ifftshift`], N-dimensional FFTs with normalization modes on [`Complex`], a full-featured
 //! [`stft`] / [`istft`] pair (centering, custom window, normalization, one-sided spectra) and the discrete cosine
@@ -9,7 +9,7 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::normalize_axis;
 use crate::tensor::Tensor;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 fn window_from(n: usize, periodic: bool, dtype: DType, f: impl Fn(f64) -> f64) -> Result<Tensor> {
     if n == 0 {
@@ -19,11 +19,13 @@ fn window_from(n: usize, periodic: bool, dtype: DType, f: impl Fn(f64) -> f64) -
         return Tensor::ones(&[1], dtype, &crate::backend::Device::Cpu);
     }
     let denom = if periodic { n as f64 } else { (n - 1) as f64 };
-    let v: Vec<f64> = (0..n).map(|i| f(i as f64 / denom)).collect();
+    crate::limits::check_elements("window length", &[n])?;
+    let mut v: Vec<f64> = crate::layout::try_with_capacity(n)?;
+    v.extend((0..n).map(|i| f(i as f64 / denom)));
     Tensor::from_slice(&v, &[n])?.to_dtype(dtype)
 }
 
-/// Hann window `0.5 (1 - cos(2 pi k / N))` (`periodic` = DFT-even, the default of `torch.hann_window`).
+/// Hann window `0.5 (1 - cos(2 pi k / N))` (`periodic` = DFT-even, the default of `hann_window`).
 pub fn hann_window(n: usize, periodic: bool, dtype: DType) -> Result<Tensor> {
     window_from(n, periodic, dtype, |x| 0.5 - 0.5 * (TAU * x).cos())
 }
@@ -36,6 +38,68 @@ pub fn hamming_window(n: usize, periodic: bool, dtype: DType) -> Result<Tensor> 
 /// Blackman window `0.42 - 0.5 cos(2 pi k / N) + 0.08 cos(4 pi k / N)`.
 pub fn blackman_window(n: usize, periodic: bool, dtype: DType) -> Result<Tensor> {
     window_from(n, periodic, dtype, |x| 0.42 - 0.5 * (TAU * x).cos() + 0.08 * (2.0 * TAU * x).cos())
+}
+
+/// General cosine-sum window `sum_k (-1)^k a_k cos(2 pi k x)`; `coeffs = [a_0, a_1, ...]`.
+pub fn cosine_sum_window(n: usize, coeffs: &[f64], periodic: bool, dtype: DType) -> Result<Tensor> {
+    if coeffs.is_empty() {
+        return Err(crate::error::Error::Msg("cosine_sum_window: needs at least one coefficient".into()));
+    }
+    let c = coeffs.to_vec();
+    window_from(n, periodic, dtype, move |x| {
+        c.iter().enumerate().map(|(k, &a)| if k % 2 == 0 { a } else { -a } * (TAU * k as f64 * x).cos()).sum()
+    })
+}
+
+/// Hamming-family window `alpha - (1 - alpha) cos(2 pi x)` (0.5 = Hann, 0.54 = Hamming).
+pub fn generalized_hamming_window(n: usize, alpha: f64, periodic: bool, dtype: DType) -> Result<Tensor> {
+    cosine_sum_window(n, &[alpha, 1.0 - alpha], periodic, dtype)
+}
+
+/// 4-term Nuttall window (minimum side-lobe coefficients, -98 dB).
+pub fn nuttall_window(n: usize, periodic: bool, dtype: DType) -> Result<Tensor> {
+    cosine_sum_window(n, &[0.3635819, 0.4891775, 0.1365995, 0.0106411], periodic, dtype)
+}
+
+/// 4-term Blackman-Harris window (-92 dB side lobes).
+pub fn blackman_harris_window(n: usize, periodic: bool, dtype: DType) -> Result<Tensor> {
+    cosine_sum_window(n, &[0.35875, 0.48829, 0.14128, 0.01168], periodic, dtype)
+}
+
+/// 5-term flat-top window (amplitude-accurate spectra).
+pub fn flat_top_window(n: usize, periodic: bool, dtype: DType) -> Result<Tensor> {
+    cosine_sum_window(n, &[0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368], periodic, dtype)
+}
+
+/// Sine window `sin(pi x)` (the square root of a Hann window).
+pub fn sine_window(n: usize, periodic: bool, dtype: DType) -> Result<Tensor> {
+    window_from(n, periodic, dtype, |x| (PI * x).sin())
+}
+
+/// Vorbis power-complementary window `sin(pi/2 * sin^2(pi (n + 1/2) / N))`, `n = 0..N` (its squares and those of
+/// the copy shifted by `N/2` sum to 1, so it suits overlap-add with 50% overlap).
+pub fn vorbis_window(n: usize, dtype: DType) -> Result<Tensor> {
+    crate::limits::check_elements("window length", &[n])?;
+    let mut v: Vec<f64> = crate::layout::try_with_capacity(n)?;
+    v.extend((0..n).map(|i| (FRAC_PI_2 * (PI * (i as f64 + 0.5) / n as f64).sin().powi(2)).sin()));
+    Tensor::from_slice(&v, &[n])?.to_dtype(dtype)
+}
+
+/// Tukey (tapered cosine) window: flat top with cosine tapers covering the fraction `alpha` of the length
+/// (0 = rectangular, 1 = Hann).
+pub fn tukey_window(n: usize, alpha: f64, periodic: bool, dtype: DType) -> Result<Tensor> {
+    let a = alpha.clamp(0.0, 1.0);
+    window_from(n, periodic, dtype, move |x| {
+        if a == 0.0 {
+            1.0
+        } else if x < a / 2.0 {
+            0.5 * (1.0 - (TAU * x / a).cos())
+        } else if x > 1.0 - a / 2.0 {
+            0.5 * (1.0 - (TAU * (1.0 - x) / a).cos())
+        } else {
+            1.0
+        }
+    })
 }
 
 /// Triangular (Bartlett) window.
@@ -60,7 +124,7 @@ pub fn kaiser_window(n: usize, periodic: bool, beta: f64, dtype: DType) -> Resul
     num.div(&den)?.to_dtype(dtype)
 }
 
-/// Sample frequencies of an `n`-point FFT with sample spacing `d` (`torch.fft.fftfreq`).
+/// Sample frequencies of an `n`-point FFT with sample spacing `d`.
 pub fn fftfreq(n: usize, d: f64, dtype: DType) -> Result<Tensor> {
     let v: Vec<f64> = (0..n)
         .map(|i| {
@@ -71,7 +135,7 @@ pub fn fftfreq(n: usize, d: f64, dtype: DType) -> Result<Tensor> {
     Tensor::from_slice(&v, &[n])?.to_dtype(dtype)
 }
 
-/// Frequencies of the non-negative half of a real signal's spectrum (`torch.fft.rfftfreq`).
+/// Frequencies of the non-negative half of a real signal's spectrum.
 pub fn rfftfreq(n: usize, d: f64, dtype: DType) -> Result<Tensor> {
     let v: Vec<f64> = (0..=n / 2).map(|i| i as f64 / (n as f64 * d)).collect();
     let len = v.len();
@@ -91,7 +155,7 @@ fn shift_dims(x: &Tensor, dims: &[isize], inverse: bool) -> Result<Tensor> {
     Ok(out)
 }
 
-/// Moves the zero-frequency component to the centre (`torch.fft.fftshift`); `dims` empty = all dimensions.
+/// Moves the zero-frequency component to the centre; `dims` empty = all dimensions.
 pub fn fftshift(x: &Tensor, dims: &[isize]) -> Result<Tensor> {
     shift_dims(x, dims, false)
 }
@@ -101,7 +165,7 @@ pub fn ifftshift(x: &Tensor, dims: &[isize]) -> Result<Tensor> {
     shift_dims(x, dims, true)
 }
 
-/// Scaling applied to FFT results (`torch.fft`'s `norm` argument).
+/// Scaling applied to FFT results (`fft`'s `norm` argument).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FftNorm {
     /// No scaling forward, `1/n` inverse.
@@ -138,12 +202,12 @@ impl Complex {
         Complex::new(y.re.transpose(ax as isize, -1)?, y.im.transpose(ax as isize, -1)?)
     }
 
-    /// N-dimensional FFT over `dims` (all dimensions when empty), `torch.fft.fftn`.
+    /// N-dimensional FFT over `dims` (all dimensions when empty), `fftn`.
     pub fn fftn(&self, dims: &[isize], norm: FftNorm) -> Result<Complex> {
         self.nd_transform(dims, false, norm)
     }
 
-    /// Inverse of [`fftn`](Self::fftn), `torch.fft.ifftn`.
+    /// Inverse of [`fftn`](Self::fftn), `ifftn`.
     pub fn ifftn(&self, dims: &[isize], norm: FftNorm) -> Result<Complex> {
         self.nd_transform(dims, true, norm)
     }
@@ -239,7 +303,7 @@ impl StftOptions {
 }
 
 /// Short-time Fourier transform of `[L]` or `[B, L]` into a complex spectrogram `[B, freq, frames]` (or
-/// `[freq, frames]` for an unbatched signal), like `torch.stft(..., return_complex=True)`.
+/// `[freq, frames]` for an unbatched signal), like `stft(..., return_complex=True)`.
 pub fn stft(x: &Tensor, o: &StftOptions) -> Result<Complex> {
     let unbatched = x.ndim() == 1;
     let x = if unbatched { x.unsqueeze(0)? } else if x.ndim() == 2 { x.clone() } else { return Err(Error::Msg("stft: expects [L] or [B, L]".into())) };
@@ -277,7 +341,7 @@ pub fn stft(x: &Tensor, o: &StftOptions) -> Result<Complex> {
     }
 }
 
-/// Inverse short-time Fourier transform by windowed overlap-add (`torch.istft`). `length` trims or pads the output.
+/// Inverse short-time Fourier transform by windowed overlap-add. `length` trims or pads the output.
 pub fn istft(spec: &Complex, o: &StftOptions, length: Option<usize>) -> Result<Tensor> {
     let unbatched = spec.re.ndim() == 2;
     let spec = if unbatched { Complex::new(spec.re.unsqueeze(0)?, spec.im.unsqueeze(0)?)? } else { spec.clone() };
@@ -369,8 +433,71 @@ pub fn griffin_lim(mag: &Tensor, o: &StftOptions, n_iter: usize, momentum: f64, 
     if unbatched { out.squeeze_axis(0) } else { Ok(out) }
 }
 
+/// Dynamic-time-warping distance between two row-major sequences `a` (`n × dim`) and `b` (`m × dim`) with
+/// Euclidean local cost and steps (1,0), (0,1), (1,1). `radius` is a Sakoe-Chiba band, widened to `|n - m|` so a
+/// path always exists; `None` is the unconstrained DTW. O(n · band) time, O(m) memory.
+pub fn dtw_distance(a: &[f64], b: &[f64], dim: usize, radius: Option<usize>) -> Result<f64> {
+    if dim == 0 || a.len() % dim != 0 || b.len() % dim != 0 {
+        return Err(Error::Msg(format!(
+            "dtw_distance: sequence lengths {} and {} must be multiples of dim = {dim} > 0",
+            a.len(),
+            b.len()
+        )));
+    }
+    let (n, m) = (a.len() / dim, b.len() / dim);
+    if n == 0 || m == 0 {
+        return Err(Error::Msg("dtw_distance: sequences must be non-empty".into()));
+    }
+    let band = radius.map_or(n.max(m), |r| r.max(n.abs_diff(m)));
+    let mut prev = vec![f64::INFINITY; m + 1];
+    let mut curr = vec![f64::INFINITY; m + 1];
+    prev[0] = 0.0;
+    for i in 1..=n {
+        curr.fill(f64::INFINITY);
+        let ai = &a[(i - 1) * dim..i * dim];
+        let lo = i.saturating_sub(band).max(1);
+        let hi = (i + band).min(m);
+        for j in lo..=hi {
+            let bj = &b[(j - 1) * dim..j * dim];
+            let cost = ai.iter().zip(bj).map(|(x, y)| (x - y) * (x - y)).sum::<f64>().sqrt();
+            curr[j] = cost + prev[j].min(curr[j - 1]).min(prev[j - 1]);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    Ok(prev[m])
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dtw_distance_known_values() {
+        // b repeats a's middle sample: the warp absorbs it, so the distance is 0
+        assert_eq!(super::dtw_distance(&[1.0, 2.0, 3.0], &[1.0, 2.0, 2.0, 3.0], 1, None).unwrap(), 0.0);
+        // |0-1| + |0-1| ... hand-checked 1-D case
+        assert_eq!(super::dtw_distance(&[0.0, 0.0], &[1.0], 1, None).unwrap(), 2.0);
+        // 2-D Euclidean cost of a single pair
+        assert_eq!(super::dtw_distance(&[0.0, 0.0], &[3.0, 4.0], 2, Some(0)).unwrap(), 5.0);
+        assert!(super::dtw_distance(&[1.0], &[], 1, None).is_err());
+        assert!(super::dtw_distance(&[1.0, 2.0, 3.0], &[1.0, 2.0], 2, None).is_err());
+    }
+
+    #[test]
+    fn cosine_sum_family() {
+        let h = hann_window(16, true, DType::F64).unwrap().to_vec::<f64>().unwrap();
+        let g = generalized_hamming_window(16, 0.5, true, DType::F64).unwrap().to_vec::<f64>().unwrap();
+        assert!(h.iter().zip(&g).all(|(a, b)| (a - b).abs() < 1e-12));
+        let n = nuttall_window(9, false, DType::F64).unwrap().to_vec::<f64>().unwrap();
+        assert!((n[0] - 0.0003628).abs() < 1e-7 && (n[4] - 1.0).abs() < 1e-6 && (n[0] - n[8]).abs() < 1e-12);
+        let s = sine_window(5, false, DType::F64).unwrap().to_vec::<f64>().unwrap();
+        assert!((s[2] - 1.0).abs() < 1e-12 && s[0].abs() < 1e-12);
+        let t0 = tukey_window(8, 0.0, false, DType::F64).unwrap().to_vec::<f64>().unwrap();
+        assert!(t0.iter().all(|&v| v == 1.0));
+        let t1 = tukey_window(9, 1.0, false, DType::F64).unwrap().to_vec::<f64>().unwrap();
+        let hs = hann_window(9, false, DType::F64).unwrap().to_vec::<f64>().unwrap();
+        assert!(t1.iter().zip(&hs).all(|(a, b)| (a - b).abs() < 1e-12));
+        assert!(cosine_sum_window(4, &[], true, DType::F64).is_err());
+    }
+
     use super::*;
 
     fn v(t: &Tensor) -> Vec<f64> {

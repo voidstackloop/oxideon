@@ -51,7 +51,7 @@ import oxideon as ox
 import numpy as np
 
 # Create tensors from Python lists, NumPy arrays, or factory functions
-x = ox.Tensor.arange(0.0, 24.0, 1.0).reshape([2, 3, 4])
+x = ox.NdArray.arange(0.0, 24.0, 1.0).reshape([2, 3, 4])
 print("Original Tensor shape:", x.shape)  # [2, 3, 4]
 
 # Zero-copy transposition and permutations
@@ -66,7 +66,7 @@ print("Sub-view shape:", sub_view.shape)
 
 # Convert seamlessly to/from NumPy without data corruption
 np_arr = x.to_numpy()
-reconstructed = ox.Tensor.from_numpy(np_arr)
+reconstructed = ox.NdArray.from_numpy(np_arr)
 assert np.allclose(x.to_numpy(), reconstructed.to_numpy())
 ```
 
@@ -80,7 +80,7 @@ Oxideon provides a fully functional autograd engine with higher-order differenti
 import oxideon as ox
 
 # Create leaf tensor tracking gradients
-x = ox.Tensor.from_slice([3.0], [1], requires_grad=True)
+x = ox.NdArray.from_slice([3.0], [1], requires_grad=True)
 
 # Define scalar function: y = x^4
 y = x.powf(4.0)
@@ -106,11 +106,11 @@ Oxideon provides modular neural network layers and state-of-the-art optimizers:
 
 ```python
 import oxideon as ox
-from oxideon.nn import Sequential, Linear, GELU, LayerNorm
+from oxideon.nn import Series, Linear, GELU, LayerNorm
 from oxideon.optim import AdamW
 
 # Construct a multi-layer perceptron (MLP)
-model = Sequential(
+model = Series(
     Linear(in_features=16, out_features=64),
     GELU(),
     LayerNorm(normalized_shape=64),
@@ -121,8 +121,8 @@ model = Sequential(
 optimizer = AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
 
 # Training step
-inputs = ox.Tensor.randn([32, 16])
-targets = ox.Tensor.randn([32, 4])
+inputs = ox.NdArray.randn([32, 16])
+targets = ox.NdArray.randn([32, 4])
 
 # Forward pass
 predictions = model.forward(inputs)
@@ -192,9 +192,9 @@ v = np.random.randn(batch_size, num_heads, seq_len, head_dim).astype(np.float32)
 
 # Exact tiled forward pass with causal autoregressive masking
 output = ox.flash_attention_forward(
-    ox.Tensor.from_numpy(q),
-    ox.Tensor.from_numpy(k),
-    ox.Tensor.from_numpy(v),
+    ox.NdArray.from_numpy(q),
+    ox.NdArray.from_numpy(k),
+    ox.NdArray.from_numpy(v),
     causal=True,
     block_size_r=64,
     block_size_c=64,
@@ -225,8 +225,8 @@ cache = ox.PagedKVCache(
 num_tokens = 24
 block_table = cache.allocate(num_tokens=num_tokens)
 for i in range(num_tokens):
-    k_tok = ox.Tensor.randn([8, 64])
-    v_tok = ox.Tensor.randn([8, 64])
+    k_tok = ox.NdArray.randn([8, 64])
+    v_tok = ox.NdArray.randn([8, 64])
     block_table = cache.append(block_table, current_len=i, key=k_tok, value=v_tok)
 
 # Read contiguous sequence tokens (automatically stitches non-contiguous physical blocks)
@@ -287,7 +287,7 @@ import numpy as np
 
 # 1. DoRA: Decomposes magnitude and directional adaptation
 dora = ox.DoRALinear(in_features=256, out_features=256, r=8, lora_alpha=16.0)
-x = ox.Tensor.randn([16, 256])
+x = ox.NdArray.randn([16, 256])
 out_dora = dora.forward(x)
 
 # Merge DoRA adapters directly into base weights for zero-latency inference
@@ -313,10 +313,10 @@ Align foundation models directly with human feedback using modern preference los
 import oxideon as ox
 
 # Log-probabilities of chosen vs rejected completions (policy and reference)
-chosen_logps = ox.Tensor.from_slice([-0.25, -0.15, -0.30, -0.10], [4])
-rejected_logps = ox.Tensor.from_slice([-1.80, -2.10, -1.45, -2.50], [4])
-ref_chosen_logps = ox.Tensor.from_slice([-0.50, -0.80, -0.60, -1.00], [4])
-ref_rejected_logps = ox.Tensor.from_slice([-1.20, -1.00, -1.60, -0.90], [4])
+chosen_logps = ox.NdArray.from_slice([-0.25, -0.15, -0.30, -0.10], [4])
+rejected_logps = ox.NdArray.from_slice([-1.80, -2.10, -1.45, -2.50], [4])
+ref_chosen_logps = ox.NdArray.from_slice([-0.50, -0.80, -0.60, -1.00], [4])
+ref_rejected_logps = ox.NdArray.from_slice([-1.20, -1.00, -1.60, -0.90], [4])
 
 # 1. Direct Preference Optimization (DPO)
 dpo = ox.DPOLoss(beta=0.1)
@@ -328,13 +328,13 @@ print("DPO Loss:", loss_dpo.item())
 
 # 2. Odds Ratio Preference Optimization (ORPO)
 orpo = ox.ORPOLoss(lambda_coeff=0.1)
-sft_loss = ox.Tensor.from_slice([0.45], [1])
+sft_loss = ox.NdArray.from_slice([0.45], [1])
 loss_orpo, metrics_orpo = orpo(chosen_logps, rejected_logps, sft_loss=sft_loss)
 print("ORPO Loss:", loss_orpo.item())
 
 # 3. Kahneman-Tversky Optimization (KTO) for unpaired binary feedback
 kto = ox.KTOLoss(beta=0.1)
-labels = ox.Tensor.from_slice([1.0, 0.0, 1.0, 0.0], [4])  # 1 = desirable, 0 = undesirable
+labels = ox.NdArray.from_slice([1.0, 0.0, 1.0, 0.0], [4])  # 1 = desirable, 0 = undesirable
 loss_kto, metrics_kto = kto(chosen_logps, ref_chosen_logps, labels)
 print("KTO Loss:", loss_kto.item())
 ```
@@ -352,7 +352,7 @@ from oxideon.cloud import aws, gcp
 # AWS S3: stream a checkpoint straight to object storage (no local temp files).
 # Uses real AWS credentials when configured, otherwise a local mock store.
 s3 = aws.S3Client()
-ox.save_file({"weight": ox.Tensor.randn([8, 8])}, "s3://my-ml-models/checkpoints/demo.ox")
+ox.save_file({"weight": ox.NdArray.randn([8, 8])}, "s3://my-ml-models/checkpoints/demo.ox")
 print("checkpoint on S3:", s3.exists("s3://my-ml-models/checkpoints/demo.ox"))
 
 # Google Cloud Storage (GCS) exposes the same client API
@@ -381,18 +381,18 @@ vit = ox.VisionTransformer(
     num_heads=8
 )
 images = np.random.randn(8, 3, 32, 32).astype(np.float32)
-logits = vit.forward(ox.Tensor.from_numpy(images))
+logits = vit.forward(ox.NdArray.from_numpy(images))
 print("ViT classification logits shape:", logits.shape)  # (8, 10)
 
 # 2. Causal Structure Discovery via NOTEARS
 # Learns DAG adjacency matrix W from continuous data X
 data = np.random.randn(200, 10)  # 200 samples, 10 variables
-adj_dag = ox.notears_linear(ox.Tensor.from_numpy(data), lambda1=0.1, max_iter=50)
+adj_dag = ox.notears_linear(ox.NdArray.from_numpy(data), lambda1=0.1, max_iter=50)
 print(f"Discovered DAG edges count: {np.count_nonzero(adj_dag.to_numpy())}")
 
 # 3. Graph Topological Similarity with Weisfeiler-Lehman Subtree Kernel
-adj_1 = ox.Tensor.from_numpy(np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]], dtype=np.float32))
-adj_2 = ox.Tensor.from_numpy(np.array([[0, 1, 1], [1, 0, 0], [1, 0, 0]], dtype=np.float32))
+adj_1 = ox.NdArray.from_numpy(np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]], dtype=np.float32))
+adj_2 = ox.NdArray.from_numpy(np.array([[0, 1, 1], [1, 0, 0], [1, 0, 0]], dtype=np.float32))
 gram = ox.weisfeiler_lehman_kernel([adj_1, adj_2], num_iterations=3)
 print(f"Weisfeiler-Lehman Graph Similarity: {gram[0, 1].item():.4f}")
 ```

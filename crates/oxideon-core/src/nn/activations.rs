@@ -15,7 +15,7 @@ use crate::tensor::{Tensor, no_grad};
 // ---------------------------------------------------------------------------
 
 impl Tensor {
-    /// Softplus activation with scaling parameter $\beta$: $\frac{1}{\beta} \ln(1 + \exp(\beta x))$ (`torch.nn.functional.softplus`).
+    /// Softplus activation with scaling parameter $\beta$: $\frac{1}{\beta} \ln(1 + \exp(\beta x))$.
     pub fn softplus_beta(&self, beta: f64) -> Result<Tensor> {
         if (beta - 1.0).abs() < 1e-7 {
             self.softplus()
@@ -41,7 +41,7 @@ impl Tensor {
         self.mul(&self.hardsigmoid()?)
     }
 
-    /// Softsign activation $\frac{x}{1 + |x|}$ (`torch.nn.functional.softsign`).
+    /// Softsign activation $\frac{x}{1 + |x|}$.
     pub fn softsign(&self) -> Result<Tensor> {
         self.div(&self.abs()?.add_scalar(1.0)?)
     }
@@ -61,7 +61,7 @@ impl Tensor {
             return Err(crate::error::Error::Msg("celu: alpha must be a nonzero number".into()));
         }
         if alpha > 0.0 {
-            // celu(x) = alpha * elu(x / alpha, 1): same value, and the gradient at exactly 0 is 1 as in PyTorch
+            // celu(x) = alpha * elu(x / alpha, 1): same value, and the gradient at exactly 0 is 1
             return self.div_scalar(alpha)?.elu(1.0)?.mul_scalar(alpha);
         }
         // negative alpha: the identity above does not hold, use the definition
@@ -69,17 +69,17 @@ impl Tensor {
         self.relu()?.add(&neg_part)
     }
 
-    /// ReLU6 activation $\min(\max(x, 0), 6)$ (`torch.nn.ReLU6`).
+    /// ReLU6 activation $\min(\max(x, 0), 6)$.
     pub fn relu6(&self) -> Result<Tensor> {
         self.clamp_open(0.0, 6.0)
     }
 
-    /// Hardtanh activation $\max(\min(x, \text{max\_val}), \text{min\_val})$ (`torch.nn.Hardtanh`).
+    /// Hardtanh activation $\max(\min(x, \text{max\_val}), \text{min\_val})$.
     pub fn hardtanh(&self, min_val: f64, max_val: f64) -> Result<Tensor> {
         self.clamp_open(min_val, max_val)
     }
 
-    /// LogSigmoid activation $\ln(\sigma(x)) = -\operatorname{softplus}(-x)$ (`torch.nn.LogSigmoid`).
+    /// LogSigmoid activation $\ln(\sigma(x)) = -\operatorname{softplus}(-x)$.
     pub fn log_sigmoid(&self) -> Result<Tensor> {
         self.neg()?.softplus()?.neg()
     }
@@ -262,7 +262,7 @@ impl Module for Hardshrink {
     }
 }
 
-/// Parametric ReLU (`torch.nn.PReLU`): $\max(0, x) + a \cdot \min(0, x)$ with learnable slope `weight`.
+/// Parametric ReLU: $\max(0, x) + a \cdot \min(0, x)$ with learnable slope `weight`.
 pub struct PReLU {
     pub weight: Tensor,
 }
@@ -304,7 +304,7 @@ impl Module for PReLU {
     }
 }
 
-/// Gated Linear Unit (`torch.nn.GLU`): splits `axis` in half `(a, b)` and computes $a \odot \sigma(b)$.
+/// Gated Linear Unit: splits `axis` in half `(a, b)` and computes $a \odot \sigma(b)$.
 pub struct GLU {
     pub axis: isize,
 }
@@ -339,7 +339,7 @@ impl Module for GLU {
 // 2. Spatial & Stochastic-Depth Regularizers (`Dropout2d`, `AlphaDropout`, `DropPath`)
 // ---------------------------------------------------------------------------
 
-/// Spatial 2D channel-wise dropout (`torch.nn.Dropout2d`): drops entire `[N, C, H, W]` feature map
+/// Spatial 2D channel-wise dropout: drops entire `[N, C, H, W]` feature map
 /// channels with probability `p` during training and scales surviving channels by $1 / (1 - p)$.
 pub struct Dropout2d {
     pub p: f64,
@@ -349,7 +349,7 @@ pub struct Dropout2d {
 impl Dropout2d {
     pub fn new(p: f64) -> Self {
         Self {
-            // Clamp into [0, 1] (torch parity: p == 1.0 zeroes everything).
+            // Clamp into [0, 1] (reference behaviour: p == 1.0 zeroes everything).
             p: p.clamp(0.0, 1.0),
             training: AtomicBool::new(true),
         }
@@ -392,7 +392,7 @@ impl Module for Dropout2d {
     }
 }
 
-/// Self-Normalizing Alpha Dropout (`torch.nn.AlphaDropout`, Klambauer et al. 2017):
+/// Self-Normalizing Alpha Dropout (`AlphaDropout`, Klambauer et al. 2017):
 /// Maintains zero mean and unit variance in `SELU` networks by setting dropped activations
 /// to the negative saturation value $\alpha' = -\lambda \alpha \approx -1.7581$ and applying
 /// an affine transformation $a x + b$.
@@ -404,7 +404,7 @@ pub struct AlphaDropout {
 impl AlphaDropout {
     pub fn new(p: f64) -> Self {
         Self {
-            // Clamp into [0, 1] (torch parity: p == 1.0 zeroes everything).
+            // Clamp into [0, 1] (reference behaviour: p == 1.0 zeroes everything).
             p: p.clamp(0.0, 1.0),
             training: AtomicBool::new(true),
         }
@@ -416,8 +416,8 @@ impl Module for AlphaDropout {
         if !self.training.load(Ordering::Relaxed) || self.p <= 0.0 {
             return Ok(input.clone());
         }
-        // Torch parity: at p == 1 the affine normalization degenerates, and
-        // torch returns zeros rather than NaN.
+        // reference behaviour: at p == 1 the affine normalization degenerates, and
+        // the reference library returns zeros rather than NaN.
         if self.p >= 1.0 {
             return input.mul_scalar(0.0);
         }
@@ -504,7 +504,7 @@ impl Module for DropPath {
 //    (`WeightNormLinear`, `SpectralNormLinear`)
 // ---------------------------------------------------------------------------
 
-/// Bilinear transformation (`torch.nn.Bilinear`):
+/// Bilinear transformation:
 /// Computes $y_k = x_1^T W_k x_2 + b_k$ for inputs `x1: [..., in1]` and `x2: [..., in2]`.
 pub struct Bilinear {
     pub weight: Tensor, // [out_features, in1_features, in2_features]
@@ -553,7 +553,7 @@ impl Bilinear {
                 self.in1_features, self.in2_features
             )));
         }
-        // Broadcast the leading batch dims (torch allows [..., in] inputs),
+        // Broadcast the leading batch dims (the reference library allows [..., in] inputs),
         // then flatten to one row per batch element.
         let batch = crate::layout::broadcast_shapes(
             "Bilinear::forward_pair",
@@ -664,7 +664,7 @@ impl Module for CosineLinear {
     }
 }
 
-/// **Weight Normalization Linear Layer** (`torch.nn.utils.weight_norm`, Salimans & Kingma, NeurIPS 2016):
+/// **Weight Normalization Linear Layer** (`weight_norm`, Salimans & Kingma, NeurIPS 2016):
 /// Reparameterizes each row of weight matrix $W$ into a learnable direction vector $v$ and scalar
 /// magnitude $g$:
 /// $$W = g \cdot \frac{v}{\|v\|_2}$$
@@ -725,7 +725,7 @@ impl Module for WeightNormLinear {
     }
 }
 
-/// **Spectral Normalization Linear Layer** (`torch.nn.utils.spectral_norm`, Miyato et al., ICLR 2018):
+/// **Spectral Normalization Linear Layer** (`spectral_norm`, Miyato et al., ICLR 2018):
 /// Constrains the Lipschitz constant of the linear layer to $1$ by dividing $W$ by its largest
 /// singular value $\sigma(W) = u^T W v$, updated via `n_power_iterations` of power iteration.
 pub struct SpectralNormLinear {

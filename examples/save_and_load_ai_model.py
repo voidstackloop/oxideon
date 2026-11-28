@@ -2,7 +2,7 @@
 """Example: Saving an AI Model to File with `save_file` and Running the Loaded Model.
 
 This showcase demonstrates:
-1. Creating and training an AI classification neural network (`ox.nn.Module`).
+1. Creating and training an AI classification neural network (`ox.nn.Unit`).
 2. Saving weights and architecture metadata to disk using `ox.save_file()`.
 3. Inspecting metadata header with `ox.load_file_metadata()`.
 4. Initializing a brand-new, untrained model instance and loading the weights using `.load_file()`.
@@ -17,7 +17,7 @@ import oxideon as ox
 import oxideon.nn as nn
 
 
-class VisionFeatureNet(nn.Module):
+class VisionFeatureNet(nn.Unit):
     """Multi-layer perception neural network for image feature classification."""
 
     def __init__(self, in_features: int = 16, hidden_dim: int = 32, num_classes: int = 4):
@@ -27,7 +27,7 @@ class VisionFeatureNet(nn.Module):
         self.fc2 = nn.Linear(hidden_dim, hidden_dim)
         self.classifier = nn.Linear(hidden_dim, num_classes)
 
-    def forward(self, x: ox.Tensor) -> ox.Tensor:
+    def forward(self, x: ox.NdArray) -> ox.NdArray:
         # Layer 1: Linear + LayerNorm + ReLU
         h = self.fc1(x)
         h = self.norm(h).relu()
@@ -43,7 +43,7 @@ def main():
     print("=" * 70)
 
     # Set deterministic seed
-    ox.manual_seed(42)
+    ox.seed_everything(42)
 
     # 1. Create model and generate synthetic data
     print("\n1. Instantiating AI model (VisionFeatureNet)...")
@@ -55,7 +55,7 @@ def main():
 
     # Generate synthetic training batch: 64 samples
     x_train = ox.randn([64, in_dim])
-    y_train = ox.zeros([64])  # Class 0 target
+    y_train = ox.zeros([64]).long()  # Class 0 target (integer class indices)
     test_sample = ox.randn([4, in_dim])
 
     # 2. Train the model

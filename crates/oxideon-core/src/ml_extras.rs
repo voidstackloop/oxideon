@@ -86,16 +86,28 @@ impl AdaBoost {
 // ------------------------------------------------------------------ calibration
 
 /// Isotonic (monotone non-decreasing) least-squares fit of `y` ordered by `x`, via pool adjacent violators.
-/// Returns fitted values aligned with the original order of `x`.
+/// Returns fitted values aligned with the original order of `x`; tied `x` values share one fitted value (their `y`
+/// are pooled first, as scikit-learn does), so the fit is a function of `x`.
 pub fn isotonic_regression(x: &[f64], y: &[f64]) -> Result<Vec<f64>> {
     if x.len() != y.len() || x.is_empty() {
         return Err(Error::Msg("isotonic_regression: need matching non-empty inputs".into()));
     }
+    if x.iter().chain(y).any(|v| !v.is_finite()) {
+        return Err(Error::Msg("isotonic_regression: inputs must be finite".into()));
+    }
     let mut order: Vec<usize> = (0..x.len()).collect();
     order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
     let mut blocks: Vec<(f64, f64)> = Vec::new(); // (sum, count)
+    let mut prev_x: Option<f64> = None;
     for &i in &order {
-        blocks.push((y[i], 1.0));
+        match blocks.last_mut() {
+            Some(last) if prev_x == Some(x[i]) => {
+                last.0 += y[i];
+                last.1 += 1.0;
+            }
+            _ => blocks.push((y[i], 1.0)),
+        }
+        prev_x = Some(x[i]);
         while blocks.len() > 1 {
             let (a, b) = (blocks[blocks.len() - 2], blocks[blocks.len() - 1]);
             if a.0 / a.1 <= b.0 / b.1 {
@@ -116,7 +128,9 @@ pub fn isotonic_regression(x: &[f64], y: &[f64]) -> Result<Vec<f64>> {
     Ok(out)
 }
 
-/// Platt scaling: `P(y=1 | s) = sigmoid(a s + b)` fitted to classifier scores by Newton's method.
+/// Platt scaling: `P(y=1 | s) = sigmoid(a s + b)` fitted to classifier scores by Newton's method with backtracking,
+/// on Platt's smoothed targets `(N+ + 1) / (N+ + 2)` and `1 / (N- + 2)` so the optimum stays finite even when the
+/// scores separate the classes perfectly (Platt 1999; Lin, Lin & Weng 2007).
 #[derive(Debug, Clone, Copy)]
 pub struct PlattScaler {
     pub a: f64,
@@ -125,16 +139,31 @@ pub struct PlattScaler {
 
 impl PlattScaler {
     pub fn fit(scores: &[f64], y: &[usize]) -> Result<Self> {
-        if scores.len() != y.len() || scores.is_empty() || !y.contains(&0) || !y.contains(&1) {
+        if scores.len() != y.len() || scores.is_empty() || !y.contains(&0) || !y.contains(&1) || y.iter().any(|&t| t > 1) {
             return Err(Error::Msg("PlattScaler: need scores with 0/1 labels covering both classes".into()));
         }
+        if scores.iter().any(|s| !s.is_finite()) {
+            return Err(Error::Msg("PlattScaler: scores must be finite".into()));
+        }
+        let n_pos = y.iter().filter(|&&t| t == 1).count() as f64;
+        let n_neg = y.len() as f64 - n_pos;
+        let (t_hi, t_lo) = ((n_pos + 1.0) / (n_pos + 2.0), 1.0 / (n_neg + 2.0));
+        let target = |t: usize| if t == 1 { t_hi } else { t_lo };
         let sig = |z: f64| 1.0 / (1.0 + (-z).exp());
+        // cross-entropy with soft targets, written stably: softplus(z) - t z
+        let loss = |a: f64, b: f64| -> f64 {
+            scores.iter().zip(y).map(|(&s, &t)| {
+                let z = a * s + b;
+                z.max(0.0) + (-z.abs()).exp().ln_1p() - target(t) * z
+            }).sum()
+        };
         let (mut a, mut b) = (0.0, 0.0);
+        let mut cur = loss(a, b);
         for _ in 0..100 {
             let (mut ga, mut gb, mut haa, mut hab, mut hbb) = (0.0, 0.0, 1e-9, 0.0, 1e-9);
             for (&s, &t) in scores.iter().zip(y) {
                 let p = sig(a * s + b);
-                let e = p - t as f64;
+                let e = p - target(t);
                 let w = p * (1.0 - p);
                 ga += e * s;
                 gb += e;
@@ -147,9 +176,14 @@ impl PlattScaler {
                 break;
             }
             let (da, db) = ((hbb * ga - hab * gb) / det, (haa * gb - hab * ga) / det);
-            a -= da;
-            b -= db;
-            if da.abs() < 1e-10 && db.abs() < 1e-10 {
+            let mut step = 1.0;
+            while step > 1e-10 && loss(a - step * da, b - step * db) > cur + 1e-12 * cur.abs() {
+                step *= 0.5;
+            }
+            a -= step * da;
+            b -= step * db;
+            cur = loss(a, b);
+            if (step * da).abs() < 1e-10 && (step * db).abs() < 1e-10 {
                 break;
             }
         }
@@ -308,6 +342,14 @@ mod tests {
         // unsorted input keeps its order in the output
         assert_eq!(isotonic_regression(&[3.0, 1.0, 2.0], &[3.0, 1.0, 2.0]).unwrap(), vec![3.0, 1.0, 2.0]);
         assert!(isotonic_regression(&[], &[]).is_err());
+        // tied x share one value: mean of their y, then pooled with the violating neighbour
+        assert_eq!(isotonic_regression(&[1.0, 2.0, 2.0, 3.0], &[1.0, 4.0, 0.0, 3.0]).unwrap(), vec![1.0, 2.0, 2.0, 3.0]);
+        assert!(isotonic_regression(&[1.0, f64::NAN], &[1.0, 2.0]).is_err());
+        // perfectly separated scores: the smoothed targets keep the fit finite
+        let p = PlattScaler::fit(&[-3.0, -2.0, -1.0, 1.0, 2.0, 3.0], &[0, 0, 0, 1, 1, 1]).unwrap();
+        assert!(p.a.is_finite() && p.a > 0.0 && p.b.is_finite());
+        let pr = p.predict_proba(&[-3.0, 3.0]);
+        assert!(pr[0] < 0.25 && pr[1] > 0.75 && pr[1] < 1.0);
         // overconfident scores (separated, but wildly scaled) get calibrated to probabilities near the truth
         let mut rng = Rng::new(5);
         let scores: Vec<f64> = (0..500).map(|_| rng.next_f64() * 20.0 - 10.0).collect();

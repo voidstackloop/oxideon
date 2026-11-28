@@ -14815,7 +14815,7 @@ fn test_frontier_v1440_iwasawa_theory_zp_cyclotomic_tower() -> Result<()> {
     use oxideon::science::iwasawa_theory::IwasawaMainConjectureEngine;
     // Prime p = 37 (first irregular prime: mu = 0, lambda = 1, nu = 0) => e_n = n
     let iw = IwasawaMainConjectureEngine::new(37, 0, 1, 0)?;
-    assert_eq!(iw.class_number_p_valuation(5), 5);
+    assert_eq!(iw.class_number_p_valuation(5).unwrap(), 5);
 
     #[cfg(feature = "python")]
     {
@@ -19177,7 +19177,7 @@ assert abs(gap - 2.0 / 3.0) < 1e-12 and rn > 0.9999
 fn test_frontier_v2590_kane_lubensky_topological_isostatic_mechanics() -> Result<()> {
     use oxideon::physics::kane_lubensky_topological_mechanics::KaneLubenskyIsostaticEngine;
     let kl = KaneLubenskyIsostaticEngine::new(2);
-    assert_eq!(kl.maxwell_calladine_index(100, 200), (0, true));
+    assert_eq!(kl.maxwell_calladine_index(100, 200).unwrap(), (0, true));
     assert_eq!(
         KaneLubenskyIsostaticEngine::dimerized_compatibility_winding(1.0, 2.0),
         1
@@ -19530,7 +19530,7 @@ assert ok and abs(lhs - 1.0) < 1e-12
 fn test_frontier_v2680_drinfeld_lafforgue_shtukas_langlands() -> Result<()> {
     use oxideon::science::drinfeld_shtukas_function_field::DrinfeldShtukaLanglandsEngine;
     let ds = DrinfeldShtukaLanglandsEngine::new(2, 5)?;
-    assert_eq!(ds.shtuka_moduli_dimension(2), (2, 2));
+    assert_eq!(ds.shtuka_moduli_dimension(2).unwrap(), (2, 2));
 
     #[cfg(feature = "python")]
     {

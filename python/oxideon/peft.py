@@ -6,6 +6,7 @@ import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
 from .nn import Module, Parameter, Linear, Dropout
+from ._naming import internal_name as _internal_name
 
 
 class LoRALinear(Module):
@@ -60,8 +61,11 @@ class LoRALinear(Module):
         if r > 0:
             std_a = 1.0 / math.sqrt(r)
             rng = np.random.default_rng(seed) if seed is not None else np.random
-            a_init = rng.normal(0.0, std_a, size=(r, in_features)).astype(np.float32)
-            b_init = np.zeros((out_features, r), dtype=np.float32)
+            # adapters in the base weight's dtype: float32 adapters on a float64 layer made forward() mix dtypes
+            w_dtype = self.weight.to_numpy().dtype if hasattr(self.weight, "to_numpy") else np.float32
+            w_dtype = w_dtype if w_dtype in (np.float32, np.float64) else np.float32
+            a_init = rng.normal(0.0, std_a, size=(r, in_features)).astype(w_dtype)
+            b_init = np.zeros((out_features, r), dtype=w_dtype)
 
             self.lora_A = Parameter(_from_numpy(np.ascontiguousarray(a_init)), requires_grad=True)
             self.lora_B = Parameter(_from_numpy(np.ascontiguousarray(b_init)), requires_grad=True)
@@ -84,16 +88,18 @@ class LoRALinear(Module):
     def merge(self):
         """Merges low-rank weights directly into base weight matrix: W = W + (alpha/r) * B @ A."""
         if not self.merged and self.r > 0:
-            delta_w = (self.lora_B @ self.lora_A) * self.scaling
-            merged_w = self.weight + delta_w
+            from .primitives import no_grad
+            with no_grad():  # the merged weight is a frozen constant, not a node of the adapters' graph
+                merged_w = (self.weight + (self.lora_B @ self.lora_A) * self.scaling).detach()
             self.weight = Parameter(merged_w, requires_grad=False)
             self.merged = True
 
     def unmerge(self):
         """Subtracts merged low-rank adapter weights back from base weights."""
         if self.merged and self.r > 0:
-            delta_w = (self.lora_B @ self.lora_A) * self.scaling
-            unmerged_w = self.weight - delta_w
+            from .primitives import no_grad
+            with no_grad():
+                unmerged_w = (self.weight - (self.lora_B @ self.lora_A) * self.scaling).detach()
             self.weight = Parameter(unmerged_w, requires_grad=False)
             self.merged = False
 
@@ -116,7 +122,7 @@ def apply_lora(
     for name, child in list(modules_dict.items()):
         is_target = target_modules is None or any(t == name or t in name for t in target_modules)
 
-        if is_target and (isinstance(child, Linear) or child.__class__.__name__ == "Linear"):
+        if is_target and (isinstance(child, Linear) or _internal_name(type(child)) == "Linear"):
             in_f = child.weight.shape[1] if len(child.weight.shape) > 1 else child.weight.shape[0]
             out_f = child.weight.shape[0]
             has_b = getattr(child, "bias", None) is not None
@@ -146,6 +152,17 @@ def apply_lora(
                 target_modules=target_modules,
                 seed=seed,
             )
+
+    # freeze everything that is not an adapter (as PEFT does): wrapping only froze the targeted Linears' base
+    # weights, leaving embeddings, norms and untargeted layers trainable
+    named = getattr(model, "named_parameters", None)
+    if callable(named):
+        for pname, p in named():
+            if "lora_A" not in pname and "lora_B" not in pname and getattr(p, "requires_grad", False):
+                if hasattr(p, "requires_grad_"):
+                    p.requires_grad_(False)
+                else:
+                    p.requires_grad = False
 
     for p in model.parameters():
         total_params += p.numel()

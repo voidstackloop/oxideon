@@ -15,6 +15,29 @@ import random
 import numpy as np
 
 
+def _is_better(score: float, best: Optional[float], maximize: bool) -> bool:
+    """NaN scores (diverged runs) never become best and a NaN best is always replaced."""
+    if math.isnan(score):
+        return best is None
+    if best is None or math.isnan(best):
+        return True
+    return score > best if maximize else score < best
+
+
+def _rank_key(score: Optional[float], maximize: bool) -> float:
+    """Sort key putting the best trial first under ``reverse=maximize``; None/NaN always rank last."""
+    if score is None or math.isnan(score):
+        return -math.inf if maximize else math.inf
+    return float(score)
+
+
+def _choice_index(choices: List[Any], value: Any) -> int:
+    for i, c in enumerate(choices):
+        if c is value or c == value:
+            return i
+    return -1
+
+
 class SearchSpace:
     """Defines tunable hyperparameter distributions."""
 
@@ -135,15 +158,7 @@ class RandomSearch:
             trial.status = "COMPLETED"
             self.trials.append(trial)
 
-            is_better = False
-            if self.best_score is None:
-                is_better = True
-            elif self.maximize and score > self.best_score:
-                is_better = True
-            elif not self.maximize and score < self.best_score:
-                is_better = True
-
-            if is_better:
+            if _is_better(score, self.best_score, self.maximize):
                 self.best_score = score
                 self.best_params = params
                 self.best_trial = trial
@@ -187,15 +202,7 @@ class GridSearch:
             trial.status = "COMPLETED"
             self.trials.append(trial)
 
-            is_better = False
-            if self.best_score is None:
-                is_better = True
-            elif self.maximize and score > self.best_score:
-                is_better = True
-            elif not self.maximize and score < self.best_score:
-                is_better = True
-
-            if is_better:
+            if _is_better(score, self.best_score, self.maximize):
                 self.best_score = score
                 self.best_params = params
                 self.best_trial = trial
@@ -241,7 +248,7 @@ class TPESearch:
 
         sorted_trials = sorted(
             self.trials,
-            key=lambda t: float(t.score) if t.score is not None else -float("inf"),
+            key=lambda t: _rank_key(t.score, self.maximize),
             reverse=self.maximize,
         )
         n_good = max(1, int(math.ceil(self.gamma * len(sorted_trials))))
@@ -263,25 +270,30 @@ class TPESearch:
                 bad_vals = [tr.params[name] for tr in bad_trials]
 
                 if t == "choice":
+                    # counted by index so unhashable choices (e.g. layer-size lists) work
                     choices = spec["choices"]
-                    g_counts = {c: 1.0 for c in choices}
-                    b_counts = {c: 1.0 for c in choices}
+                    g_counts = [1.0] * len(choices)
+                    b_counts = [1.0] * len(choices)
                     for v in good_vals:
-                        g_counts[v] = g_counts.get(v, 1.0) + 1.0
+                        i = _choice_index(choices, v)
+                        if i >= 0:
+                            g_counts[i] += 1.0
                     for v in bad_vals:
-                        b_counts[v] = b_counts.get(v, 1.0) + 1.0
-                    g_tot = sum(g_counts.values())
-                    b_tot = sum(b_counts.values())
+                        i = _choice_index(choices, v)
+                        if i >= 0:
+                            b_counts[i] += 1.0
+                    g_tot = sum(g_counts)
+                    b_tot = sum(b_counts)
                     # Sample proportional to good distribution
                     r = self._rng.uniform(0.0, g_tot)
                     acc = 0.0
-                    chosen = choices[-1]
-                    for c in choices:
-                        acc += g_counts[c]
+                    chosen = len(choices) - 1
+                    for i, w in enumerate(g_counts):
+                        acc += w
                         if r <= acc:
-                            chosen = c
+                            chosen = i
                             break
-                    cand[name] = chosen
+                    cand[name] = choices[chosen]
                     log_l_minus_g += math.log(g_counts[chosen] / g_tot) - math.log(b_counts[chosen] / b_tot)
                 else:
                     low, high = float(spec["low"]), float(spec["high"])
@@ -331,15 +343,7 @@ class TPESearch:
             trial.status = "COMPLETED"
             self.trials.append(trial)
 
-            is_better = False
-            if self.best_score is None:
-                is_better = True
-            elif self.maximize and score > self.best_score:
-                is_better = True
-            elif not self.maximize and score < self.best_score:
-                is_better = True
-
-            if is_better:
+            if _is_better(score, self.best_score, self.maximize):
                 self.best_score = score
                 self.best_params = params
                 self.best_trial = trial

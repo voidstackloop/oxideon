@@ -23,6 +23,8 @@ class CLIPLoss(Module):
 
     def __init__(self, temperature: float = 0.07):
         super().__init__()
+        if not (math.isfinite(float(temperature)) and float(temperature) > 0.0):
+            raise ValueError(f"temperature must be a finite positive number, got {temperature}")
         self.temperature = temperature
 
     def forward(
@@ -40,7 +42,7 @@ class CLIPLoss(Module):
             sim_i2t = img_norm.matmul(txt_norm.transpose(0, 1)) * (1.0 / max(self.temperature, 1e-4))
             sim_t2i = sim_i2t.transpose(0, 1)
             n = image_embeddings.shape[0]
-            eye_mask = _from_numpy(np.eye(n, dtype=np.float32))
+            eye_mask = _from_numpy(np.eye(n)).to(sim_i2t.dtype)  # float32 broke float64 embeddings
             loss_i2t = ((sim_i2t.log_softmax(-1) * eye_mask).sum(-1) * -1.0).mean()
             loss_t2i = ((sim_t2i.log_softmax(-1) * eye_mask).sum(-1) * -1.0).mean()
             return (loss_i2t + loss_t2i) * 0.5
@@ -79,6 +81,9 @@ class CrossAttentionBlock(Module):
         num_heads: int = 4,
     ):
         super().__init__()
+        if num_heads < 1 or hidden_dim < 1 or hidden_dim % num_heads != 0:
+            # hidden_dim // num_heads silently dropped the last hidden_dim % num_heads projection columns
+            raise ValueError(f"hidden_dim ({hidden_dim}) must be a positive multiple of num_heads ({num_heads})")
         self.query_dim = query_dim
         self.context_dim = context_dim
         self.hidden_dim = hidden_dim

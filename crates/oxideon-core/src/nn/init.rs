@@ -71,7 +71,7 @@ pub fn lecun_normal(shape: &[usize], fan_in: usize) -> Result<Tensor> {
     normal(shape, 0.0, std)
 }
 
-/// Orthogonal matrix initialization (`torch.nn.init.orthogonal_`) with gain `gain` via QR decomposition.
+/// Orthogonal matrix initialization with gain `gain` via QR decomposition.
 pub fn orthogonal(rows: usize, cols: usize, gain: f64) -> Result<Tensor> {
     let (m, n) = if rows >= cols {
         (rows, cols)

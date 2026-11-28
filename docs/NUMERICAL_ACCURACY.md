@@ -1,8 +1,8 @@
-# Numerical accuracy: oxideon vs PyTorch (float32, CPU)
+# Numerical accuracy: oxideon vs a reference implementation (float32, CPU)
 
-How far are float32 results from the true answer, and how does that compare with PyTorch's CPU kernels?
-Everything here is measured, not claimed: `benchmarks/accuracy_vs_pytorch.py` feeds identical float32 inputs to oxideon and to
-PyTorch and scores both against a float64 reference.
+How far are float32 results from the true answer, and how does that compare with the reference library's CPU kernels?
+Everything here is measured, not claimed: `benchmarks/accuracy_vs_reference.py` feeds identical float32 inputs to oxideon and to
+the reference library and scores both against a float64 reference.
 
 ## What is measured
 
@@ -22,7 +22,7 @@ For every output element the error is
 Each case reports the **worst** and the **mean** element together, for both libraries, with
 
 ```
-x better = PyTorch error / oxideon error        (above 1: oxideon is more accurate)
+x better = the reference library error / oxideon error        (above 1: oxideon is more accurate)
 ```
 
 computed separately for the worst and the mean element. The verdict column is driven by the smaller of the two figures, so a
@@ -30,11 +30,11 @@ case is only called `>=2x` when it is at least twice as accurate on the worst el
 
 ## Results
 
-x86-64 with AVX2/FMA, PyTorch CPU float32, 40 cases, default settings (`PrecisionMode::Balanced`). Only the matmul and conv2d rows depend on
+x86-64 with AVX2/FMA, the reference library CPU float32, 40 cases, default settings (`PrecisionMode::Balanced`). Only the matmul and conv2d rows depend on
 the mode; `Highest` figures for them are just below the table. Inputs are in
-`benchmarks/accuracy_vs_pytorch.py` (offset data where cancellation hurts, saturated logits, 1M-16M element reductions).
+`benchmarks/accuracy_vs_reference.py` (offset data where cancellation hurts, saturated logits, 1M-16M element reductions).
 
-| case | worst: oxideon | torch | x better | mean: oxideon | torch | x better | verdict |
+| case | worst: oxideon | the reference library | x better | mean: oxideon | the reference library | x better | verdict |
 |---|---:|---:|---:|---:|---:|---:|---|
 | sum_1M | 0.0001 | 0.0004 | – | 7.0e-05 | 0.0004 | – | both exact |
 | sum_16M_offset | 0.423 | 1.76 | 4.17 | 0.423 | 1.76 | 4.17 | >=2x |
@@ -81,28 +81,28 @@ the mode; `Highest` figures for them are just below the table. Inputs are in
 oxideon less so.)
 
 With `PrecisionMode::Highest` the products and convolutions become: matmul_512 worst 0.211 vs 2.40 (11.4x better), mean 10.6x;
-matmul_k8192 6.1x / 11.9x; conv2d_16ch 12.7x / 8.7x; conv2d_64ch 19.4x / 17.1x. With `Fastest` the matrix products are PyTorch-class
+matmul_k8192 6.1x / 11.9x; conv2d_16ch 12.7x / 8.7x; conv2d_64ch 19.4x / 17.1x. With `Fastest` the matrix products are reference-class
 (worst ~6 at k=512) and the convolutions are 2.0x / 1.2-1.4x.
 
 ### Reading the table honestly
 
 * **Where oxideon is at least 2x better on both worst and mean:** long reductions (`sum`, `mean`, `dot`, `norm`), matrix
   products (`Balanced` 1.6-2.4x, `Highest` 6-12x), `softmax`, `layer_norm`, `batch_norm`, `group_norm`, `gelu`, `cosine_similarity`, and the worst
-  element of `log_softmax`. PyTorch accumulates in float32 with a limited number of partial sums and centres on a rounded
+  element of `log_softmax`. the reference library accumulates in float32 with a limited number of partial sums and centres on a rounded
   float32 mean; oxideon accumulates in float64 and carries the mean as a hi/lo pair, so the gap widens with problem size and with
   the offset of the data.
 * **Where the target cannot be met: the correct-rounding floor.** `sqrt`, `ln`, `exp`, `erf`, `sin`, `cos`, `log1p`, `expm1`, `sinh`,
   `cosh`, `atan`, `rsqrt`, `pow`, `logsumexp`, `cumsum`, `mse` and the final rounding of every other op sit at about 1.0 (0.5 for
   reductions) for *both* libraries. An answer that is already the nearest float32 cannot be made 2x more accurate while the output
-  type is float32. These cases are reported as ties. (`ln`, `expm1`, `atan`, `erf` and `softplus` do show PyTorch a little above the
+  type is float32. These cases are reported as ties. (`ln`, `expm1`, `atan`, `erf` and `softplus` do show the reference library a little above the
   floor on the worst element.)
-* **`tanh` is now level with PyTorch on both worst (0.996 vs 0.996) and mean (0.133 vs 0.133).** Both return the nearest float32, so
+* **`tanh` is now level with the reference library on both worst (0.996 vs 0.996) and mean (0.133 vs 0.133).** Both return the nearest float32, so
   this is a tie at the floor. Getting there needed the hi/lo `exp` pair itself to be accurate to about 0.03 ulp (reduced argument
   carried as `rh + rl`, `rh^2/2` kept as an exact pair, minimax-refit cubic tail; before, 0.09-0.27 ulp), a degree-4 small-argument
   polynomial on `x^2 in [0, 1/16]`, and `(E - 1)/(E + 1)` with TwoSum numerator/denominator and a residual-corrected quotient for
   `|x| >= 1/4`. The same exp pair lifted sigmoid worst to 2.46x and silu worst to 2.78x. `var_offset` is an exact tie (0.99 vs 0.99).
 * **Matmul and conv2d depend on the mode.** Default (`Balanced`): matmul 2.35x / 1.66x and 1.64x / 1.58x (worst / mean), conv2d 2.69x / 1.54x
-  and 4.58x / 2.67x. `Highest`: matmul 6-12x, conv2d 9-19x. `Fastest`: matmul PyTorch-class, conv2d 2.0x / 1.2-1.4x.
+  and 4.58x / 2.67x. `Highest`: matmul 6-12x, conv2d 9-19x. `Fastest`: matmul reference-class, conv2d 2.0x / 1.2-1.4x.
 
 ## Precision modes
 
@@ -115,7 +115,7 @@ products (and so linear layers, attention and im2col convolutions) and the chann
 | `Balanced` (**default**) | k cut into 48-deep f32 chains; up to 32 chains are summed inside the kernel, group totals added in f64 | 1.02 |
 | `Highest` | f64 products and sums, rounded to f32 once | 0.21 |
 
-PyTorch's CPU matmul reaches 2.4 on the same product.
+the reference library's CPU matmul reaches 2.4 on the same product.
 
 Choose the mode in whichever way suits the application; all of them act on the next matrix product:
 
@@ -141,19 +141,19 @@ An explicit `set_precision_mode` always wins over the environment variable. `Pre
 Reductions, element-wise functions (except GELU, below), softmax, layer norm, norms and `dot` are always computed in their accurate form
 regardless of the mode: it costs next to nothing there. Two other places consult the mode. First, GELU: `Fastest` evaluates the forward
 pass on x86-64 AVX2 with the five-term Abramowitz-Stegun erfc (about 1.5e-7 absolute error in the CDF, 113 us per 1M elements, level
-with PyTorch) where the other modes use the tail-accurate degree-9 fit (150 us); the mode is read once per tensor, and the backward
+with the reference library) where the other modes use the tail-accurate degree-9 fit (150 us); the mode is read once per tensor, and the backward
 kernel and other architectures always use the accurate form. Second, the accurate centring of the *composed*
 normalizations (`batch_norm`, `group_norm`, `var`, `std`, the `LayerNorm`/`BatchNorm` layers): `Fastest` skips the two extra
 passes that recover the rounded mean, `Balanced` and `Highest` keep them (see `Tensor::centered_by_mean`). Convolutions:
 `Fastest` sums the input channels of the Winograd kernel in one FMA chain; `Balanced` sums them in 4-channel chains whose totals are
 added with TwoSum (about 1.3x the time of `Fastest` for 16 input channels and 1.2x for 64, error roughly halved; from 32 input channels the chains are 8 deep, which is
-what keeps the 64-channel case under PyTorch's time at a small cost in accuracy: 4.64x -> 4.58x worst, 2.99x -> 2.67x mean better than PyTorch); `Highest` takes im2col + the f64 GEMM (about 8x the time of Winograd).
+what keeps the 64-channel case under the reference library's time at a small cost in accuracy: 4.64x -> 4.58x worst, 2.99x -> 2.67x mean better than the reference library); `Highest` takes im2col + the f64 GEMM (about 8x the time of Winograd).
 
 ### What the modes cost
 
-`core_ops_bench` on the same laptop (x86-64, AVX2, thermally limited). Microseconds, all columns re-measured on the final build (PyTorch from the same session; run-to-run noise is about 15%):
+`core_ops_bench` on the same laptop (x86-64, AVX2, thermally limited). Microseconds, all columns re-measured on the final build (the reference library from the same session; run-to-run noise is about 15%):
 
-| benchmark | `Fastest` | `Balanced` | `Highest` | PyTorch |
+| benchmark | `Fastest` | `Balanced` | `Highest` | the reference library |
 |---|---:|---:|---:|---:|
 | matmul 512 | 325 | 371 | 934 | 399 |
 | matmul 1024 | 2 728 | 2 986 | 6 633 | 3 117 |
@@ -166,7 +166,7 @@ what keeps the 64-channel case under PyTorch's time at a small cost in accuracy:
 
 `Balanced` no longer costs a synchronization per 48-deep chain: when a product has several chains, one parallel region splits the output into
 row (or column) blocks and each worker runs all the chains of its block serially, with the f64 group combine in a per-block buffer. The
-results are bit-for-bit those of the old chain loop, and `Balanced` now runs at 0.9-1.1x PyTorch's time (the output is split into a 2-D grid of blocks, about three per thread, chosen to minimize operand packing) (it was 1.45-2.5x; for long
+results are bit-for-bit those of the old chain loop, and `Balanced` now runs at 0.9-1.1x the reference library's time (the output is split into a 2-D grid of blocks, about three per thread, chosen to minimize operand packing) (it was 1.45-2.5x; for long
 `k` it is now faster than the single-call `Fastest`). `Highest` about 1.9-2.2x (the floor, since an f64
 multiply-add moves half as many lanes per instruction as f32). `Highest` is cheaper than its accuracy suggests: 10x the accuracy of
 `Balanced` for about 15% more time. Convolutions
@@ -214,11 +214,11 @@ benchmarks read `OXI_KCHUNK=<depth>` for experiments.
 ### Everything else
 
 No switches: the accurate variants (f64 accumulation, hi/lo mean, `ln_1p` log-softmax, TwoSum-corrected softmax, correctly
-rounded `erf` via `libm` in f64) are always on, at no or small speed cost. Measured against PyTorch on the same machine:
-conv2d 1.17x the time of PyTorch for 16 channels and 1.04x for 64 (the TwoSum channel chains), layer_norm 0.65x (its variance sum used to be a scalar f32 chain; now eight
-vector lanes, which is also more accurate: layer_norm of offset data went from 115x to 385x better than PyTorch), softmax 0.97x, gelu
-1.24x in `Balanced` (its tail-accurate erfc is what makes it ~22x better than PyTorch) and 0.93x in `Fastest`, which switches to the
-five-term Abramowitz-Stegun erfc (102 us vs PyTorch's ~109 us; still ~18x / ~140x better than PyTorch on worst / mean error), tanh 0.6x (faster than PyTorch's).
+rounded `erf` via `libm` in f64) are always on, at no or small speed cost. Measured against the reference library on the same machine:
+conv2d 1.17x the time of the reference library for 16 channels and 1.04x for 64 (the TwoSum channel chains), layer_norm 0.65x (its variance sum used to be a scalar f32 chain; now eight
+vector lanes, which is also more accurate: layer_norm of offset data went from 115x to 385x better than the reference library), softmax 0.97x, gelu
+1.24x in `Balanced` (its tail-accurate erfc is what makes it ~22x better than the reference library) and 0.93x in `Fastest`, which switches to the
+five-term Abramowitz-Stegun erfc (102 us vs the reference library's ~109 us; still ~18x / ~140x better than the reference library on worst / mean error), tanh 0.6x (faster than the reference library's).
 
 ## Techniques, per op
 
@@ -245,23 +245,23 @@ five-term Abramowitz-Stegun erfc (102 us vs PyTorch's ~109 us; still ~18x / ~140
 
 ```bash
 cargo build --release --example accuracy_dump
-python benchmarks/accuracy_vs_pytorch.py                   # all 40 cases, worst + mean, x better, verdict
-python benchmarks/accuracy_vs_pytorch.py matmul_512 tanh   # selected cases
-OXIDEON_PRECISION=highest python benchmarks/accuracy_vs_pytorch.py matmul_512 matmul_k8192   # default is balanced
+python benchmarks/accuracy_vs_reference.py                   # all 40 cases, worst + mean, x better, verdict
+python benchmarks/accuracy_vs_reference.py matmul_512 tanh   # selected cases
+OXIDEON_PRECISION=highest python benchmarks/accuracy_vs_reference.py matmul_512 matmul_k8192   # default is balanced
 cargo build --release --example core_ops_bench && python benchmarks/core_ops_bench_compare.py   # time and error per operation, side by side
 ```
 
-Needs `numpy` and `torch`. Inputs are seeded, so the numbers reproduce on the same machine; the `exp`/`sigmoid`/`tanh` vector paths
+Needs `numpy` and `the reference library`. Inputs are seeded, so the numbers reproduce on the same machine; the `exp`/`sigmoid`/`tanh` vector paths
 need AVX2+FMA (elsewhere a scalar fallback is used, bounded at 6 half-ulps by the tests).
 
 Regression tests: `crates/oxideon-core/tests/numerical_accuracy.rs` (bounds just above what oxideon reaches, far below
-PyTorch's on the cases that matter) and `tests/matmul_precision.rs` (the three modes order correctly, parse, and handle odd, strided and empty shapes). The NEON paths
+the reference library's on the cases that matter) and `tests/matmul_precision.rs` (the three modes order correctly, parse, and handle odd, strided and empty shapes). The NEON paths
 run the same tests under `docker run --platform linux/arm64` (see below).
 
 ## Limitations
 
 * The comparison is float32 CPU only; GPU kernels and float16/bfloat16 are not covered.
-* One PyTorch build and one CPU were measured; PyTorch's accumulation order depends on thread count and vector width.
+* One the reference library build and one CPU were measured; the reference library's accumulation order depends on thread count and vector width.
 * The input distributions are the ones in the script; they are chosen to expose cancellation and saturation, which is where
   float32 libraries differ. On benign, well-scaled data both libraries sit near the floor and the gap shrinks.
 

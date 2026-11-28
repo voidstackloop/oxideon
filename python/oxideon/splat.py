@@ -170,7 +170,8 @@ def rasterize(
         trans_t = _from_numpy(np.ones((h, w, 1), dtype=np.float32))
 
         for i in order:
-            if not vis[i] or opa[i] <= 0:
+            # zero-opacity splats are kept: they add nothing to the image but still receive d image / d opacity
+            if not vis[i]:
                 continue
             det = c2[i, 0, 0] * c2[i, 1, 1] - c2[i, 0, 1] * c2[i, 1, 0]
             if not np.isfinite(det) or det <= 1e-12:
@@ -184,12 +185,9 @@ def rasterize(
             kern = np.where(mahal <= 9.0, np.exp(-0.5 * np.clip(mahal, 0.0, 9.0)), 0.0).astype(np.float32)
             kern_t = _from_numpy(np.ascontiguousarray(kern[:, :, None]))
 
-            # Select i-th opacity and color via one-hot vector
-            ei = np.zeros(n, dtype=np.float32)
-            ei[i] = 1.0
-            ei_t = _from_numpy(ei)
-            opa_i = (opa_t * ei_t).sum()
-            col_i = (col_t * ei_t.reshape([n, 1])).sum(dim=0).reshape([1, 1, 3])
+            # select the i-th opacity and color (narrow is O(1); the old one-hot product was O(n) per splat)
+            opa_i = opa_t.narrow(0, int(i), 1).reshape([1, 1, 1])
+            col_i = col_t.narrow(0, int(i), 1).reshape([1, 1, 3])
 
             alpha_t = (kern_t * opa_i).clamp(0.0, 1.0)
             wgt_t = trans_t * alpha_t
@@ -213,13 +211,20 @@ def rasterize(
             [c2[i, 1, 1], -c2[i, 0, 1]],
             [-c2[i, 1, 0], c2[i, 0, 0]],
         ]) / det
-        dx, dy = xs - p[i, 0], ys - p[i, 1]
+        # the kernel is zero outside mahal <= 9, an ellipse within |dx| <= 3 sqrt(cov_xx), |dy| <= 3 sqrt(cov_yy):
+        # only that pixel box is touched (the old loop evaluated every splat over the whole image)
+        rx, ry = 3.0 * np.sqrt(max(c2[i, 0, 0], 0.0)), 3.0 * np.sqrt(max(c2[i, 1, 1], 0.0))
+        x0, x1 = max(int(np.floor(p[i, 0] - rx)), 0), min(int(np.ceil(p[i, 0] + rx)) + 1, w)
+        y0, y1 = max(int(np.floor(p[i, 1] - ry)), 0), min(int(np.ceil(p[i, 1] + ry)) + 1, h)
+        if x0 >= x1 or y0 >= y1:
+            continue
+        dx, dy = xs[y0:y1, x0:x1] - p[i, 0], ys[y0:y1, x0:x1] - p[i, 1]
         mahal = inv[0, 0] * dx * dx + (inv[0, 1] + inv[1, 0]) * dx * dy + inv[1, 1] * dy * dy
         kern = np.where(mahal <= 9.0, np.exp(-0.5 * np.clip(mahal, 0.0, 9.0)), 0.0)
         alpha = np.clip(opa[i] * kern, 0.0, 1.0)
-        wgt = trans * alpha
-        img += wgt[:, :, None] * col[i][None, None, :]
-        trans *= 1.0 - alpha
+        tr = trans[y0:y1, x0:x1]
+        img[y0:y1, x0:x1] += (tr * alpha)[:, :, None] * col[i][None, None, :]
+        trans[y0:y1, x0:x1] = tr * (1.0 - alpha)
     img += trans[:, :, None] * b[None, None, :]
     return _from_numpy(np.ascontiguousarray(img.astype(np.float32)))
 

@@ -72,16 +72,18 @@ class ElasticWeightConsolidation(Module):
             if name in self.fisher and name in self.optimal_params:
                 f_np = np.asarray(
                     self.fisher[name].to_numpy() if isinstance(self.fisher[name], _Tensor) else self.fisher[name],
-                    dtype=np.float32,
+                    dtype=np.float64,
                 )
                 opt_np = np.asarray(
                     self.optimal_params[name].to_numpy()
                     if isinstance(self.optimal_params[name], _Tensor)
                     else self.optimal_params[name],
-                    dtype=np.float32,
+                    dtype=np.float64,
                 )
-                f_t = _from_numpy(np.ascontiguousarray(f_np))
-                opt_t = _from_numpy(np.ascontiguousarray(opt_np))
+                # constants in the parameter's dtype: float32 ones broke float64 models (dtype mix) and rounded
+                # the anchor, so a float64 model sitting exactly at its optimum still paid a penalty
+                f_t = _from_numpy(np.ascontiguousarray(f_np)).to(param.dtype)
+                opt_t = _from_numpy(np.ascontiguousarray(opt_np)).to(param.dtype)
                 diff = param - opt_t
                 term = (f_t * (diff * diff)).sum()
                 total = term if total is None else (total + term)
@@ -96,18 +98,35 @@ def estimate_fisher_information(
     samples: List[Tuple[_Tensor, _Tensor]],
     loss_fn: Any,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
-    """Estimates diagonal Fisher Information matrix and records optimal parameters."""
+    """Estimates diagonal Fisher Information matrix and records optimal parameters.
+
+    Empirical Fisher: the mean over `samples` of the squared gradient. Pass single examples (batch size 1): the
+    square of a batch-MEAN gradient is not the mean of per-example squares and underestimates F by up to the
+    batch size."""
     if len(samples) == 0:
         raise ValueError("samples cannot be empty when estimating Fisher Information")
     named_params = _iter_named_params(model)
     fisher = {name: np.zeros_like(p.to_numpy()) for name, p in named_params}
     optimal = {name: p.to_numpy().copy() for name, p in named_params}
 
+    was_training = getattr(model, "training", None)
     eval_fn = getattr(model, "eval", None)
     if callable(eval_fn):
         eval_fn()
     n = len(samples)
+    try:
+        _accumulate_fisher(model, samples, loss_fn, named_params, fisher, n)
+    finally:
+        # the estimate leaves neither eval mode nor its last per-sample gradient behind
+        for _, p in named_params:
+            if hasattr(p, "zero_grad"):
+                p.zero_grad()
+        if was_training and callable(getattr(model, "train", None)):
+            model.train()
+    return fisher, optimal
 
+
+def _accumulate_fisher(model, samples, loss_fn, named_params, fisher, n):
     for x, y in samples:
         for _, p in named_params:
             if hasattr(p, "zero_grad"):
@@ -128,8 +147,6 @@ def estimate_fisher_information(
             if g is not None:
                 g_arr = g.to_numpy()
                 fisher[name] += (g_arr**2) / max(n, 1)
-
-    return fisher, optimal
 
 
 class RehearsalMemory:

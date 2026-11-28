@@ -1,6 +1,6 @@
 // Numerical accuracy regression tests: float32 results against float64 references, in units of the float32 half-ulp (2^-24).
-// The bounds sit just above what oxideon reaches; PyTorch's CPU kernels are far above them on the cases that matter
-// (see benchmarks/accuracy_vs_pytorch.py: layer norm of offset data ~5000, saturated softmax ~70, log_softmax near a dominant
+// The bounds sit just above what oxideon reaches; common CPU kernels are far above them on the cases that matter
+// (see benchmarks/accuracy_vs_reference.py: layer norm of offset data ~5000, saturated softmax ~70, log_softmax near a dominant
 // logit ~3000, column sums ~2).
 use oxideon_core::nn::functional_ext::layer_norm;
 use oxideon_core::Tensor;
@@ -68,7 +68,7 @@ fn layer_norm_of_data_with_a_large_offset_keeps_the_signal() {
         let reference: Vec<f64> = (0..rows * d)
             .map(|k| xhat[k] * if with_w { w[k % d] as f64 } else { 1.0 } + if with_b { b[k % d] as f64 } else { 0.0 })
             .collect();
-        // PyTorch's f32 mean puts ~5000 half-ulps of error here; oxideon stays within a few dozen
+        // a plain f32 mean puts ~5000 half-ulps of error here; oxideon stays within a few dozen
         let e = worst(&got, &reference, |i| reference[i].abs() + 0.5);
         assert!(e < 120.0, "layer_norm w={with_w} b={with_b}: worst error {e} half-ulps");
     }
@@ -362,6 +362,6 @@ fn normalize_and_variance_are_correctly_rounded_on_host_f32() {
     for (a, b) in got.iter().zip(&slow) {
         assert!((a - b).abs() < 1e-5, "{a} vs {b}");
     }
-    // an unbiased variance over one element is NaN, as in PyTorch
+    // an unbiased variance over one element is NaN
     assert!(tensor(&[1.0, 2.0], &[2, 1]).var_axis(1, true, false).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_nan()));
 }

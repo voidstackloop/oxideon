@@ -55,10 +55,17 @@ class EarlyStopping(Callback):
         self.monitor = monitor
         self.restore_best_weights = restore_best_weights
 
-        self.best_score = math.inf if mode == "min" else -math.inf
+        self._reset()
+
+    def _reset(self):
+        self.best_score = math.inf if self.mode == "min" else -math.inf
         self.counter = 0
         self.early_stop = False
         self.best_state = None
+
+    def on_train_begin(self, trainer: Any):
+        # a second fit() started with the first run's patience counter and best score, so it stopped after one epoch
+        self._reset()
 
     def __call__(self, current_metric: float, model: Optional[Any] = None) -> bool:
         """Direct call interface (manual training loop)."""
@@ -121,14 +128,15 @@ class ModelCheckpoint(Callback):
             if is_better:
                 self.best_score = current
 
-            # Save state dict or parameters
+            # "ckpt_{epoch:02d}_{val_loss:.3f}.safetensors" style paths, as Keras
+            path = self.filepath.format(**{**metrics, "epoch": epoch}) if "{" in self.filepath else self.filepath
             if hasattr(trainer.model, "state_dict"):
                 state = trainer.model.state_dict()
-                save_file(state, self.filepath)
+                save_file(state, path)
             elif hasattr(trainer.model, "parameters"):
                 params = list(trainer.model.parameters())
                 state = {f"param_{i}": p for i, p in enumerate(params)}
-                save_file(state, self.filepath)
+                save_file(state, path)
 
 
 class CSVLogger(Callback):
@@ -212,8 +220,10 @@ class ReduceLROnPlateauCallback(Callback):
         self.min_delta = float(min_delta)
         self.mode = mode
         self.min_lr = float(min_lr)
+        self.on_train_begin(None)
 
-        self.best_score = math.inf if mode == "min" else -math.inf
+    def on_train_begin(self, trainer: Any):
+        self.best_score = math.inf if self.mode == "min" else -math.inf
         self.counter = 0
 
     def on_epoch_end(self, epoch: int, metrics: Dict[str, Any], trainer: Any):

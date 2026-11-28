@@ -16,6 +16,7 @@ import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy, Embedding as _Embedding
 from .nn import Module, Parameter, Linear
+from ._naming import internal_name as _internal_name
 
 
 def quantize_per_tensor(
@@ -145,10 +146,15 @@ def quantize_per_channel_dynamic(
         )
 
     if symmetric:
+        # restricted range: amax maps to qmax - zero point (127 for int8, 7 for int4). The old divisor
+        # max(|qmin|, |qmax|) = 128 / 8 put +amax at 128 / 8, which was clipped to 127 / 7: a full-step error on the
+        # largest weight (12.5% of amax for int4). Unsigned types centre the zero point (128 / 8); with zero point 0
+        # every negative value was clipped to 0.
         amax = np.max(np.abs(arr), axis=reduce_axes)
-        max_q = float(max(abs(qmin), abs(qmax)))
+        zp = 0 if qmin < 0 else (qmin + qmax + 1) // 2
+        max_q = float(qmax - zp)
         scales = np.maximum(amax / max_q, 1e-8).astype(np.float32)
-        zero_points = np.zeros_like(scales, dtype=np.int32)
+        zero_points = np.full(scales.shape, zp, dtype=np.int32)
     else:
         mins = np.minimum(np.min(arr, axis=reduce_axes), 0.0)
         maxs = np.maximum(np.max(arr, axis=reduce_axes), 0.0)
@@ -463,7 +469,7 @@ def quantize_dynamic(
 
     modules_dict = getattr(model, "_modules", {})
     for name, child in list(modules_dict.items()):
-        cls_name = child.__class__.__name__
+        cls_name = _internal_name(type(child))
         if isinstance(child, Linear) or cls_name == "Linear":
             if dtype.startswith("fp8"):
                 fmt = "e4m3" if "e4m3" in dtype else "e5m2"

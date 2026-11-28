@@ -52,6 +52,14 @@ class GradScaler:
         growth_interval: int = 2000,
         enabled: bool = True,
     ):
+        if not (np.isfinite(init_scale) and init_scale > 0.0):
+            raise ValueError(f"init_scale must be a positive finite number, got {init_scale}")
+        if not growth_factor > 1.0:
+            raise ValueError(f"growth_factor must be > 1.0, got {growth_factor}")
+        if not 0.0 < backoff_factor < 1.0:
+            raise ValueError(f"backoff_factor must be in (0, 1), got {backoff_factor}")
+        if int(growth_interval) < 1:
+            raise ValueError(f"growth_interval must be >= 1, got {growth_interval}")
         self.scale_factor = float(init_scale)
         self.growth_factor = float(growth_factor)
         self.backoff_factor = float(backoff_factor)
@@ -61,6 +69,7 @@ class GradScaler:
         self._growth_tracker = 0
         self._found_inf = False
         self._unscaled_optimizers = set()
+        self._found_inf_per_opt: Dict[int, bool] = {}  # per optimizer, as the reference library
 
     def scale(self, loss: Any) -> Any:
         """Multiplies loss by scale factor before backprop."""
@@ -82,22 +91,30 @@ class GradScaler:
         """Divides gradients of optimizer's parameters by scale factor and checks for Inf/NaN."""
         if not self.enabled or id(optimizer) in self._unscaled_optimizers:
             return
-        self._found_inf = False
+        found = False
         inv_scale = 1.0 / self.scale_factor
 
         for p in self._iter_optimizer_params(optimizer):
             g = p.grad() if hasattr(p, "grad") and callable(p.grad) else getattr(p, "grad", None)
             if g is not None:
-                g_np = g.to_numpy() if isinstance(g, _Tensor) else np.asarray(g, dtype=np.float32)
-                if not np.all(np.isfinite(g_np)):
-                    self._found_inf = True
-                unscaled = _from_numpy(np.ascontiguousarray(g_np * inv_scale, dtype=np.float32))
+                if isinstance(g, _Tensor):
+                    if not np.all(np.isfinite(g.to_numpy())):
+                        found = True
+                    unscaled = g.detach() * inv_scale  # keeps the gradient's dtype and device (it was cast to float32)
+                else:
+                    g_np = np.asarray(g)
+                    found = found or not np.all(np.isfinite(g_np))
+                    unscaled = _from_numpy(np.ascontiguousarray(g_np * inv_scale))
                 try:
                     p.grad = unscaled
                 except AttributeError:
                     if hasattr(p, "set_grad"):
                         p.set_grad(unscaled)
 
+        # one flag per optimizer: a single shared flag was reset by the next optimizer's unscale_, so an overflow in
+        # the first optimizer never backed off the scale
+        self._found_inf_per_opt[id(optimizer)] = found
+        self._found_inf = any(self._found_inf_per_opt.values())
         self._unscaled_optimizers.add(id(optimizer))
 
     def step(self, optimizer: Any) -> bool:
@@ -108,14 +125,17 @@ class GradScaler:
 
         self.unscale_(optimizer)
 
-        if not self._found_inf:
+        if not self._found_inf_per_opt.get(id(optimizer), False):
             optimizer.step()
             return True
         return False
 
     def update(self, new_scale: Optional[float] = None):
-        """Updates the scale factor based on gradient validity."""
+        """Updates the scale factor: backs off if any optimizer saw Inf/NaN since the last update, otherwise grows it
+        every `growth_interval` clean steps."""
         self._unscaled_optimizers.clear()
+        self._found_inf = any(self._found_inf_per_opt.values()) or self._found_inf
+        self._found_inf_per_opt.clear()
         if not self.enabled:
             return
         if new_scale is not None:

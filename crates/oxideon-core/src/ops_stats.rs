@@ -1,4 +1,4 @@
-//! `trapezoid`, `isin` and `histogram` with explicit bin edges (`torch.trapezoid` / `isin` / `histogram`).
+//! `trapezoid`, `isin` and `histogram` with explicit bin edges.
 
 use crate::error::{Error, Result};
 use crate::layout::normalize_axis;

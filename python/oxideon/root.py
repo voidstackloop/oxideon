@@ -13,12 +13,29 @@ class RootResult(NamedTuple):
     residual: float
 
 
+def _call_tensor(func: Callable[[Any], Any], x_val: float, requires_grad: bool = False) -> Tuple[_Tensor, Any]:
+    """func on a 1-element float64 Tensor (float32 resolution, ~6e-5 near 1000, kept a tight tol from ever being met);
+    a function that only accepts float32 (float32 parameters inside) gets float32."""
+    last: Optional[Exception] = None
+    for dt in (np.float64, np.float32):
+        x = _from_numpy(np.array([x_val], dtype=dt))
+        if requires_grad:
+            x = x.detach().requires_grad_(True)
+        try:
+            return x, func(x)
+        except RuntimeError as exc:
+            if "dtype" not in str(exc):
+                raise
+            last = exc
+    raise last  # type: ignore[misc]
+
+
 def _eval_scalar(func: Callable[[Any], Any], x_val: float) -> float:
     """Evaluates a scalar function accepting either a Python float or a 1-element Tensor."""
     try:
         out = func(x_val)
     except (TypeError, AttributeError):
-        out = func(_from_numpy(np.array([x_val], dtype=np.float32)))
+        out = _call_tensor(func, x_val)[1]
     if isinstance(out, _Tensor):
         return float(out.to_numpy().flat[0])
     if isinstance(out, np.ndarray):
@@ -41,9 +58,7 @@ def newton_raphson(
     converged = False
 
     for iteration in range(1, max_iter + 1):
-        x_tensor = _from_numpy(np.array([x_val], dtype=np.float32)).detach().requires_grad_(True)
-
-        y_tensor = func(x_tensor)
+        x_tensor, y_tensor = _call_tensor(func, x_val, requires_grad=True)
         y_val = float(y_tensor.to_numpy().flat[0])
 
         if abs(y_val) < tol:
@@ -65,10 +80,10 @@ def newton_raphson(
 
         if abs(step) < tol:
             converged = True
-            new_res = abs(float(func(_from_numpy(np.array([x_val], dtype=np.float32))).to_numpy().flat[0]))
+            new_res = abs(float(_call_tensor(func, x_val)[1].to_numpy().flat[0]))
             return RootResult(root=x_val, iterations=iteration, converged=True, residual=new_res)
 
-    final_residual = abs(float(func(_from_numpy(np.array([x_val], dtype=np.float32))).to_numpy().flat[0]))
+    final_residual = abs(float(_call_tensor(func, x_val)[1].to_numpy().flat[0]))
     return RootResult(root=x_val, iterations=max_iter, converged=converged or final_residual < tol, residual=final_residual)
 
 

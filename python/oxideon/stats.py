@@ -11,8 +11,7 @@ Implements:
 68. p_adjust: Bonferroni/Holm/BH multiple-testing corrections
 
 Conventions: inputs accept Tensor/ndarray/sequences (coerced to float64);
-non-finite inputs raise ValueError (documented deviation from scipy's
-nan-propagation); degenerate zero-variance cases return scipy-identical
+non-finite inputs raise ValueError; degenerate zero-variance cases return
 NaN/inf values without warnings. P-values are computed by a self-contained
 float64 core (regularized gamma/beta via series and continued fractions).
 """
@@ -226,6 +225,20 @@ def _kolmogorov_sf(d: float, n: int) -> float:
     return max(0.0, min(1.0, 2.0 * total))
 
 
+def _kolmogorov_sf_exact(d: float, n: int) -> float:
+    """P(D_n >= d) from the exact distribution (Marsaglia-Tsang-Wang, in Rust) for n <= 10000 when the matrix stays
+    small (floor(n d) < 150), as scipy's default; the asymptotic series otherwise. The asymptotic value alone is
+    noticeably conservative for small samples: at an exact 5% level it reads 8.4% for n = 5 and 6.1% for n = 25."""
+    if n <= 10000 and math.floor(n * d) < 150:
+        try:
+            from .oxideon import _kolmogorov_cdf
+        except ImportError:
+            pass
+        else:
+            return float(min(1.0, max(0.0, 1.0 - _kolmogorov_cdf(int(n), float(d)))))
+    return _kolmogorov_sf(d, n)
+
+
 # ---------------------------------------------------------------------------
 # input handling
 # ---------------------------------------------------------------------------
@@ -343,7 +356,7 @@ def chi2_contingency(observed: Any, correction: bool = True) -> Chi2Result:
     """Chi-square test of independence for a 2-D contingency table.
 
     Yates' continuity correction applies to 2x2 tables when `correction`
-    is True (scipy convention).
+    is True.
     """
     tab = observed.to_numpy() if isinstance(observed, _Tensor) else np.asarray(observed, dtype=np.float64)
     tab = np.asarray(tab, dtype=np.float64)
@@ -416,7 +429,7 @@ def spearmanr(x: Any, y: Any) -> CorrResult:
 def mannwhitneyu(x: Any, y: Any, continuity: bool = True, alternative: str = "two-sided") -> MannWhitneyResult:
     """Mann-Whitney U test (normal approximation with tie correction).
 
-    Returns U for the first sample, like scipy.
+    Returns U for the first sample.
     """
     _check_alternative(alternative, "mannwhitneyu")
     a = _as_1d(x, "mannwhitneyu", minimum=1)
@@ -440,7 +453,7 @@ def mannwhitneyu(x: Any, y: Any, continuity: bool = True, alternative: str = "tw
     p_two = max(0.0, min(1.0, 2.0 * _norm_sf(z)))
     if alternative == "two-sided":
         return MannWhitneyResult(u1, p_two)
-    # One-sided: like scipy, the continuity shift always opposes the
+    # One-sided: the continuity shift always opposes the
     # alternative direction, regardless of which side U falls on.
     shift = 0.5 if continuity else 0.0
     if alternative == "greater":
@@ -452,7 +465,7 @@ def mannwhitneyu(x: Any, y: Any, continuity: bool = True, alternative: str = "tw
 
 def kstest(x: Any, cdf: Union[str, Callable[[np.ndarray], np.ndarray]] = "norm",
            args: Tuple[float, ...] = ()) -> KSTestResult:
-    """One-sample Kolmogorov-Smirnov test (asymptotic p-value).
+    """One-sample Kolmogorov-Smirnov test (exact p-value for n <= 10000, asymptotic beyond).
 
     `cdf='norm'` tests against Normal(args) (default standard normal); a
     callable receives the sorted sample and returns CDF values.
@@ -482,11 +495,11 @@ def kstest(x: Any, cdf: Union[str, Callable[[np.ndarray], np.ndarray]] = "norm",
     d_plus = float(np.max(empirical - expected))
     d_minus = float(np.max(expected - empirical + 1.0 / n))
     d = max(d_plus, d_minus)
-    return KSTestResult(d, _kolmogorov_sf(d, n))
+    return KSTestResult(d, _kolmogorov_sf_exact(d, n))
 
 
 def skew(x: Any, bias: bool = True) -> float:
-    """Sample skewness (bias=True matches the scipy default)."""
+    """Sample skewness (`bias=False` applies the finite-sample bias correction)."""
     a = _as_1d(x, "skew", minimum=3)
     n = a.shape[0]
     m2 = float(np.mean((a - float(np.mean(a))) ** 2))
@@ -500,7 +513,7 @@ def skew(x: Any, bias: bool = True) -> float:
 
 
 def kurtosis(x: Any, fisher: bool = True, bias: bool = True) -> float:
-    """Sample kurtosis (Fisher, bias=True matches the scipy defaults)."""
+    """Sample kurtosis (Fisher excess kurtosis when `fisher=True`)."""
     a = _as_1d(x, "kurtosis", minimum=4)
     n = a.shape[0]
     m2 = float(np.mean((a - float(np.mean(a))) ** 2))

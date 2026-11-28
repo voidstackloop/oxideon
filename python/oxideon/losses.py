@@ -23,24 +23,26 @@ class DiceLoss(Module):
         self.smooth = float(smooth)
 
     def forward(self, pred: _Tensor, target: _Tensor) -> _Tensor:
-        if isinstance(pred, _Tensor) and (pred.requires_grad or (isinstance(target, _Tensor) and target.requires_grad)):
-            t_t = target if isinstance(target, _Tensor) else _from_numpy(np.asarray(target, dtype=np.float32))
-            p_flat = pred.reshape([-1])
+        if (isinstance(pred, _Tensor) and pred.requires_grad) or (isinstance(target, _Tensor) and target.requires_grad):
+            pred_t = pred if isinstance(pred, _Tensor) else _from_numpy(np.ascontiguousarray(pred, dtype=np.float32))
+            t_t = target.to(pred_t.dtype) if isinstance(target, _Tensor) else _from_numpy(np.ascontiguousarray(target, dtype=np.float32)).to(pred_t.dtype)
+            p_flat = pred_t.reshape([-1])
             t_flat = t_t.reshape([-1])
             intersection = (p_flat * t_flat).sum()
             total = p_flat.sum() + t_flat.sum()
             dice = (intersection * 2.0 + self.smooth) / (total + self.smooth)
             return (dice * -1.0) + 1.0
 
-        p_np = pred.to_numpy().reshape(-1)
-        t_np = target.to_numpy().reshape(-1)
+        p_np = (pred.to_numpy() if isinstance(pred, _Tensor) else np.asarray(pred, dtype=np.float32)).reshape(-1)
+        t_np = (target.to_numpy() if isinstance(target, _Tensor) else np.asarray(target, dtype=np.float32)).reshape(-1)
 
         intersection = np.sum(p_np * t_np)
         total = np.sum(p_np) + np.sum(t_np)
 
         dice = (2.0 * intersection + self.smooth) / (total + self.smooth)
         loss = 1.0 - dice
-        return _from_numpy(np.array(loss, dtype=np.float32))
+        out_dtype = p_np.dtype if p_np.dtype in (np.float32, np.float64) else np.float32
+        return _from_numpy(np.array(loss, dtype=out_dtype))
 
 
 class ContrastiveLoss(Module):
@@ -59,8 +61,8 @@ class ContrastiveLoss(Module):
 
         if (isinstance(x1, _Tensor) and x1.requires_grad) or (isinstance(x2, _Tensor) and x2.requires_grad):
             t_np = target.to_numpy().reshape(-1).astype(np.float32) if isinstance(target, _Tensor) else np.asarray(target, dtype=np.float32).reshape(-1)
-            y_t = _from_numpy(np.ascontiguousarray(t_np))
-            one_minus_y = _from_numpy(np.ascontiguousarray(1.0 - t_np))
+            y_t = _from_numpy(np.ascontiguousarray(t_np)).to(dist.dtype)
+            one_minus_y = _from_numpy(np.ascontiguousarray(1.0 - t_np)).to(dist.dtype)
             d_flat = dist.reshape([-1])
             dsq_flat = dist_sq.reshape([-1])
             margin_hinge = ((d_flat * -1.0) + self.margin).relu()
@@ -68,7 +70,7 @@ class ContrastiveLoss(Module):
             return loss_vec.mean() * 0.5
 
         dist_np = dist.to_numpy().reshape(-1)
-        target_np = target.to_numpy().reshape(-1)
+        target_np = (target.to_numpy() if isinstance(target, _Tensor) else np.asarray(target, dtype=np.float32)).reshape(-1)
 
         loss_sim = (1.0 - target_np) * (dist_np ** 2)
         loss_dissim = target_np * (np.maximum(0.0, self.margin - dist_np) ** 2)
@@ -104,12 +106,12 @@ class LabelSmoothingCrossEntropy(Module):
             batch_size = logits.shape[0]
             one_hot = np.zeros((batch_size, num_classes), dtype=np.float32)
             one_hot[np.arange(batch_size), tgt_np] = 1.0
-            nll_loss = ((log_probs * _from_numpy(one_hot)).sum(-1) * -1.0).mean()
+            nll_loss = ((log_probs * _from_numpy(one_hot).to(log_probs.dtype)).sum(-1) * -1.0).mean()
             smooth_loss = log_probs.mean() * -1.0
             return nll_loss * (1.0 - self.smoothing) + smooth_loss * self.smoothing
 
         lp_np = log_probs.to_numpy()
-        tgt_np = target.to_numpy().reshape(-1).astype(int)
+        tgt_np = tgt.astype(int)
 
         batch_size = lp_np.shape[0]
         nll_loss = -np.mean(lp_np[np.arange(batch_size), tgt_np])
@@ -152,14 +154,17 @@ class ArcFaceLoss(Module):
             cosine = emb_norm.matmul(w_norm.transpose(0, 1)).clamp(-1.0 + 1e-6, 1.0 - 1e-6)
             sine = ((cosine * cosine * -1.0 + 1.0).relu() + 1e-8).sqrt()
             phi = cosine * self.cos_m - sine * self.sin_m
+            # insightface: past theta + m > pi, cos(theta + m) rises again; use cos(theta) - mm there instead
+            keep = _from_numpy((cosine.to_numpy() > self.threshold).astype(np.float32)).to(cosine.dtype)
+            phi = phi * keep + (cosine - self.mm) * (keep * -1.0 + 1.0)
 
             lbl_np = labels.to_numpy().reshape(-1).astype(int) if isinstance(labels, _Tensor) else np.asarray(labels, dtype=int).reshape(-1)
             batch_size = embeddings.shape[0]
             mask = np.zeros((batch_size, self.out_features), dtype=np.float32)
             valid = (lbl_np >= 0) & (lbl_np < self.out_features)
             mask[np.arange(batch_size)[valid], lbl_np[valid]] = 1.0
-            mask_t = _from_numpy(mask)
-            inv_mask_t = _from_numpy(1.0 - mask)
+            mask_t = _from_numpy(mask).to(cosine.dtype)
+            inv_mask_t = _from_numpy(1.0 - mask).to(cosine.dtype)
 
             logits = (cosine * inv_mask_t + phi * mask_t) * self.s
             log_probs = logits.log_softmax(-1)
@@ -175,8 +180,9 @@ class ArcFaceLoss(Module):
         cosine = np.clip(cosine, -1.0 + 1e-7, 1.0 - 1e-7)
         sine = np.sqrt(np.maximum(0.0, 1.0 - cosine ** 2))
         phi = cosine * self.cos_m - sine * self.sin_m
+        phi = np.where(cosine > self.threshold, phi, cosine - self.mm)
 
-        lbl_np = labels.to_numpy().reshape(-1).astype(int)
+        lbl_np = lbl.astype(int)
         batch_size = emb_norm_np.shape[0]
         out_np = cosine.copy()
         valid = (lbl_np >= 0) & (lbl_np < self.out_features)
@@ -185,7 +191,8 @@ class ArcFaceLoss(Module):
         out_np[rows, cols] = phi[rows, cols]
 
         scaled_logits = _from_numpy(np.ascontiguousarray(out_np * self.s, dtype=np.float32))
-        return _native_ce(scaled_logits, labels)
+        lbl_t = labels if isinstance(labels, _Tensor) else _from_numpy(np.ascontiguousarray(lbl_np, dtype=np.int64))
+        return _native_ce(scaled_logits, lbl_t)
 
 
 __all__ = [

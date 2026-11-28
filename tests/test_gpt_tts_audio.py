@@ -279,3 +279,23 @@ def test_tinytts_acoustic_stage_starts_as_identity_and_learns():
     hp = ox.models.TinyTTS.hard_prosody(np.array([[[5.0, 0.3], [-1.0, -2.0]]], np.float32), np.array([[0.5, -9.0]], np.float32))
     np.testing.assert_allclose(hp, [[[3.0, 1.0, 0.5], [-1.0, 0.0, -3.0]]])
     assert tuple(m.energy(x).shape) == (2, 5)
+
+
+def test_tinytts_style_starts_as_a_no_op_and_learns():
+    n_ph, n = 12, 5
+    ox.manual_seed(4)
+    m = ox.models.TinyTTS(n_ph, n_mels=8, dim=32, heads=4, enc_layers=1, dec_layers=1, style_dim=4)
+    rng = np.random.default_rng(5)
+    T = lambda a: ox.from_numpy(np.ascontiguousarray(a))
+    ph, ws = T(rng.integers(1, n_ph, (2, n)).astype(np.int64)), T(rng.integers(0, 2, (2, n)).astype(np.int64))
+    vo, pm = T(np.array([0, 1], np.int64)), T(np.ones((2, n), bool))
+    style = T(rng.standard_normal((2, 4)).astype(np.float32))
+    plain = m.encode(ph, ws, vo, pm)[1].to_numpy()
+    styled = m.encode(ph, ws, vo, pm, style)[1]
+    np.testing.assert_allclose(styled.to_numpy(), plain, atol=1e-6)  # zero-initialised: a warm start is unchanged
+    styled.sum().backward()
+    g = m.style_w.grad.to_numpy()
+    assert np.abs(g).max() > 1e-6  # but it gets a gradient at once
+    with ox.gradients_off():
+        m.style_w.copy_(T(rng.standard_normal((4, 32)).astype(np.float32)))
+    assert np.abs(m.encode(ph, ws, vo, pm, style)[1].to_numpy() - plain).max() > 1e-3

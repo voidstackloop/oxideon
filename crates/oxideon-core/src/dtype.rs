@@ -297,12 +297,12 @@ impl fmt::Display for bf16 {
 // ---------------------------------------------------------------------------
 
 /// A scalar type that can be stored inside an Oxideon tensor.
-/// Truncating float→int conversion with torch-CPU semantics: values that are
+/// Truncating float→int conversion with reference CPU semantics: values that are
 /// NaN, infinite, or outside the `i64` range map to `i64::MIN` (the x86
-/// `cvttsd2si` invalid result, which is what torch produces on CPU);
+/// `cvttsd2si` invalid result, which is what the reference library produces on CPU);
 /// otherwise truncate toward zero.
 #[inline]
-fn float_to_i64_torch(v: f64) -> i64 {
+fn float_to_i64_reference(v: f64) -> i64 {
     if v.is_finite() && v > (i64::MIN as f64) && v < (i64::MAX as f64) {
         v as i64
     } else {
@@ -313,7 +313,7 @@ fn float_to_i64_torch(v: f64) -> i64 {
 /// 32-bit twin: invalid maps to `i32::MIN` directly (routing through `i64::MIN`
 /// would wrap the low bits to 0 instead).
 #[inline]
-fn float_to_i32_torch(v: f64) -> i32 {
+fn float_to_i32_reference(v: f64) -> i32 {
     if v.is_finite() && v > (i32::MIN as f64) && v < (i32::MAX as f64) {
         v as i32
     } else {
@@ -369,8 +369,8 @@ impl Element for u8 {
     const DTYPE: DType = DType::U8;
     #[inline]
     fn from_f64(v: f64) -> Self {
-        // Torch routes float->u8 through i64 (truncate, then wrap low bits).
-        float_to_i64_torch(v) as u8
+        // the reference library routes float->u8 through i64 (truncate, then wrap low bits).
+        float_to_i64_reference(v) as u8
     }
     #[inline]
     fn to_f64(self) -> f64 {
@@ -387,8 +387,8 @@ impl Element for i8 {
     const DTYPE: DType = DType::I8;
     #[inline]
     fn from_f64(v: f64) -> Self {
-        // Torch routes float -> small integer through i64 (truncate, then wrap the low bits).
-        float_to_i64_torch(v) as i8
+        // the reference library routes float -> small integer through i64 (truncate, then wrap the low bits).
+        float_to_i64_reference(v) as i8
     }
     #[inline]
     fn to_f64(self) -> f64 {
@@ -404,8 +404,8 @@ impl Element for i16 {
     const DTYPE: DType = DType::I16;
     #[inline]
     fn from_f64(v: f64) -> Self {
-        // Torch routes float -> small integer through i64 (truncate, then wrap the low bits).
-        float_to_i64_torch(v) as i16
+        // the reference library routes float -> small integer through i64 (truncate, then wrap the low bits).
+        float_to_i64_reference(v) as i16
     }
     #[inline]
     fn to_f64(self) -> f64 {
@@ -421,8 +421,8 @@ impl Element for u16 {
     const DTYPE: DType = DType::U16;
     #[inline]
     fn from_f64(v: f64) -> Self {
-        // Torch routes float -> small integer through i64 (truncate, then wrap the low bits).
-        float_to_i64_torch(v) as u16
+        // the reference library routes float -> small integer through i64 (truncate, then wrap the low bits).
+        float_to_i64_reference(v) as u16
     }
     #[inline]
     fn to_f64(self) -> f64 {
@@ -438,8 +438,8 @@ impl Element for u32 {
     const DTYPE: DType = DType::U32;
     #[inline]
     fn from_f64(v: f64) -> Self {
-        // Torch routes float -> small integer through i64 (truncate, then wrap the low bits).
-        float_to_i64_torch(v) as u32
+        // the reference library routes float -> small integer through i64 (truncate, then wrap the low bits).
+        float_to_i64_reference(v) as u32
     }
     #[inline]
     fn to_f64(self) -> f64 {
@@ -454,8 +454,8 @@ impl Element for u64 {
     const DTYPE: DType = DType::U64;
     #[inline]
     fn from_f64(v: f64) -> Self {
-        // Torch routes float -> small integer through i64 (truncate, then wrap the low bits).
-        if v >= 9.223_372_036_854_776e18 { v as u64 } else { float_to_i64_torch(v) as u64 }
+        // the reference library routes float -> small integer through i64 (truncate, then wrap the low bits).
+        if v >= 9.223_372_036_854_776e18 { v as u64 } else { float_to_i64_reference(v) as u64 }
     }
     #[inline]
     fn to_f64(self) -> f64 {
@@ -483,8 +483,8 @@ impl Element for i32 {
     const DTYPE: DType = DType::I32;
     #[inline]
     fn from_f64(v: f64) -> Self {
-        // Truncate toward zero; NaN/inf/overflow land on INT32_MIN like torch.
-        float_to_i32_torch(v)
+        // Truncate toward zero; NaN/inf/overflow land on INT32_MIN.
+        float_to_i32_reference(v)
     }
     #[inline]
     fn to_f64(self) -> f64 {
@@ -501,7 +501,7 @@ impl Element for i64 {
     const DTYPE: DType = DType::I64;
     #[inline]
     fn from_f64(v: f64) -> Self {
-        float_to_i64_torch(v)
+        float_to_i64_reference(v)
     }
     #[inline]
     fn to_f64(self) -> f64 {
@@ -641,8 +641,8 @@ mod tests {
     use crate::tensor::Tensor;
 
     #[test]
-    fn int_narrowing_wraps_like_torch() {
-        // low-bit truncation, exact beyond 2^53 (torch-verified)
+    fn int_narrowing_wraps_like_reference() {
+        // low-bit truncation, exact beyond 2^53 (reference-verified)
         let x = Tensor::from_slice(
             &[(1i64 << 60) + 7, -(1i64 << 60) - 7, 1i64 << 40, -1, 0],
             &[5],
@@ -659,9 +659,9 @@ mod tests {
     }
 
     #[test]
-    fn float_to_int_matches_torch_cpu() {
+    fn float_to_int_matches_reference_cpu() {
         // truncation toward zero; NaN/inf/out-of-range land on INT_MIN like
-        // x86 cvttsd2si; u8 wraps through i64 (all torch-verified).
+        // x86 cvttsd2si; u8 wraps through i64 (all reference-verified).
         let x = Tensor::from_slice(
             &[
                 1.9,
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn float_to_bool_and_half_edges() {
-        // only exact zeros are false; NaN/inf are true (torch-verified)
+        // only exact zeros are false; NaN/inf are true (reference-verified)
         let x = Tensor::from_slice(
             &[
                 1.9,
@@ -710,7 +710,7 @@ mod tests {
             x.to_dtype(DType::Bool).unwrap().to_vec::<bool>().unwrap(),
             vec![true, true, true, true, true, false, false]
         );
-        // float16 overflow saturates to inf, NaN survives (torch-verified)
+        // float16 overflow saturates to inf, NaN survives (reference-verified)
         let h = Tensor::from_slice(&[1e10, -1e10, f64::NAN], &[3]).unwrap();
         let back = h
             .to_dtype(DType::F16)
@@ -724,8 +724,8 @@ mod tests {
     }
 
     #[test]
-    fn int_to_float_rounds_like_torch() {
-        // round-to-nearest on values f32 cannot represent (torch-verified 2^60)
+    fn int_to_float_rounds_like_reference() {
+        // round-to-nearest on values f32 cannot represent (reference-verified 2^60)
         let x = Tensor::from_slice(&[(1i64 << 60) + 7, -((1i64 << 60) + 7)], &[2]).unwrap();
         let bits: Vec<u32> = x
             .to_dtype(DType::F32)
@@ -758,7 +758,7 @@ mod tests {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // 8-bit floats: `f8e4m3` (E4M3FN: no infinities, one NaN pattern, max 448) and `f8e5m2` (IEEE-like, max 57344), with
-// round-to-nearest-even and torch's overflow behaviour (E4M3FN saturates at +-448, E5M2 goes to infinity).
+// round-to-nearest-even and the reference library's overflow behaviour (E4M3FN saturates at +-448, E5M2 goes to infinity).
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// Decodes one code of a minifloat with `ebits` exponent bits and `mbits` mantissa bits.
@@ -783,14 +783,14 @@ fn minifloat_decode(code: u8, ebits: u32, mbits: u32, bias: i32, fn_variant: boo
 /// Encodes with round-to-nearest-even by searching the sorted table of non-negative finite codes.
 fn minifloat_encode(v: f32, ebits: u32, mbits: u32, bias: i32, fn_variant: bool) -> u8 {
     let sign_bit = 1u8 << (ebits + mbits);
-    let nan = (((1u8 << ebits) - 1) << mbits) | ((1u8 << mbits) - 1); // 0x7F for both formats, like torch
+    let nan = (((1u8 << ebits) - 1) << mbits) | ((1u8 << mbits) - 1); // 0x7F for both formats
     if v.is_nan() {
         return nan;
     }
     let (neg, a) = (v.is_sign_negative(), v.abs());
     let max_code: u8 = if fn_variant { sign_bit - 2 } else { (((1u8 << ebits) - 1) << mbits) - 1 };
     let table = |c: u8| minifloat_decode(c, ebits, mbits, bias, fn_variant);
-    // torch saturates E4M3FN (no infinities) at its largest finite value; E5M2 overflows to infinity
+    // the reference library saturates E4M3FN (no infinities) at its largest finite value; E5M2 overflows to infinity
     let overflow = if fn_variant { max_code } else { ((1u8 << ebits) - 1) << mbits };
     let code = if a.is_infinite() {
         overflow
@@ -862,8 +862,8 @@ macro_rules! minifloat_type {
     };
 }
 
-minifloat_type!(f8e4m3, "8-bit float E4M3FN (`torch.float8_e4m3fn`): 1 sign, 4 exponent, 3 mantissa bits, no infinities.", 4, 3, 7, true, 0x38);
-minifloat_type!(f8e5m2, "8-bit float E5M2 (`torch.float8_e5m2`): 1 sign, 5 exponent, 2 mantissa bits, IEEE-style infinities.", 5, 2, 15, false, 0x3C);
+minifloat_type!(f8e4m3, "8-bit float E4M3FN: 1 sign, 4 exponent, 3 mantissa bits, no infinities.", 4, 3, 7, true, 0x38);
+minifloat_type!(f8e5m2, "8-bit float E5M2: 1 sign, 5 exponent, 2 mantissa bits, IEEE-style infinities.", 5, 2, 15, false, 0x3C);
 
 #[cfg(test)]
 mod fp8_tests {
@@ -894,7 +894,7 @@ mod fp8_tests {
     }
 
     #[test]
-    fn rounding_ties_to_even_and_overflow_follow_torch() {
+    fn rounding_ties_to_even_and_overflow_follow_reference() {
         // between 1.0 (0x38) and 1.125 (0x39): the midpoint 1.0625 ties to the even code 0x38
         assert_eq!(f8e4m3::from_f32(1.0625).0, 0x38);
         assert_eq!(f8e4m3::from_f32(1.0626).0, 0x39);

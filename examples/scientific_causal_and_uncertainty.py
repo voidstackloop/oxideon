@@ -39,7 +39,7 @@ def main():
     X[:, 4] += X[:, 3] * W_true[3, 4]
     X[:, 5] += X[:, 4] * W_true[4, 5]
 
-    X_tensor = ox.Tensor.from_numpy(X)
+    X_tensor = ox.NdArray.from_numpy(X)
     print(f"  Observational data: {n_samples} samples across {d_vars} variables")
 
     # Run NOTEARS continuous optimization
@@ -65,7 +65,7 @@ def main():
     exp_logits = np.exp(raw_logits - np.max(raw_logits, axis=-1, keepdims=True))
     ensemble_probs = exp_logits / np.sum(exp_logits, axis=-1, keepdims=True)
 
-    probs_tensor = ox.Tensor.from_numpy(ensemble_probs)
+    probs_tensor = ox.NdArray.from_numpy(ensemble_probs)
     total_entropy, aleatoric, epistemic = ox.decompose_uncertainty(probs_tensor)
 
     print(f"  Ensemble members: {n_ensemble}, Batch size: {n_batch}, Classes: {n_classes}")
@@ -85,9 +85,9 @@ def main():
     # Right censoring: 80% observed death events, 20% censored
     events = (np.random.rand(n_patients) > 0.2).astype(np.float32)
 
-    risk_tensor = ox.Tensor.from_numpy(true_risk)
-    durations_tensor = ox.Tensor.from_numpy(durations)
-    events_tensor = ox.Tensor.from_numpy(events)
+    risk_tensor = ox.NdArray.from_numpy(true_risk)
+    durations_tensor = ox.NdArray.from_numpy(durations)
+    events_tensor = ox.NdArray.from_numpy(events)
 
     # Negative of duration correlates with higher risk
     c_index = ox.concordance_index(risk_tensor, durations_tensor, events_tensor)
@@ -105,8 +105,8 @@ def main():
     adj_b = (np.random.rand(n_nodes, n_nodes) > 0.5).astype(np.float32)
     adj_b = np.triu(adj_b, 1) + np.triu(adj_b, 1).T
 
-    tensor_a = ox.Tensor.from_numpy(adj_a)
-    tensor_b = ox.Tensor.from_numpy(adj_b)
+    tensor_a = ox.NdArray.from_numpy(adj_a)
+    tensor_b = ox.NdArray.from_numpy(adj_b)
 
     rw_kernel_val = ox.random_walk_kernel(tensor_a, tensor_b, num_steps=4, decay=0.05)
     print(f"  Computed topological similarity between two {n_nodes}-node networks")

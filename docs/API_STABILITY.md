@@ -11,7 +11,7 @@ how stability is earned, and what compatibility users can expect.
 
 | Tier | Name | Meaning |
 |---|---|---|
-| 1 | Hardened | Covered by dedicated bug-hunt regression batches (`tests/test_bug_hunt_*.py`, fail-pre-fix) plus oracle parity tests against PyTorch/NumPy/SciPy where applicable. Behavior changes here are treated as bugs until proven otherwise. |
+| 1 | Hardened | Covered by dedicated bug-hunt regression batches (`tests/test_bug_hunt_*.py`, fail-pre-fix) plus oracle parity tests against NumPy/SciPy where applicable. Behavior changes here are treated as bugs until proven otherwise. |
 | 2 | Covered | Exercised by `tests/` and pinned in the generated stubs, but without a dedicated adversarial hunt. Tested behavior holds; untested corners may still be fixed (including behavior fixes) without a deprecation period. |
 | 3 | Provisional | New, fully tested API whose *shape* may still evolve based on user feedback. Behavior is tested; names and signatures carry no compatibility promise yet. |
 | 4 | Experimental | May change or disappear without notice. Do not build durable dependencies on it. |
@@ -32,7 +32,7 @@ plus the Rust core behind `cargo test`):
 - `ox.fx` (Batches CQ/CS: tracing, node/proxy guards)
 - `ox.distributions`, `ox.linalg` (Batches CQ/CR, incl. no-SciPy LU fallback)
 - `ox.losses`, `ox.init`, `ox.kernels`, `ox.spatial` (Batch CR)
-- `ox.ao.quantization`, `ox.quant_compression`, `ox.bitnet`, `ox.checkpoint`
+- `ox.ao.quantization`, `ox.quant_compression`, `ox.bitnet`, `ox.recompute_in_backward`
   (Batch CS, incl. QAT borrow-and-restore and checkpoint RNG restore)
 - `ox.distributed`, `ox.memory` (Batch CU: collective op/dtype validation,
   reduce-scatter semantics, parallel-container gather paths, KVMemoryBank
@@ -40,7 +40,7 @@ plus the Rust core behind `cargo test`):
 - `ox.nn` normalization/exotic layers + `ox.functional` pooling/pad/LRN
   (Batch CV: BatchNorm/GroupNorm/margin-loss/PReLU/adaptive-max/LPPool/
   pad/LRN gradient flow restored, Flatten dims, CTCLoss plumbing —
-  all torch-parity verified)
+  all reference behaviour verified)
 - Rust tensor/autograd core (`cargo test --workspace`: 2013 tests green)
 
 Earlier dated `BUG_HUNT_*.md` logs record additional hardened surface from
@@ -69,7 +69,7 @@ suite, hunts pending.
    `TypeError` / `RuntimeError`; no bare `assert`s, no bare `IndexError`
    from validated entry points. Error *types* for documented misuse are
    part of the contract; messages may improve.
-2. **Oracle parity intent.** Where PyTorch/NumPy/SciPy define the
+2. **Oracle parity intent.** Where NumPy/SciPy define the
    semantics (optimizers, schedulers, linalg, distributions, stats),
    matching them is the spec; divergence is a bug (file it with a
    reproducer against the oracle).

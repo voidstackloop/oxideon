@@ -1,4 +1,4 @@
-//! A minimal FlatBuffers builder (back-to-front, like the reference implementation) used by the TensorFlow Lite exporter.
+//! A minimal FlatBuffers builder (back-to-front, like the reference implementation) used by the `.tflite` exporter.
 //!
 //! Offsets are measured from the *end* of the buffer being built, so an object's offset is the number of bytes written
 //! once it is complete. Tables are written without vtable deduplication.

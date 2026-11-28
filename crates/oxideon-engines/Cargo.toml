@@ -11,8 +11,26 @@ readme = "../../README.md"
 keywords = ["science", "physics", "simulation"]
 categories = ["science", "mathematics"]
 
+[features]
+# Production cryptography backed by vetted crates (see `crypto::secure`): ML-KEM, Feldman VSS, Groth16 zk-SNARKs.
+secure-crypto = ["dep:libcrux-ml-kem", "dep:vsss-rs", "dep:bellman", "dep:groth16", "dep:bls12_381", "dep:ff", "dep:group", "dep:rand_core", "dep:getrandom", "dep:zeroize", "dep:sha2"]
+# Fully homomorphic encryption on Zama's tfhe-rs (needs Rust >= 1.91; BSD-3-Clause-Clear, commercial use needs a Zama patent license).
+fhe = ["dep:tfhe"]
+
 [dependencies]
 oxideon-core.workspace = true
+libcrux-ml-kem = { version = "0.0.12", optional = true, default-features = false, features = ["std", "mlkem512", "mlkem768", "mlkem1024"] }
+vsss-rs = { version = "6", optional = true, default-features = false, features = ["std", "zeroize", "curve"] }
+bellman = { version = "0.15", optional = true }
+groth16 = { version = "0.2", optional = true }
+bls12_381 = { version = "0.9", optional = true }
+ff = { version = "0.14", optional = true }
+group = { version = "0.14", optional = true }
+rand_core = { version = "0.10", optional = true }
+getrandom = { version = "0.4", optional = true, features = ["sys_rng"] }
+zeroize = { version = "1.8", optional = true }
+sha2 = { version = "0.10", optional = true }
+tfhe = { version = "1.8", optional = true, features = ["integer"] }
 
 [lints]
 workspace = true

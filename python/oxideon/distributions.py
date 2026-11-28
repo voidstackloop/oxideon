@@ -1310,6 +1310,73 @@ _moments(LowRankMultivariateNormal, lambda d: d.loc_np, _lowrank_variance)
 
 
 # ---------------------------------------------------------------------------
+# closed-form entropies (only attached where a class has none of its own)
+# ---------------------------------------------------------------------------
+
+def _entropy(cls, fn):
+    if cls.entropy is Distribution.entropy:
+        cls.entropy = lambda self: _wrap(np.asarray(fn(self), dtype=np.float64))
+
+
+def _binomial_entropy(d):
+    n = np.broadcast_to(d.count_np, d.batch_shape).astype(np.int64)
+    p = np.broadcast_to(d.probs_np, d.batch_shape).astype(np.float64)
+    k = np.arange(int(n.max()) + 1 if n.size else 1, dtype=np.float64).reshape((-1,) + (1,) * n.ndim)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lp = _lg(n + 1) - _lg(k + 1) - _lg(np.maximum(n - k, 0) + 1) + k * np.log(p) + (n - k) * np.log1p(-p)
+        lp = np.where(((k == 0) & (p == 0.0)) | ((k == n) & (p == 1.0)), 0.0, lp)  # point masses: log 1
+        term = np.where((k <= n) & np.isfinite(lp), np.exp(lp) * lp, 0.0)
+    return -term.sum(0)
+
+
+_CB_LIMS = (0.499, 0.501)
+
+
+def _cb_parts(d):
+    p = np.asarray(d.probs_np, dtype=np.float64)
+    outside = (p <= _CB_LIMS[0]) | (p >= _CB_LIMS[1])
+    cut = np.where(outside, p, _CB_LIMS[0])
+    return p, outside, cut, np.log1p(-cut) - np.log(cut)
+
+
+def _cb_mean(d):
+    p, outside, cut, l = _cb_parts(d)
+    x = p - 0.5
+    return np.where(outside, cut / (2 * cut - 1) + 1 / l, 0.5 + (1 / 3 + 16 / 45 * x * x) * x)
+
+
+def _cb_variance(d):
+    p, outside, cut, l = _cb_parts(d)
+    x = (p - 0.5) ** 2
+    return np.where(outside, cut * (cut - 1) / (1 - 2 * cut) ** 2 + 1 / l ** 2, 1 / 12 - (1 / 15 - 128 / 945 * x) * x)
+
+
+def _cb_log_norm(d):
+    p, outside, cut, l = _cb_parts(d)
+    below = np.where(cut <= 0.5, cut, 0.0)
+    above = np.where(cut >= 0.5, cut, 1.0)
+    log_norm = np.log(np.abs(l)) - np.where(cut <= 0.5, np.log1p(-2 * below), np.log(2 * above - 1))
+    x = (p - 0.5) ** 2
+    return np.where(outside, log_norm, math.log(2.0) + (4 / 3 + 104 / 45 * x) * x)
+
+
+def _cb_entropy(d):
+    p = np.asarray(d.probs_np, dtype=np.float64)
+    l0, l1 = np.log1p(-p), np.log(p)
+    return _cb_mean(d) * (l0 - l1) - _cb_log_norm(d) - l0
+
+
+_entropy(LogNormal, lambda d: d.base.loc_np + 0.5 + 0.5 * np.log(2 * math.pi * d.base.scale_np ** 2))
+_entropy(HalfNormal, lambda d: 0.5 * np.log(math.pi * d.scale_np ** 2 / 2) + 0.5)
+_entropy(HalfCauchy, lambda d: np.log(2 * math.pi * d.scale_np))
+_entropy(Weibull, lambda d: _EULER * (1 - 1 / d.conc_np) + np.log(d.scale_np / d.conc_np) + 1)
+_entropy(Geometric, lambda d: (-(1 - d.probs_np) * np.log1p(-d.probs_np) - d.probs_np * np.log(d.probs_np)) / d.probs_np)
+_entropy(Binomial, _binomial_entropy)
+_entropy(ContinuousBernoulli, _cb_entropy)
+_moments(ContinuousBernoulli, _cb_mean, _cb_variance)
+
+
+# ---------------------------------------------------------------------------
 # Transforms
 # ---------------------------------------------------------------------------
 

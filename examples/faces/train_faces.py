@@ -39,7 +39,7 @@ def encode(captions, vocab, max_tokens):
 
 
 def put(x, device):  # 'cuda' is the native CUDA backend (`to_device`), 'gpu' the wgpu one (`to`)
-    t = ox.from_numpy(np.ascontiguousarray(x))
+    t = ox.from_ndarray(np.ascontiguousarray(x))
     return t if device == "cpu" else t.to_device(device) if device.startswith("cuda") else t.to(device)
 
 
@@ -87,7 +87,7 @@ def main():
         json.dump(vocab, open(vocab_path, "w"))
     tokens = encode(captions, vocab, a.max_tokens)
     size = images.shape[1]
-    ox.manual_seed(a.seed)
+    ox.seed_everything(a.seed)
     cfg = dict(vocab_size=len(vocab) + 3, max_tokens=a.max_tokens, size=size)
     model = ox.models.FaceFlow(**cfg)
     if a.init:
@@ -143,7 +143,7 @@ def main():
         opt.step()
         step += 1
         d = min(a.ema, (1 + step) / (10 + step))
-        with ox.no_grad():
+        with ox.gradients_off():
             for pe, p in zip(ema_model.parameters(), model.parameters()):
                 pe.copy_(pe * d + p * (1.0 - d))
         if step % 25 == 0:

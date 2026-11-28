@@ -12,7 +12,7 @@ run with `cargo run --release --example <name>`.
 | Example | What it shows | Run |
 |---|---|---|
 | `python_showcase.py` | Higher-order autograd, differentiable `pinv`, fused kernels, whole-loop Rust training, frontier models | `python3 examples/python_showcase.py` |
-| `class_style_neural_network.py` | Subclassing `ox.nn.Module`, residual blocks, `Sequential`/`ModuleList`/`ModuleDict`, hooks, freezing | `python3 examples/class_style_neural_network.py` |
+| `class_style_neural_network.py` | Subclassing `ox.nn.Unit`, residual blocks, `Series`/`UnitList`/`UnitDict`, hooks, freezing | `python3 examples/class_style_neural_network.py` |
 | `save_and_load_ai_model.py` | `ox.save_file` / `.load_file` SafeTensors checkpointing, metadata, bit-for-bit resume | `python3 examples/save_and_load_ai_model.py` |
 
 ### LLMs, serving & state-space models
@@ -55,7 +55,7 @@ run with `cargo run --release --example <name>`.
 |---|---|---|
 | `uncertainty_and_interpretability.py` | `DirichletLoss` (Evidential DL), `decompose_uncertainty` (aleatoric vs epistemic), `TCAV`, `IntegratedHessians` | `python3 examples/uncertainty_and_interpretability.py` |
 | `synthetic_tabular_generation.py` | `DifferentialPrivacySynthesizer` ($\epsilon$-Laplace mechanism), `GaussianCopulaSynthesizer`, correlation preservation | `python3 examples/synthetic_tabular_generation.py` |
-| `python_interop_showcase.py` | NumPy, PyTorch (+DLPack, state_dict), PIL, Pandas, Polars, NetworkX, SymPy, unified pipeline | `python3 examples/python_interop_showcase.py` |
+| `python_interop_showcase.py` | NumPy, other tensor libraries (+DLPack, state dict), PIL, Pandas, Polars, NetworkX, SymPy, unified pipeline | `python3 examples/python_interop_showcase.py` |
 | `python_hardware_mixing.py` | `HardwareManager`, CPU/GPU/CUDA/TPU placement, `AutoDeviceMixer`, sharded pipeline | `python3 examples/python_hardware_mixing.py` |
 | `python_physics_and_science.py` | Sedov-Taylor blast, LWE/BKZ lattices, Groth16 SNARK, Lawson fusion | `python3 examples/python_physics_and_science.py` |
 | `scientific_causal_and_uncertainty.py` | NOTEARS DAG discovery, uncertainty decomposition, Cox survival, graph kernels | `python3 examples/scientific_causal_and_uncertainty.py` |

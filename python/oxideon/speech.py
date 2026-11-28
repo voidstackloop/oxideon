@@ -609,11 +609,12 @@ def beam_rescore(
 def ctc_forced_align(
     log_probs: Any, targets: Sequence[int], blank: int = 0
 ) -> Tuple[List[int], List[Tuple[int, int]]]:
-    """Viterbi CTC forced alignment of emissions to a target sequence.
+    """Viterbi CTC forced alignment of emissions to a target sequence (runs in Rust).
 
     Args:
         log_probs: [T, C] log-probabilities. targets: [U] non-blank ids.
-        blank: Blank id. Requires T >= 2 * U + 1.
+        blank: Blank id. Requires T >= U + (number of adjacent repeated targets), the CTC minimum (it used to
+            demand T >= 2U + 1, refusing alignments that need no blanks).
 
     Returns:
         (frame_labels [T] over the blank-interleaved alphabet, segments [(s, e)]
@@ -635,8 +636,26 @@ def ctc_forced_align(
     for v in tgt:
         ext += [v, int(blank)]
     n_frames, n_states = lp.shape[0], len(ext)
-    if n_frames < n_states:
-        raise ValueError(f"need T >= 2U+1 = {n_states}, got T = {n_frames}")
+    min_frames = len(tgt) + sum(1 for a, b in zip(tgt, tgt[1:]) if a == b)
+    if n_frames < min_frames:
+        raise ValueError(f"need T >= U + repeats = {min_frames}, got T = {n_frames}")
+    try:
+        from .oxideon import _ctc_forced_align
+    except ImportError:
+        path = _ctc_viterbi_py(lp, ext, int(blank))
+    else:
+        path = [int(v) for v in _ctc_forced_align(lp.ravel().tolist(), n_frames, lp.shape[1], tgt, int(blank))]
+    labels = [ext[s] for s in path]
+    spans: Dict[int, List[int]] = {}
+    for t, st in enumerate(path):
+        if st % 2:
+            spans.setdefault(st // 2, [t, t])[1] = t
+    return labels, [tuple(spans[u]) for u in range(len(tgt))]
+
+
+def _ctc_viterbi_py(lp: np.ndarray, ext: List[int], blank: int) -> List[int]:
+    """Reference Viterbi used when the native `_ctc_forced_align` is unavailable (same tie-breaking)."""
+    n_frames, n_states = lp.shape[0], len(ext)
     neg = float("-inf")
     dp = np.full((n_frames, n_states), neg)
     bp = np.zeros((n_frames, n_states), dtype=np.int64)
@@ -648,22 +667,19 @@ def ctc_forced_align(
             cands = [(dp[t - 1, s], s)]
             if s - 1 >= 0:
                 cands.append((dp[t - 1, s - 1], s - 1))
-            if s - 2 >= 0 and ext[s] != int(blank) and ext[s] != ext[s - 2]:
+            if s - 2 >= 0 and ext[s] != blank and ext[s] != ext[s - 2]:
                 cands.append((dp[t - 1, s - 2], s - 2))
             best_v, best_s = max(cands, key=lambda c: c[0])
             dp[t, s] = best_v + lp[t, ext[s]]
             bp[t, s] = best_s
     end = n_states - 1 if dp[-1, n_states - 1] >= dp[-1, n_states - 2] else n_states - 2
+    if dp[-1, end] == neg:
+        raise ValueError("no valid CTC alignment")
     path = [0] * n_frames
     path[-1] = end
     for t in range(n_frames - 2, -1, -1):
         path[t] = int(bp[t + 1, path[t + 1]])
-    labels = [ext[s] for s in path]
-    segments = []
-    for u in range(len(tgt)):
-        frames = [t for t, s in enumerate(path) if s == 2 * u + 1]
-        segments.append((min(frames), max(frames)))
-    return labels, segments
+    return path
 
 
 _ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight",

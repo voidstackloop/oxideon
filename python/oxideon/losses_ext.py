@@ -9,7 +9,7 @@ Implements:
 29. InfoNCELoss: Self-supervised contrastive representation loss (Oord et al.)
 """
 
-from typing import Optional, Callable
+from typing import Any, Optional, Callable
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
@@ -58,16 +58,16 @@ class AdaptiveFocalLoss(Module):
             return _from_numpy(np.array([0.0], dtype=np.float32))
 
         b, c = logits.shape
-        probs = logits.softmax(-1)
         one_hot = np.zeros((b, c), dtype=np.float32)
         one_hot[np.arange(b), y] = 1.0
-        p_t = (probs * _from_numpy(one_hot)).sum(dim=-1).clamp(1e-7, 1.0 - 1e-7)
+        log_p_t = (logits.log_softmax(-1) * _from_numpy(one_hot)).sum(dim=-1)
+        p_t = log_p_t.exp()
 
-        focal_weight = (1.0 - p_t).pow(self.gamma)
+        focal_weight = (1.0 - p_t).clamp(0.0, 1.0).pow(self.gamma)
         if self.alpha is not None:
             focal_weight = focal_weight * float(self.alpha)
 
-        loss = -(focal_weight * p_t.log()).mean()
+        loss = -(focal_weight * log_p_t).mean()
         return loss.reshape([1])
 
 
@@ -92,8 +92,7 @@ class LabelSmoothingCrossEntropy(Module):
         if b == 0:
             return _from_numpy(np.array([0.0], dtype=np.float32))
 
-        probs = logits.softmax(-1).clamp(1e-9, 1.0)
-        log_probs = probs.log()
+        log_probs = logits.log_softmax(-1)  # a clamp on probs would zero the gradient of confident mistakes
 
         one_hot = np.zeros((b, c), dtype=np.float32)
         one_hot[np.arange(b), y] = 1.0
@@ -147,7 +146,7 @@ class RankNetLoss(Module):
             raise ValueError(f"Length mismatch: score_i {s_i.shape[0]}, score_j {s_j.shape[0]}, target_ij {y_ij.shape[0]}")
 
         s_diff = (s_i - s_j) * self.sigma
-        softplus_neg = ((-s_diff).clamp(-30.0, 30.0).exp() + 1.0).log()
+        softplus_neg = (s_diff * -1.0).softplus()  # stable log(1 + e^-s); the old clamp at 30 flattened the loss
         loss = ((1.0 - y_ij) * s_diff + softplus_neg).mean()
         return loss.reshape([1])
 
@@ -178,19 +177,16 @@ class InfoNCELoss(Module):
             pos_sim = (q_norm * k_pos_norm).sum(dim=-1, keepdim=True) * (1.0 / self.temperature)
             neg_sim = q_norm.unsqueeze(1).matmul(k_neg_norm.transpose(1, 2)).squeeze(1) * (1.0 / self.temperature)
             all_sim = _Tensor.cat([pos_sim, neg_sim], dim=-1)
-            probs = all_sim.softmax(-1)
-            b, m_plus_1 = probs.shape
+            log_probs = all_sim.log_softmax(-1)
+            b, m_plus_1 = log_probs.shape
             sel = np.zeros((b, m_plus_1), dtype=np.float32)
             sel[:, 0] = 1.0
-            pos_probs = (probs * _from_numpy(sel)).sum(dim=-1)
-            return (-(pos_probs + 1e-9).log().mean()).reshape([1])
+            return (-(log_probs * _from_numpy(sel).to(log_probs.dtype)).sum(dim=-1).mean()).reshape([1])
         else:
             b = q_norm.shape[0]
             all_sim = q_norm.matmul(k_pos_norm.transpose(0, 1)) * (1.0 / self.temperature)
-            probs = all_sim.softmax(-1)
-            eye = _from_numpy(np.eye(b, dtype=np.float32))
-            pos_probs = (probs * eye).sum(dim=-1)
-            return (-(pos_probs + 1e-9).log().mean()).reshape([1])
+            eye = _from_numpy(np.eye(b)).to(all_sim.dtype)
+            return (-(all_sim.log_softmax(-1) * eye).sum(dim=-1).mean()).reshape([1])
 
 
 __all__ = [
@@ -201,3 +197,101 @@ __all__ = [
     "RankNetLoss",
     "InfoNCELoss",
 ]
+
+
+# ---------------------------------------------------------------- more loss functions (differentiable, built from tensor ops)
+def _reduce(x: _Tensor, reduction: str) -> _Tensor:
+    if reduction == "mean":
+        return x.mean()
+    if reduction == "sum":
+        return x.sum()
+    if reduction == "none":
+        return x
+    raise ValueError(f"reduction must be 'mean', 'sum' or 'none', got {reduction!r}")
+
+
+def log_cosh_loss(pred: _Tensor, target: _Tensor, reduction: str = "mean") -> _Tensor:
+    """`log(cosh(pred - target))`, computed stably as `|d| + softplus(-2|d|) - log 2`: quadratic near 0, linear
+    far away."""
+    d = (pred - target).abs()
+    return _reduce(d + (d * -2.0).softplus() - float(np.log(2.0)), reduction)
+
+
+def squared_hinge_loss(pred: _Tensor, target: _Tensor, reduction: str = "mean") -> _Tensor:
+    """`max(0, 1 - target * pred)^2` with targets in {-1, +1} (0/1 targets are mapped to -1/+1)."""
+    y = target * 2.0 - 1.0 if float(target.min().item()) >= 0.0 else target
+    return _reduce((1.0 - y * pred).relu() ** 2, reduction)
+
+
+def categorical_hinge_loss(pred: _Tensor, target_onehot: _Tensor, reduction: str = "mean") -> _Tensor:
+    """`max(0, 1 + max_{wrong} pred - pred_{true})` per sample, from scores `[N, C]` and one-hot targets."""
+    pos = (pred * target_onehot).sum(-1)
+    neg = (pred - target_onehot * 1e9).max(-1)
+    neg = neg[0] if isinstance(neg, tuple) else getattr(neg, "values", neg)
+    return _reduce((1.0 + neg - pos).relu(), reduction)
+
+
+def mean_absolute_percentage_error(pred: _Tensor, target: _Tensor, eps: float = 1e-7, reduction: str = "mean") -> _Tensor:
+    """`100 * |target - pred| / max(|target|, eps)`."""
+    return _reduce((target - pred).abs() / target.abs().clamp(min=eps) * 100.0, reduction)
+
+
+def mean_squared_log_error(pred: _Tensor, target: _Tensor, reduction: str = "mean") -> _Tensor:
+    """`(log(1 + pred) - log(1 + target))^2` (inputs clamped at 0 first)."""
+    return _reduce(((pred.clamp(min=0.0) + 1.0).log() - (target.clamp(min=0.0) + 1.0).log()) ** 2, reduction)
+
+
+def tversky_loss(probs: _Tensor, target: _Tensor, alpha: float = 0.5, beta: float = 0.5, smooth: float = 1.0,
+                 reduction: str = "mean") -> _Tensor:
+    """`1 - (TP + s) / (TP + alpha FP + beta FN + s)` per sample and class for probabilities and binary / one-hot
+    targets `[N, C, ...]`, averaged over classes. `alpha = beta = 0.5` is the Dice loss; larger `beta` punishes
+    misses more."""
+    n, c = probs.shape[0], probs.shape[1]
+    p = probs.reshape([n, c, -1])
+    t = target.reshape([n, c, -1])
+    tp = (p * t).sum(-1)
+    fp = (p * (1.0 - t)).sum(-1)
+    fn = ((1.0 - p) * t).sum(-1)
+    score = (tp + smooth) / (tp + fp * alpha + fn * beta + smooth)
+    return _reduce((1.0 - score).mean(-1), reduction)
+
+
+def sampled_softmax_loss(weights: _Tensor, biases: _Tensor, labels: Any, inputs: _Tensor, num_sampled: int,
+                         num_classes: int, seed: Optional[int] = None, remove_accidental_hits: bool = True) -> _Tensor:
+    """Softmax cross-entropy over the true class plus `num_sampled` classes drawn uniformly without replacement,
+    for very large output layers: `weights [num_classes, d]`, `biases [num_classes]`, `labels [N]`, `inputs [N, d]`.
+    Logits are corrected by the log sampling probability. Returns `[N]` per-example losses (training only: at
+    evaluation use the full softmax)."""
+    num_sampled, num_classes = int(num_sampled), int(num_classes)
+    if not 1 <= num_sampled <= num_classes:
+        raise ValueError(f"num_sampled must be in [1, num_classes = {num_classes}], got {num_sampled}")
+    rng = np.random.default_rng(seed)
+    lab = np.asarray(labels.to_numpy() if isinstance(labels, _Tensor) else labels, dtype=np.int64).reshape(-1)
+    if lab.size and (lab.min() < 0 or lab.max() >= num_classes):
+        raise ValueError(f"labels must be in [0, {num_classes})")
+    sampled = rng.choice(int(num_classes), size=int(num_sampled), replace=False)
+    ids = _from_numpy(np.concatenate([lab, sampled]).astype(np.int64))
+    w = weights.index_select(0, ids)
+    b = biases.index_select(0, ids)
+    n = lab.shape[0]
+    true_logit = (inputs * w.narrow(0, 0, n)).sum(-1) + b.narrow(0, 0, n)
+    samp_logits = inputs.matmul(w.narrow(0, n, int(num_sampled)).mT) + b.narrow(0, n, int(num_sampled))
+    samp_logits = samp_logits - float(np.log(num_sampled / num_classes))
+    if remove_accidental_hits:
+        hit = (lab[:, None] == sampled[None, :])
+        if hit.any():
+            samp_logits = samp_logits + _from_numpy(np.where(hit, -1e9, 0.0).astype(np.float32)).to(samp_logits.dtype)
+    # the true class gets the same log expected-count correction as the samples (TF _compute_sampled_logits);
+    # log(1/C) here biased every true logit by +log(num_sampled)
+    true_logit = true_logit - float(np.log(num_sampled / num_classes))
+    logits = _cat([true_logit.unsqueeze(-1), samp_logits], -1)
+    return -logits.log_softmax(-1).narrow(-1, 0, 1).squeeze(-1)
+
+
+def _cat(ts, dim):
+    from . import cat
+    return cat(ts, dim)
+
+
+__all__ += ["log_cosh_loss", "squared_hinge_loss", "categorical_hinge_loss", "mean_absolute_percentage_error",
+            "mean_squared_log_error", "tversky_loss", "sampled_softmax_loss"]

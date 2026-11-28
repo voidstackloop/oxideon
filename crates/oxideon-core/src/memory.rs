@@ -1,5 +1,5 @@
 //! Allocator statistics: bytes of tensor storage currently alive, the peak since the last reset, and allocation counts
-//! (the CPU analogue of `torch.cuda.memory_allocated` / `max_memory_allocated`). Views share their base storage, so only
+//! (the CPU analogue of `memory_allocated` / `max_memory_allocated`). Views share their base storage, so only
 //! real buffers count; a buffer's bytes are returned when its last handle is dropped.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

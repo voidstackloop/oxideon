@@ -44,18 +44,15 @@ class ORPOLoss(Module):
             out_t = sft_loss if sft_loss is not None else _from_numpy(np.array([0.0], dtype=np.float32))
             return out_t, metrics
 
-        pi_w = policy_chosen_logps.reshape([-1]).clamp(-30.0, -1e-7)
-        pi_l = policy_rejected_logps.reshape([-1]).clamp(-30.0, -1e-7)
+        # log odds(y) = logp - log(1 - e^logp), with log(1 - e^x) = log(-expm1(x)) exact for every x < 0 (TRL's
+        # formula). The old clamp to [-30, 0) and the 1e-8 in the odds froze the loss for sequence log-probs below -30.
+        pi_w = policy_chosen_logps.reshape([-1]).clamp(max=-1e-7)
+        pi_l = policy_rejected_logps.reshape([-1]).clamp(max=-1e-7)
+        log_odds_w = pi_w - (pi_w.expm1() * -1.0).log()
+        log_odds_l = pi_l - (pi_l.expm1() * -1.0).log()
 
-        p_w = pi_w.exp()
-        p_l = pi_l.exp()
-
-        odds_w = p_w / (1.0 - p_w + 1e-8)
-        odds_l = p_l / (1.0 - p_l + 1e-8)
-
-        log_odds_ratio = (odds_w + 1e-8).log() - (odds_l + 1e-8).log()
-        sig_lor = log_odds_ratio.clamp(-30.0, 30.0).sigmoid()
-        or_loss = -(sig_lor + 1e-12).log()
+        log_odds_ratio = log_odds_w - log_odds_l
+        or_loss = (log_odds_ratio * -1.0).softplus()  # -log sigmoid(lor), stable for any lor
         mean_or_loss_t = or_loss.mean()
 
         total_loss_t = mean_or_loss_t * float(self.lambda_coeff)
@@ -108,14 +105,17 @@ class KTOLoss(Module):
             return _from_numpy(np.array([0.0], dtype=np.float32)), metrics
 
         pi_t = policy_logps.reshape([-1])
-        ref_t = reference_logps.reshape([-1])
+        ref_t = reference_logps.reshape([-1]).detach()  # the frozen reference model gets no gradient
         rewards_t = (pi_t - ref_t) * float(self.beta)
+        # TRL / the paper: sigmoid(beta * (log-ratio - z0)); kl_ref is the raw KL estimate, clamped at 0
+        z0 = max(float(kl_ref), 0.0) * float(self.beta)
 
-        loss_desirable_t = 1.0 - (rewards_t - float(kl_ref)).clamp(-30.0, 30.0).sigmoid()
-        loss_undesirable_t = 1.0 - (float(kl_ref) - rewards_t).clamp(-30.0, 30.0).sigmoid()
+        loss_desirable_t = 1.0 - (rewards_t - z0).sigmoid()
+        loss_undesirable_t = 1.0 - (rewards_t * -1.0 + z0).sigmoid()
 
-        des_mask = _from_numpy((lbls_np > 0.5).astype(np.float32))
-        undes_mask = _from_numpy((lbls_np <= 0.5).astype(np.float32))
+        # masks in the rewards' dtype (float32 masks broke float64 log-probs)
+        des_mask = _from_numpy((lbls_np > 0.5).astype(np.float64)).to(rewards_t.dtype)
+        undes_mask = _from_numpy((lbls_np <= 0.5).astype(np.float64)).to(rewards_t.dtype)
 
         weighted_loss_t = (
             des_mask * (loss_desirable_t * float(self.desirable_weight))
@@ -154,8 +154,10 @@ class SimPOLoss(Module):
         l = rejected_avg_logps.reshape([-1])
         if w.shape[0] != l.shape[0]:
             raise ValueError(f"Length mismatch: chosen has {w.shape[0]}, rejected has {l.shape[0]}")
-        logits = (w - l - self.gamma) * self.beta
-        loss_t = -(logits.clamp(-30.0, 30.0).sigmoid() + 1e-12).log().mean()
+        # SimPO (Meng et al., 2024): -log sigmoid(beta (w - l) - gamma), gamma the target margin outside beta
+        # (it was multiplied by beta, doubling the margin at the default beta = 2)
+        logits = (w - l) * self.beta - self.gamma
+        loss_t = (logits * -1.0).softplus().mean()
         metrics = {
             "simpo_loss": float(loss_t.to_numpy().flat[0]),
             "reward_margin": float(((w - l) * self.beta).mean().to_numpy().flat[0]),

@@ -10,7 +10,7 @@ import oxideon as ox
 
 
 def main() -> None:
-    ox.manual_seed(42)
+    ox.seed_everything(42)
     print("=========================================================================")
     print("  Oxideon Python -> Native Rust LLM Creation, Training & Generation")
     print("=========================================================================\n")

@@ -1,6 +1,6 @@
 //! Advanced Acceleration Device Choice, Topologies, and Introspection.
 //!
-//! Provides PyTorch-style device selection and introspection, extended to support complex
+//! Provides conventional device selection and introspection, extended to support complex
 //! accelerator topologies (CUDA, Apple Silicon Metal/MPS, Vulkan, TPU v4/v5e mesh coordinates,
 //! Groq/Cerebras/Ascend custom NPUs, and zero-memory Meta devices).
 

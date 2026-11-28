@@ -14,4 +14,4 @@ body:
     id: context
     attributes:
       label: Use case & context
-      description: Why is this useful, and how does PyTorch or another Rust crate handle it?
+      description: Why is this useful, and how do other libraries or Rust crates handle it?

@@ -1,7 +1,7 @@
 //! Thread-Local Device Context and Scoping.
 //!
 //! Allows setting and dynamically querying the current active device for the thread,
-//! matching `torch.set_default_device(...)` and scoped context managers.
+//! matching `set_default_device(...)` and scoped context managers.
 
 use std::cell::RefCell;
 

@@ -66,16 +66,16 @@ def build_alignment(frames, device):
     length = np.maximum(np.bincount(rows, minlength=n)[rows], 1)
     phase = np.zeros((1, T, 2), np.float32)
     phase[0, :, 0], phase[0, :, 1] = (np.arange(T) - start[rows]) / length, 1.0 / length
-    to = lambda x: _put(ox.from_numpy(np.ascontiguousarray(x)), device)
+    to = lambda x: _put(ox.from_ndarray(np.ascontiguousarray(x)), device)
     return to(A), to(phase), to(np.ones((1, T), bool))
 
 
 def synthesize(model, meta, lexicon, text, voice=0, speed=1.0, device="cpu", gl_iters=100, return_mel=False):
     ids, starts, unknown = phonemize(text, lexicon, meta["silence_id"])
-    to = lambda x, dt=None: _put(ox.from_numpy(np.ascontiguousarray(x if dt is None else x.astype(dt))), device)
+    to = lambda x, dt=None: _put(ox.from_ndarray(np.ascontiguousarray(x if dt is None else x.astype(dt))), device)
     ph, ws = to(np.array([ids], np.int64)), to(np.array([starts], np.int64))
     vo, pm = to(np.array([voice], np.int64)), to(np.ones((1, len(ids)), bool))
-    with ox.no_grad():
+    with ox.gradients_off():
         enc, log_dur = model.encode(ph, ws, vo, pm)
         frames = np.maximum(np.rint((np.expm1(log_dur.to("cpu").to_numpy()[0]) / speed)), 0).astype(np.int64)
         frames[np.array(ids) != meta["silence_id"]] = np.maximum(frames[np.array(ids) != meta["silence_id"]], 1)
@@ -84,7 +84,7 @@ def synthesize(model, meta, lexicon, text, voice=0, speed=1.0, device="cpu", gl_
     mel = np.exp(mel * meta["mel_std"] + meta["mel_mean"])  # [frames, mels] magnitudes
     fb = ox.audio.mel_filter_bank(n_mels=meta["n_mels"], n_fft=meta["n_fft"], sample_rate=meta["sample_rate"]).astype(np.float32)
     mag = np.maximum(np.linalg.pinv(fb) @ mel.T, 0.0).astype(np.float32)
-    wav = ox.audio.griffin_lim(ox.from_numpy(np.ascontiguousarray(mag)), n_fft=meta["n_fft"], hop_length=meta["hop"], n_iter=gl_iters, seed=0).to_numpy()
+    wav = ox.audio.griffin_lim(ox.from_ndarray(np.ascontiguousarray(mag)), n_fft=meta["n_fft"], hop_length=meta["hop"], n_iter=gl_iters, seed=0).to_numpy()
     wav = wav / max(1e-6, float(np.abs(wav).max())) * 0.9
     return (wav, mel, unknown) if return_mel else (wav, unknown)
 

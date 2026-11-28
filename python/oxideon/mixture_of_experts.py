@@ -22,21 +22,26 @@ class TopKGating(Module):
         self.w_gate = Linear(d_model, num_experts)
         self.w_noise = Linear(d_model, num_experts) if noisy_gating else None
         self._last_expert_weights: Optional[Tensor] = None
+        self.last_aux_loss: Optional[Tensor] = None
+        self.last_z_loss: Optional[Tensor] = None
 
     def forward(self, x: Tensor) -> Tuple[np.ndarray, np.ndarray, float, float]:
         """
         Returns:
             topk_indices: (B, top_k) expert assignments
             topk_weights: (B, top_k) normalized routing weights
-            aux_loss: Switch Transformer load balancing penalty
-            z_loss: Logit stabilization z-loss
+            aux_loss: Switch Transformer load balancing penalty (float)
+            z_loss: Logit stabilization z-loss (float)
+
+        The floats cannot train the router; the same two losses are kept as differentiable Tensors in
+        `last_aux_loss` and `last_z_loss` (add them to the training loss).
         """
         logits_t = self.w_gate(x)
 
         if self.noisy_gating and self.w_noise is not None:
             noise_logits = self.w_noise(x)
             noise_std = (noise_logits.clamp(-20.0, 20.0).exp() + 1.0).log()
-            noise_eps = _from_numpy(np.random.randn(*logits_t.shape).astype(np.float32))
+            noise_eps = _from_numpy(np.random.randn(*logits_t.shape)).to(logits_t.dtype)
             logits_t = logits_t + noise_std * noise_eps
 
         logits = logits_t.to_numpy()
@@ -58,7 +63,7 @@ class TopKGating(Module):
         # Differentiable masked expert routing weights of shape (B, num_experts)
         topk_mask = np.zeros_like(probs, dtype=np.float32)
         topk_mask[batch_indices, topk_indices] = 1.0
-        masked_probs_t = probs_t * _from_numpy(topk_mask)
+        masked_probs_t = probs_t * _from_numpy(topk_mask).to(probs_t.dtype)
         denom_t = masked_probs_t.sum(dim=-1, keepdim=True) + 1e-9
         self._last_expert_weights = masked_probs_t / denom_t
 
@@ -66,6 +71,13 @@ class TopKGating(Module):
         fraction_dispatched = np.mean(topk_mask, axis=0)
         mean_prob = np.mean(probs, axis=0)
         aux_loss = float(self.num_experts * np.sum(fraction_dispatched * mean_prob))
+        # differentiable twins: the dispatch fractions are constants (argmax), the mean router probability and the
+        # log-sum-exp carry the gradient, as in the Switch Transformer / ST-MoE losses
+        frac_t = _from_numpy(np.ascontiguousarray(fraction_dispatched, dtype=np.float64)).to(probs_t.dtype)
+        self.last_aux_loss = (probs_t.mean(dim=0) * frac_t).sum() * float(self.num_experts)
+        shift = _from_numpy(np.ascontiguousarray(max_l, dtype=np.float64)).to(logits_t.dtype)
+        lse_t = (logits_t - shift).exp().sum(dim=-1, keepdim=True).log() + shift
+        self.last_z_loss = (lse_t * lse_t).mean()
 
         return topk_indices, topk_weights, aux_loss, z_loss
 
@@ -103,31 +115,30 @@ class MoELayer(Module):
         x_2d = x.unsqueeze(0) if single else x.reshape([-1, orig_shape[-1]])
 
         topk_indices, topk_weights, aux_loss, z_loss = self.router(x_2d)
+        self.last_aux_loss = self.router.last_aux_loss
+        self.last_z_loss = self.router.last_z_loss
         expert_weights_t = self.router._last_expert_weights
 
-        total_out: Optional[Tensor] = None
+        # sparse dispatch: each expert runs only on the tokens routed to it (it ran on every token and multiplied
+        # the rest by zero, so the "sparse" layer cost num_experts dense MLPs)
+        total_out = x_2d * 0.0
         for e in range(self.num_experts):
-            if not np.any(topk_indices == e):
+            rows = np.nonzero(np.any(topk_indices == e, axis=-1))[0]
+            if rows.size == 0:
                 continue
-
-            h = self.experts_fc1[e](x_2d).relu()
+            rows_t = _from_numpy(rows.astype(np.int64))
+            h = self.experts_fc1[e](x_2d.index_select(0, rows_t)).relu()
             exp_out = self.experts_fc2[e](h)
 
             if expert_weights_t is not None:
-                e_mask = np.zeros((1, self.num_experts), dtype=np.float32)
-                e_mask[0, e] = 1.0
-                w_e = (expert_weights_t * _from_numpy(e_mask)).sum(dim=-1, keepdim=True)
+                w_e = expert_weights_t.index_select(0, rows_t).index_select(1, _from_numpy(np.array([e], dtype=np.int64)))
             else:
-                w_np = np.zeros((x_2d.shape[0], 1), dtype=np.float32)
+                w_np = np.zeros((x_2d.shape[0], 1))
                 b_idx, k_idx = np.where(topk_indices == e)
                 w_np[b_idx, 0] = topk_weights[b_idx, k_idx]
-                w_e = _from_numpy(w_np)
+                w_e = _from_numpy(np.ascontiguousarray(w_np[rows])).to(exp_out.dtype)
 
-            contrib = exp_out * w_e
-            total_out = contrib if total_out is None else (total_out + contrib)
-
-        if total_out is None:
-            total_out = x_2d * 0.0
+            total_out = total_out.index_add(0, rows_t, exp_out * w_e)
 
         if single:
             return total_out.squeeze(0), aux_loss, z_loss

@@ -58,6 +58,8 @@ class FeatureMatchingLoss(Module):
 
     def __init__(self, loss_type: str = "mse"):
         super().__init__()
+        if loss_type not in ("mse", "cosine"):
+            raise ValueError(f"loss_type must be 'mse' or 'cosine', got '{loss_type}'")
         self.loss_type = loss_type
 
     def forward(
@@ -104,7 +106,9 @@ class DistillationTrainer:
         self.optimizer.zero_grad()
 
         student_logits = self.student(x)
-        teacher_logits = self.teacher(x)
+        from .primitives import no_grad
+        with no_grad():  # the frozen teacher's forward needs no graph
+            teacher_logits = self.teacher(x)
 
         loss = self.distill_loss(student_logits, teacher_logits, y)
         loss.backward()

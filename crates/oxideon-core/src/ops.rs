@@ -19,7 +19,7 @@ use crate::layout::{
 };
 use crate::tensor::{Tensor, no_grad};
 
-/// Interpolation method for `quantile`/`nanquantile` (torch's five spellings).
+/// Interpolation method for `quantile`/`nanquantile` (the reference library's five spellings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuantileMethod {
     Linear,
@@ -52,7 +52,7 @@ pub(crate) enum DivKind {
     FloorDivide,
 }
 
-// Inherent `add`/`sub`/`mul`/`div`/`neg` mirror PyTorch's method API; std::ops traits
+// Inherent `add`/`sub`/`mul`/`div`/`neg` mirror the reference library's method API; std::ops traits
 // are also implemented below (returning `Result<Tensor>`).
 #[allow(clippy::should_implement_trait)]
 /// Direct max pooling of a contiguous `f32` image batch `[planes, h, w]` into `[planes, out_h, out_w]`. Padding never
@@ -231,7 +231,7 @@ unsafe fn wino_small_gemm(u: &[f32], v: &[f32], m: &mut [f32], c_out: usize, c_i
     use std::arch::x86_64::*;
     assert!(tt % 16 == 0 && u.len() >= c_out * c_in && v.len() >= c_in * tt && m.len() >= c_out * tt);
     if precise {
-        // 64 and more channels have error to spare (4.6x / 2.7x better than PyTorch with chains of 8, measured), so the chain totals are
+        // 64 and more channels have error to spare (4.6x / 2.7x better than the reference library with chains of 8, measured), so the chain totals are
         // combined half as often; below 32 the margin is thin and the shorter chains stay
         unsafe {
             if c_in >= 32 {
@@ -711,7 +711,7 @@ impl Tensor {
         ))
     }
 
-    /// torch-style `.to(...)`: accepts a device (`&Device`, `Device`, `"cuda:0"`), a dtype, a `(device, dtype)` pair,
+    /// conventional `.to(...)`: accepts a device (`&Device`, `Device`, `"cuda:0"`), a dtype, a `(device, dtype)` pair,
     /// or another tensor (takes its device and dtype). Differentiable; a no-op clone when nothing changes.
     pub fn to<T: ToTarget>(&self, target: T) -> Result<Tensor> {
         let (dev, dt) = target.resolve(self)?;
@@ -1009,7 +1009,7 @@ impl Tensor {
     }
 
     /// Zero-copy removal of a size-1 dimension at `axis`. Errors when the
-    /// dimension is not 1, like PyTorch (a silent no-op would hide shape bugs).
+    /// dimension is not 1 (a silent no-op would hide shape bugs).
     pub fn squeeze_axis(&self, axis: isize) -> Result<Tensor> {
         let ax = normalize_axis("squeeze_axis", axis, self.ndim())?;
         if self.shape()[ax] != 1 {
@@ -1360,7 +1360,7 @@ impl Tensor {
         self.run_unary("powf", UnaryOp::Powf(p), move |g, x, _| {
             let raw = g.mul(&x.powf(p - 1.0)?.mul_scalar(p)?)?;
             if p == 0.0 {
-                // Torch parity: d(x^0)/dx = 0 everywhere including x = 0,
+                // reference behaviour: d(x^0)/dx = 0 everywhere including x = 0,
                 // where the raw form gives 0 * inf = NaN.
                 let x_zero = x.eq_tensor(&x.zeros_like()?)?;
                 Tensor::where_cond(&x_zero, &g.zeros_like()?, &raw)
@@ -1397,10 +1397,10 @@ impl Tensor {
             )));
         }
         self.run_unary("clamp", UnaryOp::Clamp(min, max), move |g, x, _| {
-            // torch.clamp: the gradient passes wherever min <= x <= max (bounds included)
+            // clamp: the gradient passes wherever min <= x <= max (bounds included)
             let lo = x.full_like(min)?;
             let hi = x.full_like(max)?;
-            // (x >= min) & (x <= max): false for NaN, so NaN inputs get zero gradient as in PyTorch
+            // (x >= min) & (x <= max): false for NaN, so NaN inputs get zero gradient
             let ge_lo = x.ge(&lo)?.to_dtype(g.dtype())?;
             let le_hi = x.le(&hi)?.to_dtype(g.dtype())?;
             Tensor::mul(&g.mul(&ge_lo)?, &le_hi)
@@ -1408,7 +1408,7 @@ impl Tensor {
     }
 
     /// Like [`clamp`](Self::clamp) but the gradient is zero at the bounds themselves, as for `hardtanh` / `relu6`
-    /// (`torch.nn.functional.hardtanh` differs from `torch.clamp` exactly there).
+    /// (`hardtanh` differs from `clamp` exactly there).
     pub(crate) fn clamp_open(&self, min: f64, max: f64) -> Result<Tensor> {
         if min.is_nan() || max.is_nan() || min > max {
             return Err(Error::Msg(format!(
@@ -1569,7 +1569,7 @@ impl Tensor {
             "maximum",
             vec![self.clone(), other.clone()],
             move |g| {
-                // Torch parity: ties split the gradient 0.5 / 0.5, and NaN
+                // reference behaviour: ties split the gradient 0.5 / 0.5, and NaN
                 // inputs (all three comparisons false) route full gradient
                 // to both sides.
                 let gt = a.gt(&b)?.to_dtype(g.dtype())?;
@@ -1608,7 +1608,7 @@ impl Tensor {
             "minimum",
             vec![self.clone(), other.clone()],
             move |g| {
-                // Torch parity: ties split the gradient 0.5 / 0.5, and NaN
+                // reference behaviour: ties split the gradient 0.5 / 0.5, and NaN
                 // inputs (all three comparisons false) route full gradient
                 // to both sides.
                 let gt = a.gt(&b)?.to_dtype(g.dtype())?;
@@ -1650,7 +1650,7 @@ impl Tensor {
                 let ga = if a.requires_grad() {
                     let b_minus_1 = b.sub_scalar(1.0)?;
                     let raw = Tensor::mul(&g.mul(&b)?, &a.pow(&b_minus_1)?)?;
-                    // Torch parity: 0^0 has base-gradient 0 (raw form gives
+                    // reference behaviour: 0^0 has base-gradient 0 (raw form gives
                     // 0 * inf = NaN); every other point keeps the raw form.
                     let a_zero = a.eq_tensor(&a.zeros_like()?)?;
                     let b_zero = b.eq_tensor(&b.zeros_like()?)?;
@@ -1664,7 +1664,7 @@ impl Tensor {
                 };
                 let gb = if b.requires_grad() {
                     let raw = Tensor::mul(&g.mul(&a.pow(&b)?)?, &a.ln()?)?;
-                    // Torch parity: 0^e has exp-gradient 0 for e >= 0; the
+                    // reference behaviour: 0^e has exp-gradient 0 for e >= 0; the
                     // raw result * log(0) form only survives for e < 0.
                     let a_zero = a.eq_tensor(&a.zeros_like()?)?;
                     let b_nonneg = b.ge(&b.zeros_like()?)?;
@@ -1717,22 +1717,22 @@ impl Tensor {
         Ok(Tensor::from_storage(s, Layout::contiguous(out_shape)))
     }
 
-    /// Element-wise `&` on integer/bool tensors (same dtype, like torch).
+    /// Element-wise `&` on integer/bool tensors (same dtype).
     pub fn bitwise_and(&self, other: &Tensor) -> Result<Tensor> {
         self.bit(other, BitOp::And)
     }
 
-    /// Element-wise `|` on integer/bool tensors (same dtype, like torch).
+    /// Element-wise `|` on integer/bool tensors (same dtype).
     pub fn bitwise_or(&self, other: &Tensor) -> Result<Tensor> {
         self.bit(other, BitOp::Or)
     }
 
-    /// Element-wise `^` on integer/bool tensors (same dtype, like torch).
+    /// Element-wise `^` on integer/bool tensors (same dtype).
     pub fn bitwise_xor(&self, other: &Tensor) -> Result<Tensor> {
         self.bit(other, BitOp::Xor)
     }
 
-    /// Element-wise `!` on integer/bool tensors (like torch).
+    /// Element-wise `!` on integer/bool tensors.
     pub fn bitwise_not(&self) -> Result<Tensor> {
         let s = self.storage().bitwise_not(self.layout())?;
         Ok(Tensor::from_storage(
@@ -1782,17 +1782,17 @@ impl Tensor {
         ))
     }
 
-    /// Element-wise NaN check (integers/bools are never NaN, like torch).
+    /// Element-wise NaN check (integers/bools are never NaN).
     pub fn isnan(&self) -> Result<Tensor> {
         self.pred(PredOp::IsNan)
     }
 
-    /// Element-wise infinity check (integers/bools never are, like torch).
+    /// Element-wise infinity check (integers/bools never are).
     pub fn isinf(&self) -> Result<Tensor> {
         self.pred(PredOp::IsInf)
     }
 
-    /// Element-wise finiteness check (integers/bools always are, like torch).
+    /// Element-wise finiteness check (integers/bools always are).
     pub fn isfinite(&self) -> Result<Tensor> {
         self.pred(PredOp::IsFinite)
     }
@@ -1845,7 +1845,7 @@ impl Tensor {
     }
 
     /// Sorted flat positions where `mask` (broadcast against `self`) is true.
-    /// Masks must be boolean on the input's device, like torch.
+    /// Masks must be boolean on the input's device.
     fn mask_true_positions(&self, op: &'static str, mask: &Tensor) -> Result<Vec<i64>> {
         if mask.dtype() != DType::Bool {
             return Err(Error::UnsupportedDType {
@@ -1870,7 +1870,7 @@ impl Tensor {
         Ok(pos)
     }
 
-    /// Elements where `mask` is true, as a 1-D tensor (torch.masked_select
+    /// Elements where `mask` is true, as a 1-D tensor (masked_select
     /// parity). The mask broadcasts against the input; gradients scatter
     /// back to the selected positions (via `index_select`).
     pub fn masked_select(&self, mask: &Tensor) -> Result<Tensor> {
@@ -1881,7 +1881,7 @@ impl Tensor {
     }
 
     /// Copy of `self` with `source` (flattened) written at true mask positions
-    /// (torch.masked_scatter parity). Extra source elements are ignored; too
+    /// (masked_scatter parity). Extra source elements are ignored; too
     /// few fail closed. Differentiable in both operands (via `scatter`).
     pub fn masked_scatter(&self, mask: &Tensor, source: &Tensor) -> Result<Tensor> {
         let pos = self.mask_true_positions("masked_scatter", mask)?;
@@ -1906,7 +1906,7 @@ impl Tensor {
     }
 
     /// Fills slices along `dim` selected by int64 `index` with `value`
-    /// (torch.index_fill parity). Negative indices wrap; out-of-range
+    /// (index_fill parity). Negative indices wrap; out-of-range
     /// indices fail closed. Gradients flow around the filled slices
     /// (via `where_cond`).
     pub fn index_fill(&self, dim: isize, index: &Tensor, value: f64) -> Result<Tensor> {
@@ -1992,7 +1992,7 @@ impl Tensor {
         if axes.is_empty() {
             return Ok(self.clone());
         }
-        // torch parity: sums of bool and of integers narrower than 64 bits accumulate in int64
+        // reference behaviour: sums of bool and of integers narrower than 64 bits accumulate in int64
         if (self.dtype().is_int() || self.dtype() == DType::Bool) && self.dtype() != DType::I64 {
             return self.to_dtype(DType::I64)?.sum_axes(axes, keepdim);
         }
@@ -2093,8 +2093,8 @@ impl Tensor {
             .sum_axes(axes, keepdim)
     }
 
-    /// Sum of non-NaN elements along `axes` (torch.nansum parity: NaN reads as zero).
-    /// Empty `axes` is a no-op clone, matching `sum_axes` (and torch's `dim=()`).
+    /// Sum of non-NaN elements along `axes` (nansum parity: NaN reads as zero).
+    /// Empty `axes` is a no-op clone, matching `sum_axes` (and the reference library's `dim=`).
     pub fn nansum_axes(&self, axes: &[isize], keepdim: bool) -> Result<Tensor> {
         if axes.is_empty() {
             return Ok(self.clone());
@@ -2107,7 +2107,7 @@ impl Tensor {
         filled.sum_axes(axes, keepdim)
     }
 
-    /// Sum of all non-NaN elements (0 when every element is NaN, like torch).
+    /// Sum of all non-NaN elements (0 when every element is NaN).
     pub fn nansum(&self) -> Result<Tensor> {
         let filled = if self.dtype().is_floating_point() {
             self.masked_fill(&self.isnan()?, 0.0)?
@@ -2117,8 +2117,8 @@ impl Tensor {
         filled.sum()
     }
 
-    /// Mean of non-NaN elements along `axes` (torch.nanmean parity; all-NaN reads NaN).
-    /// Float dtypes only: torch raises on integer input, so this fails closed too.
+    /// Mean of non-NaN elements along `axes` (nanmean parity; all-NaN reads NaN).
+    /// Float dtypes only: the reference library raises on integer input, so this fails closed too.
     pub fn nanmean_axes(&self, axes: &[isize], keepdim: bool) -> Result<Tensor> {
         if !self.dtype().is_floating_point() {
             return Err(Error::UnsupportedDType {
@@ -2134,7 +2134,7 @@ impl Tensor {
         total.div(&count)
     }
 
-    /// Mean of all non-NaN elements (NaN when every element is NaN, like torch).
+    /// Mean of all non-NaN elements (NaN when every element is NaN).
     pub fn nanmean(&self) -> Result<Tensor> {
         if !self.dtype().is_floating_point() {
             return Err(Error::UnsupportedDType {
@@ -2149,10 +2149,10 @@ impl Tensor {
         self.nanmean_axes(&axes, false)
     }
 
-    /// Median of non-NaN elements along `axis` (torch.nanmedian parity).
-    /// Even valid counts take the LOWER middle (torch does not average); `indices`
+    /// Median of non-NaN elements along `axis` (nanmedian parity).
+    /// Even valid counts take the LOWER middle (the reference library does not average); `indices`
     /// point into the original tensor along `axis`. Differentiable wrt values
-    /// (gradient flows to the chosen element only, like torch).
+    /// (gradient flows to the chosen element only).
     pub fn nanmedian_axis(&self, axis: isize, keepdim: bool) -> Result<(Tensor, Tensor)> {
         let ax = normalize_axis("nanmedian", axis, self.ndim())?;
         self.require_nonempty("nanmedian", ax)?;
@@ -2182,15 +2182,15 @@ impl Tensor {
         Ok((values.reshape(&out_shape)?, indices.reshape(&out_shape)?))
     }
 
-    /// Median of all non-NaN elements, values only (like torch.nanmedian(x)).
+    /// Median of all non-NaN elements, values only (like nanmedian(x)).
     pub fn nanmedian(&self) -> Result<Tensor> {
         // Full flatten (`flatten()` keeps dim 0, so reshape explicitly).
         let flat = self.reshape(&[self.numel()])?;
         Ok(flat.nanmedian_axis(0, false)?.0)
     }
 
-    /// Median along `axis` (torch.median parity): the LOWER middle for odd
-    /// AND even counts (torch never averages, unlike numpy). NaN propagates:
+    /// Median along `axis` (median parity): the LOWER middle for odd
+    /// AND even counts (the reference library never averages, unlike numpy). NaN propagates:
     /// any NaN along the dim wins, with values/indices/gradients addressing
     /// the FIRST NaN. Returns `(values, indices)`; indices point into the
     /// original tensor along `axis`.
@@ -2223,7 +2223,7 @@ impl Tensor {
         };
         if !self.dtype().is_floating_point() {
             // Integers/bools hold no NaN: the lower middle is the answer
-            // (bool sorts although torch rejects it: engine superset).
+            // (bool sorts although the reference library rejects it: engine superset).
             return done(lower_vals, lower_idx);
         }
         // NaN branch: argmax keeps the FIRST maximum, i.e. the first NaN;
@@ -2248,15 +2248,15 @@ impl Tensor {
         done(values, indices)
     }
 
-    /// Median of all elements, values only (like torch.median(x)).
+    /// Median of all elements, values only (like median(x)).
     pub fn median(&self) -> Result<Tensor> {
         let flat = self.reshape(&[self.numel()])?;
         Ok(flat.median_axis(0, false)?.0)
     }
 
     /// Scalar rank position for one q over `n` elements: `(lo, hi, frac)`.
-    /// q in the input width (torch casts scalar q to the input dtype), the
-    /// position in f64 (torch-verified: near-integral f32 hits like
+    /// q in the input width (the reference library casts scalar q to the input dtype), the
+    /// position in f64 (reference-verified: near-integral f32 hits like
     /// 0.9*140 land just below the integer and bracket downwards).
     fn quantile_pos(q: f64, n: usize, f32: bool, m: QuantileMethod) -> (usize, usize, f64) {
         let qw = if f32 { (q as f32) as f64 } else { q };
@@ -2298,7 +2298,7 @@ impl Tensor {
         }
     }
 
-    /// Shared validation for the quantile family: f32/f64 input (torch
+    /// Shared validation for the quantile family: f32/f64 input (the reference library
     /// rejects everything else, including f16) and q in [0, 1].
     fn check_quantile(&self, op: &'static str, qs: &[f64]) -> Result<()> {
         if !matches!(self.dtype(), DType::F32 | DType::F64) {
@@ -2317,7 +2317,7 @@ impl Tensor {
         Ok(())
     }
 
-    /// Quantiles along `axis` (torch.quantile parity): one output per q with
+    /// Quantiles along `axis` (quantile parity): one output per q with
     /// the q dim prepended (`[qs.len(), *reduced]`). NaN propagates (any NaN
     /// wins; gradients address the first NaN). Differentiable: linear splits
     /// `(1-frac)/frac` across the bracketing values, midpoint splits evenly.
@@ -2382,13 +2382,13 @@ impl Tensor {
         Tensor::stack(&parts, 0)
     }
 
-    /// Quantiles of all elements (like torch.quantile(x, q)).
+    /// Quantiles of all elements (like quantile(x, q)).
     pub fn quantile(&self, qs: &[f64], method: &str) -> Result<Tensor> {
         let flat = self.reshape(&[self.numel()])?;
         flat.quantile_axis(0, qs, false, method)
     }
 
-    /// NaN-skipping quantiles along `axis` (torch.nanquantile parity): the
+    /// NaN-skipping quantiles along `axis` (nanquantile parity): the
     /// rank position uses each slice's own valid count; all-NaN reads NaN.
     pub fn nanquantile_axis(
         &self,
@@ -2460,7 +2460,7 @@ impl Tensor {
         Tensor::stack(&parts, 0)
     }
 
-    /// NaN-skipping quantiles of all elements (like torch.nanquantile(x, q)).
+    /// NaN-skipping quantiles of all elements (like nanquantile(x, q)).
     pub fn nanquantile(&self, qs: &[f64], method: &str) -> Result<Tensor> {
         let flat = self.reshape(&[self.numel()])?;
         flat.nanquantile_axis(0, qs, false, method)
@@ -2505,7 +2505,7 @@ impl Tensor {
             vec![self.clone()],
             move |g| {
                 let g_kept = g.reshape(&kept_shape)?;
-                // torch.max(dim) / min(dim) send the whole gradient to the first extremal element
+                // max(dim) / min(dim) send the whole gradient to the first extremal element
                 // (amax / amin / global max split it evenly)
                 let mask = inp.eq_tensor(&out_for_bwd)?.to_dtype(g.dtype())?;
                 // first tied position, with elementwise / reduce ops only (stays on the tensor's device):
@@ -2610,7 +2610,7 @@ impl Tensor {
     }
 
     /// Variance along `axis` (with Bessel's correction if `unbiased` is `true`).
-    /// An unbiased estimate over 1 element is undefined and yields NaN, like PyTorch
+    /// An unbiased estimate over 1 element is undefined and yields NaN
     /// (the biased fallback it used to take silently claimed zero variance).
     pub fn var_axis(&self, axis: isize, unbiased: bool, keepdim: bool) -> Result<Tensor> {
         let ax = normalize_axis("var_axis", axis, self.ndim())?;
@@ -2631,7 +2631,7 @@ impl Tensor {
 
     /// Standard deviation along `axis`: `sqrt(var + 1e-12)`. The epsilon keeps
     /// gradients finite at zero variance (so `std` of a constant is `1e-6`,
-    /// where PyTorch returns 0).
+    /// where the reference library returns 0).
     pub fn std_axis(&self, axis: isize, unbiased: bool, keepdim: bool) -> Result<Tensor> {
         self.var_axis(axis, unbiased, keepdim)?
             .add_scalar(1e-12)?
@@ -2639,8 +2639,8 @@ impl Tensor {
     }
 
     /// Numerically stable `log(sum(exp(x), axis))`. Slices whose max is `+inf`
-    /// return `+inf` and all-`-inf` slices return `-inf` (PyTorch agrees on
-    /// both values); the gradient there is zero instead of PyTorch's NaN,
+    /// return `+inf` and all-`-inf` slices return `-inf` (the reference library agrees on
+    /// both values); the gradient there is zero instead of the reference library's NaN,
     /// and NaN still propagates.
     pub fn logsumexp(&self, axis: isize, keepdim: bool) -> Result<Tensor> {
         let m = no_grad(|| self.max_axis(axis, true))?;
@@ -2681,7 +2681,7 @@ impl Tensor {
 
     /// Numerically stable log-softmax along `axis`. Rows whose max is `+inf`
     /// return `ln(1/k)` at the `k` `+inf` entries and `-inf` elsewhere
-    /// (PyTorch returns NaN there); all-`-inf` rows stay NaN like PyTorch.
+    /// (the reference library returns NaN there); all-`-inf` rows stay NaN.
     pub fn log_softmax(&self, axis: isize) -> Result<Tensor> {
         if let Some(x) = crate::amp::fp32_input(self)? {
             return x.log_softmax(axis);
@@ -2779,7 +2779,7 @@ impl Tensor {
 
     /// Numerically stable softmax along `axis`. Rows whose max is `+inf` return
     /// a uniform one-hot over the `+inf` entries with a zero gradient
-    /// (PyTorch returns NaN here); all-`-inf` rows stay NaN like PyTorch,
+    /// (the reference library returns NaN here); all-`-inf` rows stay NaN,
     /// and NaN still poisons.
     pub fn softmax(&self, axis: isize) -> Result<Tensor> {
         if let Some(x) = crate::amp::fp32_input(self)? {
@@ -2903,7 +2903,7 @@ impl Tensor {
         if let Some((a, b)) = crate::amp::lowp_pair(self, other)? {
             return a.matmul(&b);
         }
-        // Torch parity: 1D operands act as row/column vectors (backward flows
+        // reference behaviour: 1D operands act as row/column vectors (backward flows
         // through the views for free).
         if self.ndim() == 1 && other.ndim() == 1 {
             return self
@@ -3254,7 +3254,7 @@ impl Tensor {
         let ax = normalize_axis("split", axis, self.ndim())?;
         let dim = self.shape()[ax];
         if dim == 0 {
-            // Torch parity: splitting an empty dim yields one empty view.
+            // reference behaviour: splitting an empty dim yields one empty view.
             return Ok(vec![self.narrow(ax as isize, 0, 0)?]);
         }
         // Cap the fan-out up front (same rationale as unbind): a Vec of fat
@@ -3297,7 +3297,7 @@ impl Tensor {
         let ax = normalize_axis("chunk", axis, self.ndim())?;
         let dim = self.shape()[ax];
         if dim == 0 {
-            // Torch parity: chunking an empty dim yields `chunks` empty views.
+            // reference behaviour: chunking an empty dim yields `chunks` empty views.
             crate::limits::check_repeats("chunk", chunks)?;
             let mut out = Vec::with_capacity(chunks);
             for _ in 0..chunks {
@@ -3310,7 +3310,7 @@ impl Tensor {
     }
 
     /// Repeats tensor along each dimension according to `repeats`.
-    /// A zero repeat yields an empty (length-0) dimension like `torch.repeat`
+    /// A zero repeat yields an empty (length-0) dimension like `repeat`
     /// (differentiable: the backward scatters nothing, so the input gets zeros).
     pub fn repeat(&self, repeats: &[usize]) -> Result<Tensor> {
         if repeats.len() != self.ndim() {
@@ -3448,7 +3448,7 @@ impl Tensor {
     }
 
     /// Out-of-place `index_add`: adds `source` into `self` along `axis` at 1D `indices`.
-    /// Negative indices wrap (torch rejects them here: deliberate); integer adds wrap.
+    /// Negative indices wrap (the reference library rejects them here: deliberate); integer adds wrap.
     pub fn index_add(&self, axis: isize, indices: &Tensor, source: &Tensor) -> Result<Tensor> {
         if indices.ndim() != 1 {
             return Err(Error::Msg("index_add requires a 1D index tensor".into()));
@@ -3456,7 +3456,7 @@ impl Tensor {
         let ax = normalize_axis("index_add", axis, self.ndim())?;
 
         // `source` must match `self` on every axis except `axis`, where it
-        // must hold one slice per index (torch index_add_ semantics).
+        // must hold one slice per index (the reference library index_add_ semantics).
         let mut expected_src = self.shape().to_vec();
         expected_src[ax] = indices.numel();
         if source.shape() != expected_src.as_slice() {
@@ -3502,7 +3502,7 @@ impl Tensor {
     }
 
     /// Gathers values along `axis` using an index tensor of the same rank as `self`.
-    /// Negative indices wrap (torch rejects them here: deliberate).
+    /// Negative indices wrap (the reference library rejects them here: deliberate).
     pub fn gather(&self, axis: isize, index: &Tensor) -> Result<Tensor> {
         let ax = normalize_axis("gather", axis, self.ndim())?;
         if index.ndim() != self.ndim() {
@@ -3548,7 +3548,7 @@ impl Tensor {
     }
 
     /// Out-of-place `scatter_add`: adds `src` into `self` along `axis` at `index`.
-    /// Negative indices wrap (torch rejects them here: deliberate); integer adds wrap.
+    /// Negative indices wrap (the reference library rejects them here: deliberate); integer adds wrap.
     pub fn scatter_add(&self, axis: isize, index: &Tensor, src: &Tensor) -> Result<Tensor> {
         let ax = normalize_axis("scatter_add", axis, self.ndim())?;
         if index.ndim() != self.ndim() {
@@ -3606,7 +3606,7 @@ impl Tensor {
         ))
     }
 
-    /// Out-of-place `scatter` of `src` into `self` along `axis` (`torch.scatter`).
+    /// Out-of-place `scatter` of `src` into `self` along `axis`.
     /// Same-rank `index`/`src`; duplicates resolve last-write-wins; negative
     /// indices wrap (same pinned divergence as `gather`/`scatter_add`).
     /// Differentiable: base grads zero at scattered positions, src gathers grad.
@@ -3732,7 +3732,7 @@ impl Tensor {
     }
 
     /// Returns the `k` largest (or smallest if `largest == false`) elements and their
-    /// `i64` indices along `axis`. NaN sorts as the largest value (PyTorch parity).
+    /// `i64` indices along `axis`. NaN sorts as the largest value (reference behaviour).
     /// If `sorted` is false, the winners arrive in unspecified order via selection
     /// (O(n) average) instead of a full sort. Differentiable wrt values!
     pub fn topk(
@@ -3799,7 +3799,7 @@ impl Tensor {
                         .map(|d| (d, data[(o * dim + d) * inner + i]))
                         .collect();
                     // `total_cmp` is a valid total order with NaN sorting largest
-                    // (PyTorch parity); `partial_cmp` left NaN stuck mid-slice.
+                    // (reference behaviour); `partial_cmp` left NaN stuck mid-slice.
                     let cmp = |a: &(usize, f64), b: &(usize, f64)| {
                         if largest {
                             b.1.total_cmp(&a.1)
@@ -3828,7 +3828,7 @@ impl Tensor {
     }
 
     /// Returns the `k`-th smallest elements (1-based `k`) and their `i64`
-    /// indices along `axis` (`torch.kthvalue`). O(n) average via quickselect;
+    /// indices along `axis`. O(n) average via quickselect;
     /// NaN sorts largest like [`Tensor::sort`]. Differentiable wrt values!
     pub fn kthvalue(&self, k: usize, axis: isize, keepdim: bool) -> Result<(Tensor, Tensor)> {
         let ax = normalize_axis("kthvalue", axis, self.ndim())?;
@@ -3879,13 +3879,13 @@ impl Tensor {
         }
     }
 
-    /// Mode (most frequent value) and its index along `axis` (torch.mode
+    /// Mode (most frequent value) and its index along `axis` (mode
     /// parity on values). Ties resolve to the smallest value; NaN groups
     /// (NaN == NaN for counting) and sorts smallest; +-0.0 group. Indices
-    /// deterministically address the FIRST occurrence (torch follows its
+    /// deterministically address the FIRST occurrence (the reference library follows its
     /// internal unstable sort order instead: content-dependent, usually
     /// last). Differentiable wrt values (gradient flows to the reported
-    /// index, like torch's self-consistent routing).
+    /// index, like the reference library's self-consistent routing).
     pub fn mode_axis(&self, axis: isize, keepdim: bool) -> Result<(Tensor, Tensor)> {
         if self.ndim() == 0 {
             let idx = Tensor::from_slice_on(&[0i64], &[], &self.device())?;
@@ -4926,7 +4926,7 @@ impl Tensor {
                 "max_pool2d: kernel size exceeds padded input".into(),
             ));
         }
-        // Torch parity: padding may be at most half the kernel (per side).
+        // reference behaviour: padding may be at most half the kernel (per side).
         if 2 * padding.0 > kh || 2 * padding.1 > kw {
             return Err(Error::Msg(format!(
                 "max_pool2d: padding ({}, {}) must be at most half of kernel size ({kh}, {kw})",
@@ -4975,7 +4975,7 @@ impl Tensor {
         }
         let cols = self.unfold2d(kernel_size, stride, padding, (1, 1))?; // [N, C*kh*kw, L]
         // unfold zero-fills padding, which would win over all-negative windows;
-        // exclude padded entries (torch parity). Skipped for bool, where the
+        // exclude padded entries (reference behaviour). Skipped for bool, where the
         // zero fill (false) already loses correctly, and when unpadded.
         // The -inf fill saturates to the dtype minimum for integer inputs.
         let cols = if (padding.0 != 0 || padding.1 != 0) && self.dtype() != DType::Bool {
@@ -5026,7 +5026,7 @@ impl Tensor {
                 "avg_pool2d: kernel size exceeds padded input".into(),
             ));
         }
-        // Torch parity: padding may be at most half the kernel (per side).
+        // reference behaviour: padding may be at most half the kernel (per side).
         if 2 * padding.0 > kh || 2 * padding.1 > kw {
             return Err(Error::Msg(format!(
                 "avg_pool2d: padding ({}, {}) must be at most half of kernel size ({kh}, {kw})",
@@ -5178,7 +5178,7 @@ impl Tensor {
                 "conv_transpose2d: dilation must be positive".into(),
             ));
         }
-        // Torch parity: output_padding must be smaller than stride or dilation (per dim).
+        // reference behaviour: output_padding must be smaller than stride or dilation (per dim).
         for (o, s, d, name) in [
             (output_padding.0, stride.0, dilation.0, "height"),
             (output_padding.1, stride.1, dilation.1, "width"),
@@ -5201,7 +5201,7 @@ impl Tensor {
         let cols = w_mat.matmul(&x_flat)?; // [N, C_out * kH * kW, L]
         // Scatter over the input grid (h, w): with output_padding the output is
         // bigger than fold2d's forward-size check accepts, so bypass it; the
-        // fringe cells no window covers stay zero, matching torch.
+        // fringe cells no window covers stay zero.
         let gpu_img = match crate::backend::cuda_ops::ConvGeo::new(n, c_out, out_h, out_w, (kh, kw), stride, padding, dilation, h, w) {
             Some(g) => cols.storage().cuda_col2im(cols.layout(), &g)?,
             None => None,
@@ -5658,7 +5658,7 @@ impl Tensor {
     }
 
     // =========================================================================
-    // 11. PyTorch Parity Tensor Manipulation & Math (`unfold`, `roll`, `tile`,
+    // 11. the reference library Parity Tensor Manipulation & Math (`unfold`, `roll`, `tile`,
     //     `repeat_interleave`, `unbind`, `diag_embed`, `cumprod`, `diff`,
     //     `lerp`, `atan2`, `hypot`, `nan_to_num`, `bincount`, `histc`,
     //     `searchsorted`, `meshgrid`)
@@ -5716,7 +5716,7 @@ impl Tensor {
         Tensor::cat(&[part1, part2], ax as isize)
     }
 
-    /// Constructs a tensor by repeating `self` according to `reps` along each dimension (`torch.tile`).
+    /// Constructs a tensor by repeating `self` according to `reps` along each dimension.
     /// When `reps` is longer than `self.ndim()`, the input is promoted with
     /// leading size-1 dims; when shorter, `reps` is promoted with leading 1s.
     pub fn tile(&self, reps: &[usize]) -> Result<Tensor> {
@@ -5736,7 +5736,7 @@ impl Tensor {
     pub fn repeat_interleave(&self, repeats: usize, dim: isize) -> Result<Tensor> {
         let ax = normalize_axis("repeat_interleave", dim, self.ndim())?;
         if repeats == 0 {
-            // torch parity: zero repeats yields an empty dim, not an error.
+            // reference behaviour: zero repeats yields an empty dim, not an error.
             return self.narrow(ax as isize, 0, 0);
         }
         let mut exp_shape = self.shape().to_vec();
@@ -5756,7 +5756,7 @@ impl Tensor {
             .reshape(&final_shape)
     }
 
-    /// Removes a tensor dimension by returning a `Vec<Tensor>` of all zero-copy slices along `dim` (`torch.unbind`).
+    /// Removes a tensor dimension by returning a `Vec<Tensor>` of all zero-copy slices along `dim`.
     pub fn unbind(&self, dim: isize) -> Result<Vec<Tensor>> {
         let ax = normalize_axis("unbind", dim, self.ndim())?;
         let len = self.shape()[ax];
@@ -5775,7 +5775,7 @@ impl Tensor {
         if self.ndim() == 0 {
             return Err(Error::Msg("diag_embed expects a tensor of rank >= 1 ([..., N])".into()));
         }
-        // [..., N] -> [..., N, N] with the last axis on the diagonal (torch.diag_embed with default offset/dims)
+        // [..., N] -> [..., N, N] with the last axis on the diagonal (diag_embed with default offset/dims)
         let n = self.shape()[self.ndim() - 1];
         let eye = Tensor::eye(n, self.dtype(), &self.device())?;
         let mut shape = self.shape().to_vec();
@@ -5783,7 +5783,7 @@ impl Tensor {
         self.unsqueeze(-2)?.broadcast_to(&shape)?.mul(&eye)
     }
 
-    /// Differentiable cumulative product $\prod_{k \le i} x_k$ along `axis` (`torch.cumprod`).
+    /// Differentiable cumulative product $\prod_{k \le i} x_k$ along `axis`.
     pub fn cumprod(&self, axis: isize) -> Result<Tensor> {
         let ax = normalize_axis("cumprod", axis, self.ndim())?;
         let shape = self.shape().to_vec();
@@ -5859,8 +5859,8 @@ impl Tensor {
     }
 
     /// Computes the $n$-th forward discrete difference along `axis`:
-    /// $\Delta x_i = x_{i+1} - x_i$ (`torch.diff`). Short dimensions read
-    /// empty like torch (no error); `n = 0` returns the input unchanged.
+    /// $\Delta x_i = x_{i+1} - x_i$. Short dimensions read
+    /// empty (no error); `n = 0` returns the input unchanged.
     pub fn diff(&self, n: usize, axis: isize) -> Result<Tensor> {
         let ax = normalize_axis("diff", axis, self.ndim())?;
         let mut cur = self.clone();
@@ -5878,7 +5878,7 @@ impl Tensor {
     }
 
     /// Working dtype for gradient/trapezoid: float inputs keep their width,
-    /// anything else computes in f32; any f64 input promotes to f64 (torch
+    /// anything else computes in f32; any f64 input promotes to f64 (the reference library
     /// promotion; mixed f16/bf16 promotes to f32).
     fn grad_work_dtype(input: DType, others: &[DType]) -> DType {
         let mut kinds = vec![if input.is_floating_point() {
@@ -5899,7 +5899,7 @@ impl Tensor {
     }
 
     /// Shared validation for gradient axes: non-bool input, edge_order 1/2,
-    /// and at least edge_order+1 points (torch's rules and messages).
+    /// and at least edge_order+1 points (the reference library's rules and messages).
     fn check_gradient(&self, axis: isize, edge_order: isize) -> Result<(usize, usize)> {
         if self.dtype() == DType::Bool {
             return Err(Error::UnsupportedDType {
@@ -5909,21 +5909,21 @@ impl Tensor {
         }
         if edge_order != 1 && edge_order != 2 {
             return Err(Error::Msg(format!(
-                "torch.gradient only supports edge_order=1 and edge_order=2 (got {edge_order})"
+                "gradient only supports edge_order=1 and edge_order=2 (got {edge_order})"
             )));
         }
         let ax = normalize_axis("gradient", axis, self.ndim())?;
         let n = self.shape()[ax];
         if n < edge_order as usize + 1 {
             return Err(Error::Msg(format!(
-                "torch.gradient expected each dimension size to be at least edge_order+1 (axis {ax} has size {n})"
+                "gradient expected each dimension size to be at least edge_order+1 (axis {ax} has size {n})"
             )));
         }
         Ok((ax, n))
     }
 
     /// First-order gradient along one axis with uniform spacing `h`
-    /// (torch.gradient parity): central differences inside, one-sided
+    /// (gradient parity): central differences inside, one-sided
     /// (first- or second-order) edges. Differentiable (slicing composition).
     pub fn gradient_axis(&self, axis: isize, edge_order: isize, h: f64) -> Result<Tensor> {
         let (ax, n) = self.check_gradient(axis, edge_order)?;
@@ -5963,7 +5963,7 @@ impl Tensor {
     }
 
     /// First-order gradient along one axis at 1-D coordinates `coords`
-    /// (torch.gradient parity): general second-order 3-point interior,
+    /// (gradient parity): general second-order 3-point interior,
     /// one-sided edges (first-order for edge_order=1, general second-order
     /// for edge_order=2). Differentiable.
     pub fn gradient_axis_coords(
@@ -5976,7 +5976,7 @@ impl Tensor {
         let a = ax as isize;
         if coords.ndim() != 1 {
             return Err(Error::Msg(format!(
-                "torch.gradient expected each element of spacing to have one dimension (got rank {})",
+                "gradient expected each element of spacing to have one dimension (got rank {})",
                 coords.ndim()
             )));
         }
@@ -6060,7 +6060,7 @@ impl Tensor {
     }
 
     /// Trapezoidal integral along one axis with uniform spacing `dx`
-    /// (torch.trapezoid parity). Fewer than 2 points integrate to zero.
+    /// (trapezoid parity). Fewer than 2 points integrate to zero.
     /// Differentiable (endpoints weigh half).
     pub fn trapezoid_axis(&self, axis: isize, dx: f64) -> Result<Tensor> {
         if self.dtype() == DType::Bool {
@@ -6085,7 +6085,7 @@ impl Tensor {
     }
 
     /// Trapezoidal integral along one axis at sample points `x`
-    /// (torch.trapezoid parity): `x` is 1-D with one value per sample, or
+    /// (trapezoid parity): `x` is 1-D with one value per sample, or
     /// shaped like the input. Differentiable in both operands.
     pub fn trapezoid_axis_x(&self, axis: isize, x: &Tensor) -> Result<Tensor> {
         if self.dtype() == DType::Bool {
@@ -6171,7 +6171,7 @@ impl Tensor {
         ))
     }
 
-    /// Differentiable elementwise Euclidean hypotenuse $\sqrt{x^2 + y^2}$ (`torch.hypot`).
+    /// Differentiable elementwise Euclidean hypotenuse $\sqrt{x^2 + y^2}$.
     pub fn hypot(&self, other: &Tensor) -> Result<Tensor> {
         // scale by the larger magnitude so large finite inputs do not overflow in the squares
         let (ax, ay) = (self.abs()?, other.abs()?);
@@ -6185,7 +6185,7 @@ impl Tensor {
         Tensor::where_cond(&any_inf, &h.full_like(f64::INFINITY)?, &h)
     }
 
-    /// Replaces `NaN`, `+Inf`, and `-Inf` entries with `nan_val`, `posinf_val`, and `neginf_val` (`torch.nan_to_num`).
+    /// Replaces `NaN`, `+Inf`, and `-Inf` entries with `nan_val`, `posinf_val`, and `neginf_val`.
     pub fn nan_to_num(&self, nan_val: f64, posinf_val: f64, neginf_val: f64) -> Result<Tensor> {
         let vals = self.to_vec::<f64>()?;
         let cleaned: Vec<f64> = vals
@@ -6209,7 +6209,7 @@ impl Tensor {
         if !self.requires_grad() {
             return Ok(out);
         }
-        // Like torch, gradients flow through finite entries and are zeroed
+        // Like the reference library, gradients flow through finite entries and are zeroed
         // where the input was NaN or infinite.
         let mask_vec: Vec<f64> = vals
             .iter()
@@ -6227,9 +6227,9 @@ impl Tensor {
     }
 
     /// Counts occurrences of each non-negative integer value in a 1D tensor
-    /// (`torch.bincount`), optionally weighted. Unweighted output is `I64`;
+    /// optionally weighted. Unweighted output is `I64`;
     /// weighted output follows the weights dtype when floating, else `F64`
-    /// (torch parity, probed). Non-differentiable like torch.
+    /// (reference behaviour, probed). Non-differentiable.
     pub fn bincount(&self, weights: Option<&Tensor>, minlength: usize) -> Result<Tensor> {
         if self.ndim() != 1 || !self.dtype().is_int() {
             return Err(Error::Msg(format!(
@@ -6285,11 +6285,11 @@ impl Tensor {
         Tensor::from_slice_on(&counts, &[len], &self.device())
     }
 
-    /// Computes a 1D histogram with `bins` equal-width bins over `[min, max]` (`torch.histc`).
+    /// Computes a 1D histogram with `bins` equal-width bins over `[min, max]`.
     /// `min == max` falls back to the data range (all-equal data expands by
-    /// +/-0.5, empty input reads zeros, any NaN raises like torch); with an
+    /// +/-0.5, empty input reads zeros, any NaN raises); with an
     /// explicit range NaN values are skipped. Integer inputs are accepted
-    /// (torch rejects them) and read back in-kind.
+    /// (the reference library rejects them) and read back in-kind.
     pub fn histc(&self, bins: usize, min: f64, max: f64) -> Result<Tensor> {
         if bins == 0 {
             return Err(Error::Msg("histc requires bins >= 1".into()));
@@ -6302,8 +6302,8 @@ impl Tensor {
         let (lo, hi) = if max > min {
             (min, max)
         } else {
-            // min == max: data range like torch. Any NaN poisons the range
-            // (torch raises); empty input reads zeros like torch.
+            // min == max: data range. Any NaN poisons the range
+            // (the reference library raises); empty input reads zeros.
             if vals.is_empty() {
                 let h = vec![0.0f64; bins];
                 return Tensor::from_slice_on(&h, &[bins], &self.device())?
@@ -6337,13 +6337,13 @@ impl Tensor {
         Tensor::from_slice_on(&h, &[bins], &self.device())?.to_dtype(self.dtype())
     }
 
-    /// Finds insertion indices of `values` in sorted `sorted_seq` (`torch.searchsorted`).
+    /// Finds insertion indices of `values` in sorted `sorted_seq`.
     ///
     /// The sequence's last axis holds the sorted rows. A 1D sequence accepts
     /// any `values` shape; an N-D sequence needs `values` with the same ndim
-    /// and exactly matching leading dims (no broadcasting, like torch).
-    /// NaN queries read the row length (torch parity: NaN sorts last). The
-    /// sequence must be sorted (unchecked, like torch); the `sorter`
+    /// and exactly matching leading dims (no broadcasting).
+    /// NaN queries read the row length (reference behaviour: NaN sorts last). The
+    /// sequence must be sorted (unchecked); the `sorter`
     /// variant is not supported.
     pub fn searchsorted(sorted_seq: &Tensor, values: &Tensor, right: bool) -> Result<Tensor> {
         if sorted_seq.ndim() == 0 {
@@ -6427,7 +6427,7 @@ impl Tensor {
         Tensor::from_slice_on(&indices, &out_shape, &values.device())
     }
 
-    /// Generates $N$-D coordinate grids from 1D coordinate tensors (`torch.meshgrid`).
+    /// Generates $N$-D coordinate grids from 1D coordinate tensors.
     /// When `indexing_ij = true`, uses matrix (`"ij"`) indexing; when `false`, uses Cartesian (`"xy"`) indexing.
     pub fn meshgrid(tensors: &[&Tensor], indexing_ij: bool) -> Result<Vec<Tensor>> {
         if tensors.is_empty() {
@@ -6638,7 +6638,7 @@ impl Tensor {
         })
     }
 
-    /// Differentiable $x \ln(y)$ with exact $0 \cdot \ln(0) = 0$ convention (`torch.special.xlogy`).
+    /// Differentiable $x \ln(y)$ with exact $0 \cdot \ln(0) = 0$ convention.
     pub fn xlogy(&self, other: &Tensor) -> Result<Tensor> {
         let out_shape = broadcast_shapes("xlogy", self.shape(), other.shape())?;
         let x_b = self.broadcast_to(&out_shape)?;
@@ -6724,13 +6724,13 @@ impl Tensor {
     // Core-4: Differentiable Cumulative Extremum & Log-Space Scans
     // =========================================================================
 
-    /// Cumulative maximum along `axis`, returning `(values, argmax_indices_i64)` (`torch.cummax`).
+    /// Cumulative maximum along `axis`, returning `(values, argmax_indices_i64)`.
     /// Differentiable with respect to `values`: upstream gradients route via `scatter_add` to winning indices.
     pub fn cummax(&self, axis: isize) -> Result<(Tensor, Tensor)> {
         self.cumext_impl(axis, true)
     }
 
-    /// Cumulative minimum along `axis`, returning `(values, argmin_indices_i64)` (`torch.cummin`).
+    /// Cumulative minimum along `axis`, returning `(values, argmin_indices_i64)`.
     /// Differentiable with respect to `values`: upstream gradients route via `scatter_add` to winning indices.
     pub fn cummin(&self, axis: isize) -> Result<(Tensor, Tensor)> {
         self.cumext_impl(axis, false)
@@ -6787,7 +6787,7 @@ impl Tensor {
         Ok((v_tensor, idx_tensor))
     }
 
-    /// Numerically stable cumulative log-sum-exp along `axis`: $y_k = \ln \sum_{j=0}^{k} e^{x_j}$ (`torch.logcumsumexp`).
+    /// Numerically stable cumulative log-sum-exp along `axis`: $y_k = \ln \sum_{j=0}^{k} e^{x_j}$.
     pub fn logcumsumexp(&self, axis: isize) -> Result<Tensor> {
         let ax = normalize_axis("logcumsumexp", axis, self.ndim())?;
         let dim = self.shape()[ax];
@@ -6844,13 +6844,13 @@ impl Tensor {
     // Core-5: Multiplicative, Quantifier & Non-Zero Reductions
     // =========================================================================
 
-    /// Differentiable product of all elements (`torch.prod`), using a zero-safe prefix-suffix backward pass.
+    /// Differentiable product of all elements, using a zero-safe prefix-suffix backward pass.
     pub fn prod(&self) -> Result<Tensor> {
         let flat = self.reshape(&[self.numel()])?;
         flat.prod_axis(0, false)
     }
 
-    /// Differentiable product along `axis` with zero-safe prefix-suffix product backward (`torch.prod`).
+    /// Differentiable product along `axis` with zero-safe prefix-suffix product backward.
     pub fn prod_axis(&self, axis: isize, keepdim: bool) -> Result<Tensor> {
         let ax = normalize_axis("prod_axis", axis, self.ndim())?;
         let dim = self.shape()[ax];
@@ -6979,7 +6979,7 @@ impl Tensor {
         Tensor::from_slice_on(&out, &out_shape, &self.device())
     }
 
-    /// Counts non-zero elements across the entire tensor or along `axis` (`torch.count_nonzero`).
+    /// Counts non-zero elements across the entire tensor or along `axis`.
     pub fn count_nonzero(&self, axis: Option<isize>, keepdim: bool) -> Result<Tensor> {
         match axis {
             None => {
@@ -7027,12 +7027,12 @@ impl Tensor {
         }
     }
 
-    ///Simultaneously computes `(min, max)` across all elements or along `axis` (`torch.aminmax`).
+    ///Simultaneously computes `(min, max)` across all elements or along `axis`.
     pub fn aminmax(&self, axis: Option<isize>, keepdim: bool) -> Result<(Tensor, Tensor)> {
         match axis {
             None => {
                 let flat = self.reshape(&[self.numel()])?;
-                // torch.aminmax shares the gradient among ties (amin / amax semantics)
+                // aminmax shares the gradient among ties (amin / amax semantics)
                 let mn = flat.amin(&[0], false)?;
                 let mx = flat.amax(&[0], false)?;
                 if keepdim && self.ndim() > 0 {
@@ -7050,28 +7050,28 @@ impl Tensor {
     // Core-6: Differentiable Fused Pointwise & Modern Activation Primitives
     // =========================================================================
 
-    /// Differentiable fused elementwise multiply-accumulate: $\text{self} + \text{value} \cdot (\text{tensor1} \odot \text{tensor2})$ (`torch.addcmul`).
+    /// Differentiable fused elementwise multiply-accumulate: $\text{self} + \text{value} \cdot (\text{tensor1} \odot \text{tensor2})$.
     pub fn addcmul(&self, tensor1: &Tensor, tensor2: &Tensor, value: f64) -> Result<Tensor> {
         self.add(&tensor1.mul(tensor2)?.mul_scalar(value)?)
     }
 
-    /// Differentiable fused elementwise divide-accumulate: $\text{self} + \text{value} \cdot (\text{tensor1} / \text{tensor2})$ (`torch.addcdiv`).
+    /// Differentiable fused elementwise divide-accumulate: $\text{self} + \text{value} \cdot (\text{tensor1} / \text{tensor2})$.
     pub fn addcdiv(&self, tensor1: &Tensor, tensor2: &Tensor, value: f64) -> Result<Tensor> {
         self.add(&tensor1.div(tensor2)?.mul_scalar(value)?)
     }
 
 
-    /// Truncates fractional part toward zero (`torch.trunc`).
+    /// Truncates fractional part toward zero.
     pub fn trunc(&self) -> Result<Tensor> {
         self.run_unary_f64("trunc", f64::trunc, |g, _, _| g.zeros_like())
     }
 
-    /// Differentiable fractional part $x - \operatorname{trunc}(x)$ (`torch.frac`).
+    /// Differentiable fractional part $x - \operatorname{trunc}(x)$.
     pub fn frac(&self) -> Result<Tensor> {
         self.sub(&self.trunc()?)
     }
 
-    /// Differentiable elementwise magnitude of `self` with the sign of `other` (`torch.copysign`).
+    /// Differentiable elementwise magnitude of `self` with the sign of `other`.
     pub fn copysign(&self, other: &Tensor) -> Result<Tensor> {
         let out_shape = broadcast_shapes("copysign", self.shape(), other.shape())?;
         let a_b = self.broadcast_to(&out_shape)?;
@@ -7110,18 +7110,18 @@ impl Tensor {
         ))
     }
 
-    /// Elementwise C-style floating-point remainder $a - \operatorname{trunc}(a / b) \cdot b$ (`torch.fmod`).
+    /// Elementwise C-style floating-point remainder $a - \operatorname{trunc}(a / b) \cdot b$.
     pub fn fmod(&self, other: &Tensor) -> Result<Tensor> {
         self.division_family(other, DivKind::Fmod)
     }
 
-    /// Elementwise Python-style modulo remainder $a - \lfloor a / b \rfloor \cdot b$ (`torch.remainder`).
+    /// Elementwise Python-style modulo remainder $a - \lfloor a / b \rfloor \cdot b$.
     pub fn remainder(&self, other: &Tensor) -> Result<Tensor> {
         self.division_family(other, DivKind::Remainder)
     }
 
     /// `fmod`, `remainder` and `floor_divide` evaluated exactly per element (not as `a - round(a / b) * b`, which is
-    /// off by one near exact multiples and truncates for integers). Integer tensors follow PyTorch: `floor_divide`
+    /// off by one near exact multiples and truncates for integers). Integer tensors follow the reference library: `floor_divide`
     /// floors, `remainder` takes the sign of the divisor, `fmod` the sign of the dividend, and a zero divisor is an
     /// error. Gradients: `fmod` / `remainder` pass `g` to the dividend and `-quotient * g` to the divisor;
     /// `floor_divide` has none.
@@ -7168,7 +7168,7 @@ impl Tensor {
     // Core-7: Differentiable 3D Vector Cross Product & Multi-Axis Tensordot
     // =========================================================================
 
-    /// Differentiable 3D vector cross product $a \times b$ along dimension `dim` of size 3 (`torch.cross`).
+    /// Differentiable 3D vector cross product $a \times b$ along dimension `dim` of size 3.
     /// Backward uses exact skew-symmetric adjoint: $\nabla_a = b \times g$, $\nabla_b = g \times a$.
     pub fn cross(&self, other: &Tensor, dim: isize) -> Result<Tensor> {
         let out_shape = broadcast_shapes("cross", self.shape(), other.shape())?;
@@ -7194,7 +7194,7 @@ impl Tensor {
         Tensor::stack(&[c0, c1, c2], ax as isize)
     }
 
-    /// Differentiable multi-axis tensor contraction (`torch.tensordot` / `np.tensordot`),
+    /// Differentiable multi-axis tensor contraction,
     /// reducing arbitrary axis contractions to a single high-throughput `matmul`.
     pub fn tensordot(&self, other: &Tensor, dims_a: &[usize], dims_b: &[usize]) -> Result<Tensor> {
         if dims_a.len() != dims_b.len() {
@@ -7254,7 +7254,7 @@ impl Tensor {
     // Core-8: Differentiable Block-Diagonal, Vandermonde & Cartesian Product
     // =========================================================================
 
-    /// Differentiable block-diagonal matrix assembly (`torch.block_diag`).
+    /// Differentiable block-diagonal matrix assembly.
     /// Backward slices each input tensor's diagonal block out of `grad_output`.
     pub fn block_diag(tensors: &[&Tensor]) -> Result<Tensor> {
         if tensors.is_empty() {
@@ -7329,7 +7329,7 @@ impl Tensor {
         ))
     }
 
-    /// Differentiable Vandermonde matrix generation from a 1D tensor (`torch.vander`).
+    /// Differentiable Vandermonde matrix generation from a 1D tensor.
     pub fn vander(&self, n: Option<usize>, increasing: bool) -> Result<Tensor> {
         if self.ndim() != 1 {
             return Err(Error::Msg(format!(
@@ -7356,7 +7356,7 @@ impl Tensor {
         Tensor::stack(&col_tensors, 1)
     }
 
-    /// Generates the Cartesian product of 1D input tensors (`torch.cartesian_prod`).
+    /// Generates the Cartesian product of 1D input tensors.
     pub fn cartesian_prod(tensors: &[&Tensor]) -> Result<Tensor> {
         if tensors.is_empty() {
             return Err(Error::Msg("cartesian_prod expects at least one tensor".into()));
@@ -8057,7 +8057,7 @@ mod tests {
         assert_eq!(pos.to_vec::<i64>().unwrap(), vec![0, 1, 3, 0, 1, 3]);
         let pos_r = Tensor::searchsorted(&seq, &q, true).unwrap();
         assert_eq!(pos_r.to_vec::<i64>().unwrap(), vec![0, 2, 3, 0, 2, 3]);
-        // Leading dims must match exactly (torch parity, no broadcasting).
+        // Leading dims must match exactly (reference behaviour, no broadcasting).
         let bad = Tensor::from_slice(&[1.0, 2.0, 3.0], &[3]).unwrap();
         assert!(Tensor::searchsorted(&seq, &bad, false).is_err());
         // 1D sequences accept anything, including scalars.
@@ -8120,7 +8120,7 @@ mod tests {
 
     #[test]
     fn erf_matches_reference_values_at_f64_precision() {
-        // Reference values: Abramowitz & Stegun / torch.special.erf (float64).
+        // Reference values: Abramowitz & Stegun / erf (float64).
         let xs = [0.0, 0.5, 1.0, 2.0, -1.0, -0.25, 6.0];
         let want = [
             0.0,
@@ -8143,7 +8143,7 @@ mod tests {
     #[test]
     fn gelu_exact_matches_normal_cdf_form_at_f64_precision() {
         // GELU(x) = x * Phi(x), Phi the standard normal CDF.
-        // Anchor: gelu(1) = Phi(1) = 0.8413447460685429 (torch float64).
+        // Anchor: gelu(1) = Phi(1) = 0.8413447460685429 (the reference library float64).
         let xs = [-2.0, -0.5, 0.0, 0.5, 1.0, 3.0];
         let got = Tensor::from_slice(&xs, &[xs.len()])
             .unwrap()
@@ -8273,7 +8273,7 @@ mod tests {
         let x = Tensor::from_slice(&[f64::INFINITY, f64::INFINITY, 1.0], &[3]).unwrap();
         let got = x.softmax(0).unwrap().to_vec::<f64>().unwrap();
         assert_close(&got, &[0.5, 0.5, 0.0], 1e-12, "split +inf");
-        // all -inf stays NaN (PyTorch parity)
+        // all -inf stays NaN (reference behaviour)
         let x = Tensor::from_slice(&[f64::NEG_INFINITY, f64::NEG_INFINITY], &[2]).unwrap();
         let got = x.softmax(0).unwrap().to_vec::<f64>().unwrap();
         assert!(got.iter().all(|v| v.is_nan()));
@@ -8303,7 +8303,7 @@ mod tests {
         let got = x.log_softmax(0).unwrap().to_vec::<f64>().unwrap();
         assert_close(&got[..2], &[0.5f64.ln(), 0.5f64.ln()], 1e-12, "split +inf");
         assert_eq!(got[2], f64::NEG_INFINITY);
-        // all -inf stays NaN (PyTorch parity)
+        // all -inf stays NaN (reference behaviour)
         let x = Tensor::from_slice(&[f64::NEG_INFINITY, f64::NEG_INFINITY], &[2]).unwrap();
         let got = x.log_softmax(0).unwrap().to_vec::<f64>().unwrap();
         assert!(got.iter().all(|v| v.is_nan()));
@@ -8328,7 +8328,7 @@ mod tests {
         assert!((b - 1.25).abs() <= 1e-12, "biased {b}");
         let u = x.var_axis(0, true, false).unwrap().item::<f64>().unwrap();
         assert!((u - 5.0 / 3.0).abs() <= 1e-12, "unbiased {u}");
-        // an unbiased single element is undefined -> NaN like torch
+        // an unbiased single element is undefined -> NaN
         let one = Tensor::from_slice(&[5.0], &[1]).unwrap();
         assert!(
             one.var_axis(0, true, false)
@@ -8351,7 +8351,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_reductions_match_torch_nan_and_zero() {
+    fn empty_reductions_match_reference_nan_and_zero() {
         let e = Tensor::from_slice(&[] as &[f64], &[0]).unwrap();
         assert!(e.mean().unwrap().item::<f64>().unwrap().is_nan());
         assert_eq!(e.sum().unwrap().item::<f64>().unwrap(), 0.0);
@@ -8386,7 +8386,7 @@ mod tests {
         let x = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0], &[4]).unwrap();
         let got = x.cumprod(0).unwrap().to_vec::<f64>().unwrap();
         assert_close(&got, &[1.0, 2.0, 6.0, 24.0], 1e-12, "cumprod");
-        // zeros flow through the backward without any division (torch-verified)
+        // zeros flow through the backward without any division (reference-verified)
         let xz = Tensor::from_slice(&[1.0, 0.0, 3.0], &[3])
             .unwrap()
             .requires_grad_(true);
@@ -8428,7 +8428,7 @@ mod tests {
             0.0,
             "nansum all-nan",
         );
-        // integer input: nansum fine, nanmean fails closed like torch
+        // integer input: nansum fine, nanmean fails closed
         let xi = Tensor::from_slice(&[1i64, 2, 3], &[3]).unwrap();
         assert_eq!(xi.nansum().unwrap().to_vec::<i64>().unwrap(), vec![6]);
         assert!(xi.nanmean().is_err());
@@ -8457,7 +8457,7 @@ mod tests {
         let (v, i) = x.nanmedian_axis(0, false).unwrap();
         assert_close(&v.to_vec::<f64>().unwrap(), &[2.0], 0.0, "nanmedian odd");
         assert_eq!(i.to_vec::<i64>().unwrap(), vec![2]);
-        // even count: LOWER middle, no averaging (torch parity)
+        // even count: LOWER middle, no averaging (reference behaviour)
         let e = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0], &[4]).unwrap();
         let (v, i) = e.nanmedian_axis(0, false).unwrap();
         assert_close(&v.to_vec::<f64>().unwrap(), &[2.0], 0.0, "nanmedian even");
@@ -8476,7 +8476,7 @@ mod tests {
             0.0,
             "nanmedian full",
         );
-        // all-NaN reads NaN, empty errors like torch
+        // all-NaN reads NaN, empty errors
         let a = Tensor::from_slice(&[f64::NAN, f64::NAN], &[2]).unwrap();
         assert!(a.nanmedian().unwrap().to_vec::<f64>().unwrap()[0].is_nan());
         let empty = Tensor::from_slice(&[] as &[f64], &[0]).unwrap();
@@ -8524,7 +8524,7 @@ mod tests {
         let (v, i) = n.median_axis(0, false).unwrap();
         assert!(v.to_vec::<f64>().unwrap()[0].is_nan());
         assert_eq!(i.to_vec::<i64>().unwrap(), vec![1]);
-        // full reduction + empty errors like torch
+        // full reduction + empty errors
         let f = Tensor::from_slice(&[3.0, 1.0, 2.0, 0.0], &[2, 2]).unwrap();
         assert_close(
             &f.median().unwrap().to_vec::<f64>().unwrap(),
@@ -8590,7 +8590,7 @@ mod tests {
             0.0,
             "midpoint exact",
         );
-        // validation mirrors torch's RuntimeErrors
+        // validation mirrors the reference library's RuntimeErrors
         let xi = Tensor::from_slice(&[1i64, 2, 3, 4], &[4]).unwrap();
         assert!(xi.quantile(&[0.5], "linear").is_err());
         assert!(x.quantile(&[1.5], "linear").is_err());
@@ -8694,7 +8694,7 @@ mod tests {
             0.0,
             "select",
         );
-        // masks broadcast, like torch
+        // masks broadcast
         let mb = Tensor::from_slice(&[true, false, true], &[3]).unwrap();
         assert_close(
             &x.masked_select(&mb).unwrap().to_vec::<f64>().unwrap(),
@@ -8702,7 +8702,7 @@ mod tests {
             0.0,
             "select broadcast",
         );
-        // non-boolean masks fail closed, like torch
+        // non-boolean masks fail closed
         let mi = Tensor::from_slice(&[1i64, 0, 1, 0, 1, 0], &[2, 3]).unwrap();
         assert!(x.masked_select(&mi).is_err());
         // scatter writes in order, drops the tail, rejects short sources
@@ -8868,7 +8868,7 @@ mod tests {
             0.0,
             "squeeze",
         );
-        // torch errors here; a silent no-op would hide shape bugs
+        // the reference library errors here; a silent no-op would hide shape bugs
         let y = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
         assert!(y.squeeze_axis(0).is_err());
     }
@@ -9070,14 +9070,14 @@ mod tests {
 
     #[test]
     fn maximum_minimum_nan_propagates_and_tie_grads_split() {
-        // torch.maximum/minimum propagate NaN from either side
+        // maximum/minimum propagate NaN from either side
         for (x, y) in [(f64::NAN, 1.0), (1.0, f64::NAN)] {
             let a = Tensor::from_slice(&[x], &[1]).unwrap();
             let b = Tensor::from_slice(&[y], &[1]).unwrap();
             assert!(a.maximum(&b).unwrap().item::<f64>().unwrap().is_nan());
             assert!(a.minimum(&b).unwrap().item::<f64>().unwrap().is_nan());
         }
-        // ties split the gradient 0.5 / 0.5 (torch-verified)
+        // ties split the gradient 0.5 / 0.5 (reference-verified)
         for is_max in [true, false] {
             let a = Tensor::from_slice(&[1.0], &[1])
                 .unwrap()
@@ -9113,7 +9113,7 @@ mod tests {
         a.minimum(&b).unwrap().sum().unwrap().backward().unwrap();
         assert_eq!(a.grad().unwrap().item::<f64>().unwrap(), 0.0);
         assert_eq!(b.grad().unwrap().item::<f64>().unwrap(), 1.0);
-        // NaN inputs route full gradient to both sides (torch-verified)
+        // NaN inputs route full gradient to both sides (reference-verified)
         let a = Tensor::from_slice(&[f64::NAN], &[1])
             .unwrap()
             .requires_grad_(true);
@@ -9127,7 +9127,7 @@ mod tests {
 
     #[test]
     fn clamp_boundary_grads_are_zero() {
-        // torch.clamp (checked against torch 2.13): the gradient passes on [min, max], bounds included
+        // clamp (checked against the reference library 2.13): the gradient passes on [min, max], bounds included
         for (x0, want) in [(1.0, 1.0), (2.0, 1.0), (1.5, 1.0), (0.0, 0.0), (3.0, 0.0)] {
             let x = Tensor::from_slice(&[x0], &[1])
                 .unwrap()
@@ -9146,8 +9146,8 @@ mod tests {
     }
 
     #[test]
-    fn pow_zero_base_matches_torch() {
-        // (exponent, fwd, base-grad, exp-grad), all torch-verified
+    fn pow_zero_base_matches_reference() {
+        // (exponent, fwd, base-grad, exp-grad), all reference-verified
         for (e, fwd, gb, ge) in [
             (0.0, 1.0, 0.0, 0.0),
             (1.0, 0.0, 1.0, 0.0),
@@ -9176,7 +9176,7 @@ mod tests {
                 "pow(0,{e}) gexp"
             );
         }
-        // scalar-exponent twin: 0^0 = 1 with zero gradient (torch-verified)
+        // scalar-exponent twin: 0^0 = 1 with zero gradient (reference-verified)
         let x = Tensor::from_slice(&[0.0], &[1])
             .unwrap()
             .requires_grad_(true);
@@ -9193,8 +9193,8 @@ mod tests {
     }
 
     #[test]
-    fn singular_unary_grads_match_torch() {
-        // (op, fwd(0), grad(0)), all torch-verified
+    fn singular_unary_grads_match_reference() {
+        // (op, fwd(0), grad(0)), all reference-verified
         for (name, make) in [
             ("sqrt", Tensor::sqrt as fn(&Tensor) -> Result<Tensor>),
             ("ln", Tensor::ln as fn(&Tensor) -> Result<Tensor>),
@@ -9222,8 +9222,8 @@ mod tests {
     }
 
     #[test]
-    fn div_by_zero_matches_torch() {
-        // torch: 1/0 = inf, d/da = inf, d/db = -inf
+    fn div_by_zero_matches_reference() {
+        // the reference library: 1/0 = inf, d/da = inf, d/db = -inf
         let a = Tensor::from_slice(&[1.0], &[1])
             .unwrap()
             .requires_grad_(true);
@@ -9239,7 +9239,7 @@ mod tests {
 
     #[test]
     fn sign_nan_is_zero() {
-        // torch.sign(nan) = 0, and the CPU/GPU kernels already agree
+        // sign(nan) = 0, and the CPU/GPU kernels already agree
         let x = Tensor::from_slice(&[f64::NAN, -2.0, 0.0, 3.0], &[4]).unwrap();
         let got = x.sign().unwrap().to_vec::<f64>().unwrap();
         assert_close(&got, &[0.0, -1.0, 0.0, 1.0], 0.0, "sign");
@@ -9250,8 +9250,8 @@ mod tests {
     }
 
     #[test]
-    fn conv2d_matches_torch_across_configs() {
-        // multi-channel + bias, stride 1 (torch-verified)
+    fn conv2d_matches_reference_across_configs() {
+        // multi-channel + bias, stride 1 (reference-verified)
         let x = Tensor::from_slice(&arange_f64(18), &[1, 2, 3, 3]).unwrap();
         let w = Tensor::from_slice(&arange_f64(16), &[2, 2, 2, 2]).unwrap();
         let b = Tensor::from_slice(&[1.0, -1.0], &[2]).unwrap();
@@ -9266,7 +9266,7 @@ mod tests {
             1e-9,
             "c1",
         );
-        // stride + padding + dilation (torch-verified)
+        // stride + padding + dilation (reference-verified)
         let x = Tensor::from_slice(&arange_f64(49), &[1, 1, 7, 7]).unwrap();
         let w = Tensor::from_slice(
             &(1..10).map(|i| i as f64).collect::<Vec<_>>(),
@@ -9286,7 +9286,7 @@ mod tests {
             1e-9,
             "c2",
         );
-        // conv1d via the unsqueeze path (torch-verified)
+        // conv1d via the unsqueeze path (reference-verified)
         let x = Tensor::from_slice(&arange_f64(14), &[1, 2, 7]).unwrap();
         let w =
             Tensor::from_slice(&(1..13).map(|i| i as f64).collect::<Vec<_>>(), &[2, 2, 3]).unwrap();
@@ -9305,8 +9305,8 @@ mod tests {
     }
 
     #[test]
-    fn conv2d_grouped_matches_torch_and_validates() {
-        // groups = 2 (torch-verified)
+    fn conv2d_grouped_matches_reference_and_validates() {
+        // groups = 2 (reference-verified)
         let x = Tensor::from_slice(&arange_f64(36), &[1, 4, 3, 3]).unwrap();
         let w = Tensor::from_slice(&arange_f64(32), &[4, 2, 2, 2]).unwrap();
         let y = x
@@ -9323,7 +9323,7 @@ mod tests {
             1e-9,
             "grouped",
         );
-        // depthwise (torch-verified)
+        // depthwise (reference-verified)
         let x = Tensor::from_slice(&arange_f64(27), &[1, 3, 3, 3]).unwrap();
         let w = Tensor::from_slice(&arange_f64(12), &[3, 1, 2, 2]).unwrap();
         let y = x
@@ -9357,10 +9357,10 @@ mod tests {
     }
 
     #[test]
-    fn conv_transpose2d_matches_torch() {
+    fn conv_transpose2d_matches_reference() {
         let x5 = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2]).unwrap();
         let w5 = Tensor::from_slice(&[1.0, 0.0, 0.0, 1.0], &[1, 1, 2, 2]).unwrap();
-        // stride 1 (torch-verified)
+        // stride 1 (reference-verified)
         let y = x5
             .conv_transpose2d(&w5, None, (1, 1), (0, 0), (0, 0), (1, 1))
             .unwrap()
@@ -9372,7 +9372,7 @@ mod tests {
             1e-9,
             "t1",
         );
-        // output_padding appends zero rows/cols (torch-verified)
+        // output_padding appends zero rows/cols (reference-verified)
         let y = x5
             .conv_transpose2d(&w5, None, (2, 2), (0, 0), (1, 1), (1, 1))
             .unwrap()
@@ -9387,7 +9387,7 @@ mod tests {
             1e-9,
             "t2",
         );
-        // stride + padding (torch-verified)
+        // stride + padding (reference-verified)
         let x7 = Tensor::from_slice(&arange_f64(9), &[1, 1, 3, 3]).unwrap();
         let w7 = Tensor::from_slice(&arange_f64(9), &[1, 1, 3, 3]).unwrap();
         let y = x7
@@ -9404,7 +9404,7 @@ mod tests {
             1e-9,
             "t3",
         );
-        // output_padding with stride 1 needs dilation headroom in torch (torch-verified)
+        // output_padding with stride 1 needs dilation headroom in the reference library (reference-verified)
         let y = x5
             .conv_transpose2d(&w5, None, (1, 1), (0, 0), (1, 1), (2, 2))
             .unwrap()
@@ -9434,7 +9434,7 @@ mod tests {
             1e-9,
             "t5",
         );
-        // torch: output_padding must be smaller than stride or dilation (per dim)
+        // the reference library: output_padding must be smaller than stride or dilation (per dim)
         let err = x5
             .conv_transpose2d(&w5, None, (2, 2), (0, 0), (2, 2), (1, 1))
             .unwrap_err();
@@ -9450,8 +9450,8 @@ mod tests {
     }
 
     #[test]
-    fn unfold2d_matches_torch_and_fold_roundtrips() {
-        // im2col column layout equals torch.nn.functional.unfold (torch-verified)
+    fn unfold2d_matches_reference_and_fold_roundtrips() {
+        // im2col column layout equals unfold (reference-verified)
         let x = Tensor::from_slice(&arange_f64(9), &[1, 1, 3, 3]).unwrap();
         let y = x.unfold2d((2, 2), (1, 1), (0, 0), (1, 1)).unwrap();
         assert_eq!(y.shape(), &[1, 4, 4]);
@@ -9492,7 +9492,7 @@ mod tests {
 
     #[test]
     fn max_pool2d_excludes_padding_and_validates() {
-        // padding must not win over all-negative windows (torch-verified: -5s)
+        // padding must not win over all-negative windows (reference-verified: -5s)
         let x = Tensor::from_slice(&[-5.0f64; 9], &[1, 1, 3, 3]).unwrap();
         let y = x
             .max_pool2d((2, 2), (2, 2), (1, 1))
@@ -9508,7 +9508,7 @@ mod tests {
             .to_vec::<i64>()
             .unwrap();
         assert_eq!(yi, vec![-5, -5, -5, -5]);
-        // torch rejects padding beyond half the kernel (both poolings)
+        // the reference library rejects padding beyond half the kernel (both poolings)
         let z = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2]).unwrap();
         assert!(z.max_pool2d((1, 1), (1, 1), (2, 2)).is_err());
         assert!(z.avg_pool2d((1, 1), (1, 1), (2, 2)).is_err());
@@ -9518,8 +9518,8 @@ mod tests {
     }
 
     #[test]
-    fn avg_pool2d_matches_torch_padding() {
-        // count_include_pad=True semantics (torch-verified)
+    fn avg_pool2d_matches_reference_padding() {
+        // count_include_pad=True semantics (reference-verified)
         let x = Tensor::from_slice(&[1.0f64; 9], &[1, 1, 3, 3]).unwrap();
         let y = x
             .avg_pool2d((2, 2), (1, 1), (1, 1))
@@ -9537,8 +9537,8 @@ mod tests {
     }
 
     #[test]
-    fn upsample_nearest2d_matches_torch_indices() {
-        // floor(o*h/oh) index convention (all torch-verified)
+    fn upsample_nearest2d_matches_reference_indices() {
+        // floor(o*h/oh) index convention (all reference-verified)
         for (h, oh, want) in [
             (2, 3, vec![0.0, 0.0, 1.0]),
             (3, 2, vec![0.0, 1.0]),
@@ -9559,8 +9559,8 @@ mod tests {
     }
 
     #[test]
-    fn upsample_bilinear2d_matches_torch() {
-        // both align_corners modes (torch-verified)
+    fn upsample_bilinear2d_matches_reference() {
+        // both align_corners modes (reference-verified)
         let x = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2]).unwrap();
         let y = x
             .upsample_bilinear2d((4, 4), false)
@@ -9607,8 +9607,8 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_pool_matches_torch() {
-        // even and uneven (overlapping) windows, avg and max (torch-verified)
+    fn adaptive_pool_matches_reference() {
+        // even and uneven (overlapping) windows, avg and max (reference-verified)
         let x = Tensor::from_slice(&arange_f64(16), &[1, 1, 4, 4]).unwrap();
         let y = x
             .adaptive_avg_pool2d((2, 2))
@@ -9653,12 +9653,12 @@ mod tests {
     }
 
     #[test]
-    fn matmul_1d_vectors_match_torch() {
-        // vector-vector contracts to a scalar (torch-verified: 3.0)
+    fn matmul_1d_vectors_match_reference() {
+        // vector-vector contracts to a scalar (reference-verified: 3.0)
         let a = Tensor::from_slice(&[1.0, 1.0, 1.0], &[3]).unwrap();
         let b = Tensor::from_slice(&[1.0, 1.0, 1.0], &[3]).unwrap();
         assert_eq!(a.matmul(&b).unwrap().item::<f64>().unwrap(), 3.0);
-        // matrix-vector and vector-matrix (torch-verified)
+        // matrix-vector and vector-matrix (reference-verified)
         let m = Tensor::from_slice(&[1.0f64; 6], &[2, 3]).unwrap();
         let v = Tensor::from_slice(&[1.0, 1.0, 1.0], &[3]).unwrap();
         assert_close(
@@ -9724,7 +9724,7 @@ mod tests {
 
     #[test]
     fn matmul_broadcast_and_empty_edges() {
-        // unbatched partners broadcast across batch dims (torch parity)
+        // unbatched partners broadcast across batch dims (reference behaviour)
         let a = Tensor::from_slice(&[1.0f64; 24], &[2, 3, 4]).unwrap();
         let b = Tensor::from_slice(&[1.0f64; 20], &[4, 5]).unwrap();
         let y = a.matmul(&b).unwrap();
@@ -9747,7 +9747,7 @@ mod tests {
     }
 
     #[test]
-    fn einsum_values_match_torch() {
+    fn einsum_values_match_reference() {
         // batched matmul, trace, diagonal, transpose, outer (hand-exact, f64)
         let a = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0], &[1, 2, 2]).unwrap();
         let b = Tensor::from_slice(&[5.0, 6.0, 7.0, 8.0], &[1, 2, 2]).unwrap();
@@ -9793,7 +9793,7 @@ mod tests {
             0.0,
             "outer",
         );
-        // 3-operand forward (torch-verified)
+        // 3-operand forward (reference-verified)
         let x = Tensor::from_slice(&arange_f64(6), &[2, 3]).unwrap();
         let w = Tensor::from_slice(&arange_f64(12), &[3, 4]).unwrap();
         let z = Tensor::from_slice(&arange_f64(8), &[2, 4]).unwrap();
@@ -9802,7 +9802,7 @@ mod tests {
             .to_vec::<f64>()
             .unwrap();
         assert_close(&y, &[162.0, 1688.0], 1e-9, "3op");
-        // implicit outputs: 'ij' is the identity, 'ii' is the trace (torch parity)
+        // implicit outputs: 'ij' is the identity, 'ii' is the trace (reference behaviour)
         assert_close(
             &Tensor::einsum("ij", &[&m])
                 .unwrap()
@@ -9819,9 +9819,9 @@ mod tests {
     }
 
     #[test]
-    fn einsum_diagonal_pair_backward_matches_torch() {
+    fn einsum_diagonal_pair_backward_matches_reference() {
         // 'ii,ij->ij': the diagonal operand gets gradient on the diagonal only
-        // (torch-verified values and grads).
+        // (reference-verified values and grads).
         let a = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0], &[2, 2])
             .unwrap()
             .requires_grad_(true);
@@ -9876,7 +9876,7 @@ mod tests {
 
     #[test]
     fn split_chunk_unbind_empty_dims() {
-        // torch: split of an empty dim yields ONE empty view ...
+        // the reference library: split of an empty dim yields ONE empty view ...
         let e = Tensor::from_slice(&[] as &[f64], &[0]).unwrap();
         let parts = e.split(2, 0).unwrap();
         assert_eq!(parts.len(), 1);
@@ -9924,7 +9924,7 @@ mod tests {
             0.0,
             "pad",
         );
-        // bool pads with cast constants (torch-verified)
+        // bool pads with cast constants (reference-verified)
         let b = Tensor::from_slice(&[true, false], &[2]).unwrap();
         assert_eq!(
             b.pad(&[(1, 1)], 1.0).unwrap().to_vec::<bool>().unwrap(),
@@ -9955,7 +9955,7 @@ mod tests {
 
     #[test]
     fn diagonal_offsets_and_backward() {
-        // main/super/sub diagonals (torch-verified)
+        // main/super/sub diagonals (reference-verified)
         let m = Tensor::from_slice(&arange_f64(12), &[3, 4]).unwrap();
         assert_close(
             &m.diagonal(0, 0, 1).unwrap().to_vec::<f64>().unwrap(),
@@ -10020,13 +10020,13 @@ mod tests {
             0.0,
             "dembed-g",
         );
-        // batched like torch.diag_embed: [2, 2] -> [2, 2, 2]
+        // batched like diag_embed: [2, 2] -> [2, 2, 2]
         assert_eq!(d.diag_embed().unwrap().diag_embed().unwrap().shape(), [2, 2, 2]);
     }
 
     #[test]
-    fn comparisons_nan_bool_broadcast_match_torch() {
-        // NaN is unordered: only `ne` holds (torch-verified)
+    fn comparisons_nan_bool_broadcast_match_reference() {
+        // NaN is unordered: only `ne` holds (reference-verified)
         let n = f64::NAN;
         let a = Tensor::from_slice(&[n, 1.0, f64::INFINITY], &[3]).unwrap();
         let b = Tensor::from_slice(&[n, 1.0, f64::INFINITY], &[3]).unwrap();
@@ -10037,14 +10037,14 @@ mod tests {
         assert_eq!(v(a.le(&b).unwrap()), vec![false, true, true]);
         assert_eq!(v(a.gt(&b).unwrap()), vec![false, false, false]);
         assert_eq!(v(a.ge(&b).unwrap()), vec![false, true, true]);
-        // bool operands + singleton broadcast (torch-verified)
+        // bool operands + singleton broadcast (reference-verified)
         let t = Tensor::from_slice(&[true, false], &[2]).unwrap();
         let u = Tensor::from_slice(&[true, true], &[2]).unwrap();
         assert_eq!(v(t.eq_tensor(&u).unwrap()), vec![true, false]);
         let x = Tensor::from_slice(&[1.0, 2.0, 3.0], &[3]).unwrap();
         let y = Tensor::from_slice(&[2.0], &[1]).unwrap();
         assert_eq!(v(x.lt(&y).unwrap()), vec![true, false, false]);
-        // mixed dtypes fail closed (torch promotes: deliberate, matches binary_op)
+        // mixed dtypes fail closed (the reference library promotes: deliberate, matches binary_op)
         let i = Tensor::from_slice(&[1i64], &[1]).unwrap();
         let f = Tensor::from_slice(&[1.0], &[1]).unwrap();
         assert!(i.eq_tensor(&f).is_err());
@@ -10052,7 +10052,7 @@ mod tests {
 
     #[test]
     fn comparisons_i64_exact_beyond_2pow53() {
-        // f64 rounding must not leak into integer equality (torch-verified)
+        // f64 rounding must not leak into integer equality (reference-verified)
         let big = 2i64.pow(53);
         let a = Tensor::from_slice(&[big, big + 1], &[2]).unwrap();
         let b = Tensor::from_slice(&[big + 1, big + 1], &[2]).unwrap();
@@ -10064,8 +10064,8 @@ mod tests {
     }
 
     #[test]
-    fn logical_not_matches_torch() {
-        // nonzero (incl. NaN) -> false, zero (incl. -0.0) -> true (torch-verified)
+    fn logical_not_matches_reference() {
+        // nonzero (incl. NaN) -> false, zero (incl. -0.0) -> true (reference-verified)
         let f = Tensor::from_slice(&[0.0, 2.0, f64::NAN, -0.0], &[4]).unwrap();
         assert_eq!(
             f.logical_not().unwrap().to_vec::<bool>().unwrap(),
@@ -10084,8 +10084,8 @@ mod tests {
     }
 
     #[test]
-    fn allclose_inf_broadcast_and_errors_match_torch() {
-        // same-signed inf is close, NaN is not (equal_nan=false, torch-verified)
+    fn allclose_inf_broadcast_and_errors_match_reference() {
+        // same-signed inf is close, NaN is not (equal_nan=false, reference-verified)
         let inf = Tensor::from_slice(&[f64::INFINITY], &[1]).unwrap();
         let ninf = Tensor::from_slice(&[f64::NEG_INFINITY], &[1]).unwrap();
         let nan = Tensor::from_slice(&[f64::NAN], &[1]).unwrap();
@@ -10093,7 +10093,7 @@ mod tests {
         assert!(ninf.allclose(&ninf, 1e-5, 1e-8).unwrap());
         assert!(!inf.allclose(&ninf, 1e-5, 1e-8).unwrap());
         assert!(!nan.allclose(&nan, 1e-5, 1e-8).unwrap());
-        // singleton dims broadcast; incompatible shapes error like torch raises
+        // singleton dims broadcast; incompatible shapes error raises
         let z3 = Tensor::from_slice(&[0.0, 0.0, 0.0], &[3]).unwrap();
         let z1 = Tensor::from_slice(&[0.0], &[1]).unwrap();
         let z2 = Tensor::from_slice(&[0.0, 0.0], &[2]).unwrap();
@@ -10108,8 +10108,8 @@ mod tests {
     }
 
     #[test]
-    fn bitwise_int_bool_and_broadcast_match_torch() {
-        // u8 nibble patterns (torch-verified)
+    fn bitwise_int_bool_and_broadcast_match_reference() {
+        // u8 nibble patterns (reference-verified)
         let a = Tensor::from_slice(&[12u8, 10, 0], &[3]).unwrap();
         let b = Tensor::from_slice(&[10u8, 6, 255], &[3]).unwrap();
         assert_eq!(
@@ -10128,7 +10128,7 @@ mod tests {
             a.bitwise_not().unwrap().to_vec::<u8>().unwrap(),
             vec![243, 245, 255]
         );
-        // i32 two's-complement negatives (torch-verified)
+        // i32 two's-complement negatives (reference-verified)
         let x = Tensor::from_slice(&[-1i32, -8, 5], &[3]).unwrap();
         let y = Tensor::from_slice(&[5i32, 3, -3], &[3]).unwrap();
         assert_eq!(
@@ -10151,7 +10151,7 @@ mod tests {
             p.bitwise_and(&q).unwrap().to_vec::<i64>().unwrap(),
             vec![big + 1]
         );
-        // bool operands + singleton broadcast (torch-verified)
+        // bool operands + singleton broadcast (reference-verified)
         let t = Tensor::from_slice(&[true, false, true], &[3]).unwrap();
         let u = Tensor::from_slice(&[true], &[1]).unwrap();
         assert_eq!(
@@ -10162,7 +10162,7 @@ mod tests {
             t.bitwise_not().unwrap().to_vec::<bool>().unwrap(),
             vec![false, true, false]
         );
-        // floats rejected like torch; mixed ints fail closed (torch promotes:
+        // floats rejected; mixed ints fail closed (the reference library promotes:
         // deliberate, matches binary_op/cmp_op)
         let f = Tensor::from_slice(&[1.0f32], &[1]).unwrap();
         assert!(f.bitwise_and(&f).is_err());
@@ -10174,7 +10174,7 @@ mod tests {
 
     #[test]
     fn index_ops_wrap_negatives_and_reject_mixed_dtypes() {
-        // Deliberate divergence: negatives wrap (torch rejects them in these
+        // Deliberate divergence: negatives wrap (the reference library rejects them in these
         // four ops but wraps in take/advanced indexing; wrapping is pinned by
         // three sibling tests below). Still-OOB indices error either way.
         let v = Tensor::from_slice(&[1.0, 2.0, 3.0], &[3]).unwrap();
@@ -10202,13 +10202,13 @@ mod tests {
         );
         let oob = Tensor::from_slice(&[-4i64], &[1]).unwrap();
         assert!(v.index_select(0, &oob).is_err());
-        // mixed value dtypes fail closed (torch raises)
+        // mixed value dtypes fail closed (the reference library raises)
         let f = Tensor::from_slice(&[1.0], &[1]).unwrap();
         let i = Tensor::from_slice(&[1i64], &[1]).unwrap();
         let z = Tensor::from_slice(&[0i64], &[1]).unwrap();
         assert!(f.index_add(0, &z, &i).is_err());
         assert!(f.scatter_add(0, &z, &i).is_err());
-        // duplicates accumulate; empty selection yields empty (torch-verified)
+        // duplicates accumulate; empty selection yields empty (reference-verified)
         let d = Tensor::from_slice(&[0.0, 0.0], &[2]).unwrap();
         let dup = Tensor::from_slice(&[1i64, 1, 0], &[3]).unwrap();
         let s3 = Tensor::from_slice(&[1.0, 2.0, 4.0], &[3]).unwrap();
@@ -10221,7 +10221,7 @@ mod tests {
     }
 
     #[test]
-    fn index_ops_are_exact_for_integers_like_torch() {
+    fn index_ops_are_exact_for_integers_like_reference() {
         // values beyond 2^53 survive selection exactly (no f64 roundtrip)
         let big = 2i64.pow(53);
         let v = Tensor::from_slice(&[big + 1, 5], &[2]).unwrap();
@@ -10235,7 +10235,7 @@ mod tests {
             v.gather(0, &g).unwrap().to_vec::<i64>().unwrap(),
             vec![big + 1, 5]
         );
-        // integer add wraps (torch: 2^30 + 2^30 -> -2^31)
+        // integer add wraps (the reference library: 2^30 + 2^30 -> -2^31)
         let a = Tensor::from_slice(&[1073741824i32], &[1]).unwrap();
         let s = Tensor::from_slice(&[1073741824i32], &[1]).unwrap();
         assert_eq!(
@@ -10246,7 +10246,7 @@ mod tests {
             a.scatter_add(0, &z, &s).unwrap().to_vec::<i32>().unwrap(),
             vec![-2147483648]
         );
-        // bool add is OR (torch truth table)
+        // bool add is OR (the reference library truth table)
         for (x, y, want) in [
             (false, false, false),
             (false, true, true),
@@ -10271,7 +10271,7 @@ mod tests {
 
     #[test]
     fn masked_fill_and_where_coerce_nonbool_masks_by_design() {
-        // Deliberate divergence: torch errors on non-bool masks, oxideon reads
+        // Deliberate divergence: the reference library errors on non-bool masks, oxideon reads
         // them with != 0 truthiness (documented on masked_fill).
         let v = Tensor::from_slice(&[1.0, 2.0, 3.0], &[3]).unwrap();
         let m = Tensor::from_slice(&[1i64, 0, 0], &[3]).unwrap();
@@ -10292,8 +10292,8 @@ mod tests {
     }
 
     #[test]
-    fn logical_truthiness_match_torch() {
-        // NaN is truthy (proved by or/xor); -0.0 is falsy (torch-verified)
+    fn logical_truthiness_match_reference() {
+        // NaN is truthy (proved by or/xor); -0.0 is falsy (reference-verified)
         let f = Tensor::from_slice(&[0.0, 2.0, f64::NAN, -0.0], &[4]).unwrap();
         let t = Tensor::from_slice(&[true, true, false, true], &[4]).unwrap();
         let v = |x: Tensor| x.to_vec::<bool>().unwrap();
@@ -10303,12 +10303,12 @@ mod tests {
         );
         assert_eq!(v(f.logical_or(&t).unwrap()), vec![true, true, true, true]);
         assert_eq!(v(f.logical_xor(&t).unwrap()), vec![true, false, true, true]);
-        // int operands (torch-verified)
+        // int operands (reference-verified)
         let i = Tensor::from_slice(&[0i32, 2], &[2]).unwrap();
         let z = Tensor::from_slice(&[0i32, 0], &[2]).unwrap();
         assert_eq!(v(i.logical_and(&z).unwrap()), vec![false, false]);
         assert_eq!(v(i.logical_or(&z).unwrap()), vec![false, true]);
-        // mixed dtypes work (per-side truthiness needs no promotion, like torch)
+        // mixed dtypes work (per-side truthiness needs no promotion)
         let g = Tensor::from_slice(&[1.0, 0.0], &[2]).unwrap();
         let h = Tensor::from_slice(&[1i64, 0], &[2]).unwrap();
         assert_eq!(v(g.logical_and(&h).unwrap()), vec![true, false]);
@@ -10316,8 +10316,8 @@ mod tests {
     }
 
     #[test]
-    fn is_predicates_match_torch() {
-        // float NaN/inf/finite (torch-verified, incl. -inf)
+    fn is_predicates_match_reference() {
+        // float NaN/inf/finite (reference-verified, incl. -inf)
         let f = Tensor::from_slice(&[1.0, f64::NAN, f64::INFINITY], &[3]).unwrap();
         let v = |x: Tensor| x.to_vec::<bool>().unwrap();
         assert_eq!(v(f.isnan().unwrap()), vec![false, true, false]);
@@ -10326,7 +10326,7 @@ mod tests {
         let n = Tensor::from_slice(&[f32::NEG_INFINITY], &[1]).unwrap();
         assert_eq!(v(n.isinf().unwrap()), vec![true]);
         assert_eq!(v(n.isfinite().unwrap()), vec![false]);
-        // integers/bools: never NaN/inf, always finite (torch-verified)
+        // integers/bools: never NaN/inf, always finite (reference-verified)
         let i = Tensor::from_slice(&[1i32, 0], &[2]).unwrap();
         assert_eq!(v(i.isnan().unwrap()), vec![false, false]);
         assert_eq!(v(i.isinf().unwrap()), vec![false, false]);

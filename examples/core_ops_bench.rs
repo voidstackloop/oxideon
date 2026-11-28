@@ -1,5 +1,5 @@
 //! Wall-time of common CPU tensor operations (best of several runs, microseconds). `benchmarks/core_ops_bench_torch.py` prints
-//! the same table for PyTorch so the two can be compared on one machine.
+//! the same table for the reference library so the two can be compared on one machine.
 //!
 //! `cargo run --release --example core_ops_bench [names]`. Laptops throttle a process after a few seconds of load, which
 //! distorts the later rows of one long run: `benchmarks/core_ops_bench_compare.py` runs every benchmark in its own process.

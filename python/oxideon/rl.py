@@ -47,6 +47,11 @@ class ReplayBuffer:
         s = state.to_numpy() if isinstance(state, _Tensor) else np.asarray(state, dtype=np.float32)
         a = action.to_numpy() if isinstance(action, _Tensor) else np.asarray(action, dtype=np.float32)
         ns = next_state.to_numpy() if isinstance(next_state, _Tensor) else np.asarray(next_state, dtype=np.float32)
+        # a size-1 array would otherwise broadcast silently into every slot of the row
+        for name, arr, want in (("state", s, self.state_dim), ("action", a, self.action_dim),
+                                ("next_state", ns, self.state_dim)):
+            if arr.size != want:
+                raise ValueError(f"{name} has {arr.size} elements, expected {want}")
 
         self.states[self.idx] = s.reshape(-1)
         self.actions[self.idx] = a.reshape(-1)
@@ -155,7 +160,15 @@ class PrioritizedReplayBuffer(ReplayBuffer):
     def update_priorities(self, indices: np.ndarray, td_errors: Any):
         """Updates sample priorities based on absolute TD errors."""
         errs = td_errors.to_numpy() if isinstance(td_errors, _Tensor) else np.asarray(td_errors)
-        prios = np.abs(errs).reshape(-1) + self.eps
+        prios = np.abs(np.asarray(errs, dtype=np.float64)).reshape(-1) + self.eps
+        indices = np.asarray(indices).reshape(-1)
+        if len(indices) != len(prios):
+            raise ValueError(f"got {len(indices)} indices but {len(prios)} TD errors")
+        if not np.all(np.isfinite(prios)):
+            # a NaN/inf priority would make every later sample() fail
+            raise ValueError("td_errors must be finite")
+        if len(indices) and (indices.min() < 0 or indices.max() >= self.size):
+            raise IndexError(f"indices must be in [0, {self.size})")
         for idx, prio in zip(indices, prios):
             self.priorities[idx] = float(prio)
             self.max_priority = max(self.max_priority, float(prio))
@@ -206,10 +219,20 @@ def compute_gae(
 ) -> Tuple[Any, Any]:
     """Computes Generalized Advantage Estimation (GAE) and discounted returns."""
     if any(isinstance(x, _Tensor) for x in (rewards, values, dones, next_value)):
-        t_values = values if isinstance(values, _Tensor) else _from_numpy(np.asarray(values, dtype=np.float32))
-        t_rewards = rewards if isinstance(rewards, _Tensor) else _from_numpy(np.asarray(rewards, dtype=np.float32))
-        t_dones = dones if isinstance(dones, _Tensor) else _from_numpy(np.asarray(dones, dtype=np.float32))
-        t_next = next_value if isinstance(next_value, _Tensor) else _from_numpy(np.asarray([next_value], dtype=np.float32))
+        # every operand in the dtype of the Tensor inputs: float32 constants broke float64 values
+        ref = next(x for x in (values, rewards, next_value, dones) if isinstance(x, _Tensor))
+        dt = ref.dtype
+
+        def as_t(x, wrap=False):
+            if isinstance(x, _Tensor):
+                return x.to(dt)
+            arr = np.asarray([x] if wrap else x, dtype=np.float64)
+            return _from_numpy(np.ascontiguousarray(arr)).to(dt)
+
+        t_values = as_t(values)
+        t_rewards = as_t(rewards)
+        t_dones = as_t(dones)
+        t_next = next_value.to(dt) if isinstance(next_value, _Tensor) else as_t(float(next_value), wrap=True)
 
         t_val_flat = t_values.reshape([-1])
         t_rew_flat = t_rewards.reshape([-1])
@@ -217,12 +240,19 @@ def compute_gae(
         t_next_flat = t_next.reshape([-1])
 
         T = t_val_flat.shape[0]
-        vals = [t_val_flat.narrow(0, i, 1) for i in range(T)] + [t_next_flat.narrow(0, 0, 1)]
+        if not (t_rew_flat.shape[0] == T == t_dn_flat.shape[0]):
+            raise ValueError(
+                f"Length mismatch: rewards has {t_rew_flat.shape[0]}, values has {T}, dones has {t_dn_flat.shape[0]}"
+            )
+        if T == 0:
+            empty = _from_numpy(np.zeros(0, dtype=np.float32)).to(dt)
+            return empty, empty
+        vals =[t_val_flat.narrow(0, i, 1) for i in range(T)] + [t_next_flat.narrow(0, 0, 1)]
         rews = [t_rew_flat.narrow(0, i, 1) for i in range(T)]
         dns = [t_dn_flat.narrow(0, i, 1) for i in range(T)]
 
         adv_list = []
-        last_adv = _from_numpy(np.zeros(1, dtype=np.float32))
+        last_adv = _from_numpy(np.zeros(1, dtype=np.float32)).to(dt)
 
         for t in reversed(range(T)):
             non_terminal = (dns[t] * -1.0) + 1.0

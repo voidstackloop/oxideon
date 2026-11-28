@@ -13,7 +13,7 @@ Instead of linking against CUDA static stubs at compile time, `cuda_driver.rs` o
 - PTX JIT compilation & kernel launches (`cuModuleLoadDataEx` with JIT error log buffer, `cuModuleGetFunction`, `cuLaunchKernel`)
 - Streams & CUDA Graphs (`cuStreamCreate`, `cuStreamBeginCapture`, `cuStreamEndCapture`, `cuGraphInstantiate`, `cuGraphLaunch`)
 
-If no NVIDIA driver is present on the machine, Oxideon still builds identically on every OS and cleanly reports `ox.cuda.is_available() == False`.
+If no NVIDIA driver is present on the machine, Oxideon still builds identically on every OS and cleanly reports `ox.cuda.available() == False`.
 
 ## 2. Writing 32×32 Register-Blocked SGEMM Directly in PTX
 

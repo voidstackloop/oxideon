@@ -255,6 +255,8 @@ class RandomSampler(Sampler):
         seed: Optional[int] = None,
     ) -> None:
         super().__init__(data_source)
+        if num_samples is not None and (not isinstance(num_samples, (int, np.integer)) or isinstance(num_samples, bool) or num_samples <= 0):
+            raise ValueError(f"num_samples should be a positive integer, got {num_samples}")
         self.data_source = data_source
         self.replacement = replacement
         self._num_samples = num_samples
@@ -269,16 +271,20 @@ class RandomSampler(Sampler):
 
     def __iter__(self) -> Iterator[int]:
         n = len(self.data_source)
+        if n == 0:
+            return
         if self.replacement:
             for _ in range(self.num_samples):
                 yield self._rng.randint(0, n - 1)
-        else:
+            return
+        # without replacement: whole fresh permutations, then part of one more, so exactly num_samples come out (as the
+        # reference library; asking for more than n used to stop after n while len() said num_samples)
+        left = self.num_samples
+        while left > 0:
             indices = list(range(n))
             self._rng.shuffle(indices)
-            if self._num_samples is not None:
-                indices = indices[: self._num_samples]
-            for idx in indices:
-                yield idx
+            yield from indices[:left]
+            left -= n
 
     def __len__(self) -> int:
         return self.num_samples
@@ -311,24 +317,25 @@ class WeightedRandomSampler(Sampler):
         replacement: bool = True,
         seed: Optional[int] = None,
     ) -> None:
-        if not isinstance(num_samples, int) or num_samples <= 0:
+        if not isinstance(num_samples, (int, np.integer)) or isinstance(num_samples, bool) or num_samples <= 0:
             raise ValueError(f"num_samples should be a positive integer, got {num_samples}")
-        w = list(weights)
-        if not w:
+        num_samples = int(num_samples)
+        # any 1-D real array-like: lists, numpy arrays of any float/int dtype, Tensors (float32 numpy used to be rejected)
+        raw = weights.to_numpy() if isinstance(weights, Tensor) else np.asarray(list(weights) if not isinstance(weights, np.ndarray) else weights)
+        if raw.size == 0:
             raise ValueError("weights should be a non-empty sequence")
-        for x in w:
-            if not isinstance(x, (int, float)) or isinstance(x, bool):
-                raise TypeError(f"weights must be real numbers, got {type(x).__name__}")
-            if math.isnan(x) or math.isinf(x):
-                raise ValueError(f"weights must be finite, got {x}")
-            if x < 0:
-                raise ValueError(f"weights must be non-negative, got {x}")
-        if sum(w) <= 0.0:
+        if raw.dtype.kind not in "iuf" or raw.ndim != 1:
+            raise TypeError(f"weights must be a 1-D sequence of real numbers, got dtype {raw.dtype} with shape {raw.shape}")
+        arr = raw.astype(np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"weights must be finite, got {arr[~np.isfinite(arr)][0]}")
+        if np.any(arr < 0):
+            raise ValueError(f"weights must be non-negative, got {arr[arr < 0][0]}")
+        if arr.sum() <= 0.0:
             raise ValueError("sum of weights must be positive")
-        if not replacement and num_samples > len(w):
-            raise ValueError(
-                f"num_samples ({num_samples}) cannot exceed len(weights) ({len(w)}) without replacement"
-            )
+        if not replacement and num_samples > arr.size:
+            raise ValueError(f"num_samples ({num_samples}) cannot exceed len(weights) ({arr.size}) without replacement")
+        w = arr.tolist()
         self.weights = w
         self.num_samples = num_samples
         self.replacement = replacement
@@ -342,8 +349,11 @@ class WeightedRandomSampler(Sampler):
             return iter(indices)
         else:
             weights = np.array(self.weights, dtype=np.float64)
-            keys = self._np_rng.exponential(1.0 / np.maximum(weights, 1e-12))
-            indices = np.argsort(keys)[: self.num_samples].tolist()
+            # exponential races (Efraimidis-Spirakis): zero weights only come after every positive one (as the reference library)
+            keys = np.full(weights.shape, np.inf)
+            pos = weights > 0
+            keys[pos] = self._np_rng.exponential(1.0 / weights[pos])
+            indices = np.argsort(keys, kind="stable")[: self.num_samples].tolist()
             return iter(indices)
 
     def __len__(self) -> int:
@@ -377,6 +387,36 @@ class BatchSampler(Sampler):
             return math.ceil(len(self.sampler) / self.batch_size)
 
 
+class WorkerContext:
+    """What a loading worker knows about itself: `id` (0-based), `num_workers`, `seed` (distinct per worker), and the
+    `dataset` it reads. `current_worker()` returns it inside a worker and `None` in the main thread."""
+
+    def __init__(self, id: int, num_workers: int, seed: int, dataset: Any) -> None:
+        self.id, self.num_workers, self.seed, self.dataset = id, num_workers, seed, dataset
+
+    def __repr__(self) -> str:
+        return f"WorkerContext(id={self.id}, num_workers={self.num_workers}, seed={self.seed})"
+
+
+import threading as _threading
+
+_worker_local = _threading.local()
+
+
+def current_worker() -> Optional[WorkerContext]:
+    """The `WorkerContext` of the loading worker running this code, or `None` outside DataLoader workers. An
+    iterable dataset can use it to read only its share: `items[w.id::w.num_workers]`."""
+    return getattr(_worker_local, "ctx", None)
+
+
+def _run_as_worker(ctx: WorkerContext, init_fn: Optional[Callable[[int], None]], fn: Callable[[], Any]) -> Any:
+    first = getattr(_worker_local, "ctx", None) is None
+    _worker_local.ctx = ctx
+    if first and init_fn is not None:
+        init_fn(ctx.id)
+    return fn()
+
+
 class DataLoader:
     """Data loader combining a dataset and a sampler, providing an iterable over the given dataset."""
 
@@ -392,7 +432,13 @@ class DataLoader:
         pin_memory: bool = False,
         drop_last: bool = False,
         seed: Optional[int] = None,
+        worker_init_fn: Optional[Callable[[int], None]] = None,
+        prefetch_factor: int = 2,
     ):
+        if num_workers < 0:
+            raise ValueError(f"num_workers must be >= 0, got {num_workers}")
+        if prefetch_factor < 1:
+            raise ValueError(f"prefetch_factor must be >= 1, got {prefetch_factor}")
         if batch_sampler is not None:
             if batch_size != 1 and batch_size is not None or shuffle or sampler is not None or drop_last:
                 raise ValueError("batch_sampler option is mutually exclusive with batch_size, shuffle, sampler, and drop_last")
@@ -404,6 +450,8 @@ class DataLoader:
 
         if batch_size is not None and batch_size <= 0:
             raise ValueError(f"batch_size should be a positive integer, got {batch_size}")
+        if batch_size is None and batch_sampler is None and drop_last:
+            raise ValueError("batch_size=None turns automatic batching off and cannot be combined with drop_last")
 
         self.dataset = dataset
         self.batch_size = batch_size
@@ -414,6 +462,8 @@ class DataLoader:
         self._rng = random.Random(seed) if seed is not None else random.Random()
         self.pin_memory = pin_memory
         self.num_workers = num_workers
+        self.worker_init_fn = worker_init_fn
+        self.prefetch_factor = prefetch_factor
         self._is_iterable = isinstance(dataset, IterableDataset)
 
         if self._is_iterable:
@@ -423,14 +473,17 @@ class DataLoader:
                 raise ValueError("DataLoader with IterableDataset does not support sampler or batch_sampler")
             self.sampler = None
             self.batch_sampler = None
+            self._auto_batch = batch_size is not None
         else:
-            if batch_sampler is None:
-                if sampler is None:
-                    if shuffle:
-                        sampler = RandomSampler(dataset, seed=seed)
-                    else:
-                        sampler = SequentialSampler(dataset)
-                batch_sampler = BatchSampler(sampler, batch_size if batch_size is not None else 1, drop_last)
+            if sampler is None and batch_sampler is None:
+                sampler = RandomSampler(dataset, seed=seed) if shuffle else SequentialSampler(dataset)
+            if batch_sampler is None and batch_size is not None:
+                batch_sampler = BatchSampler(sampler, batch_size, drop_last)
+            # batch_size=None (and no batch_sampler) turns automatic batching off, as in the reference library: one sample
+            # per step with no batch dimension (it used to give batches of one)
+            self._auto_batch = batch_sampler is not None
+            if collate_fn is None and not self._auto_batch:
+                self.collate_fn = to_tensors
 
             self.sampler = sampler
             self.batch_sampler = batch_sampler
@@ -440,9 +493,95 @@ class DataLoader:
             n = len(self.dataset)
             b = self.batch_size if self.batch_size is not None else 1
             return (n // b) if self.drop_last else math.ceil(n / b)
+        if self.batch_sampler is None:
+            return len(self.sampler)
         return len(self.batch_sampler)
 
+    def _worker_contexts(self) -> List[WorkerContext]:
+        base = self._rng.randrange(2 ** 31)
+        return [WorkerContext(i, self.num_workers, base + i, self.dataset) for i in range(self.num_workers)]
+
+    def _iter_workers_map(self) -> Iterator[Any]:
+        """Batches loaded by `num_workers` threads, `prefetch_factor` batches ahead per worker, yielded in order."""
+        from concurrent.futures import ThreadPoolExecutor
+        from collections import deque
+        ctxs = self._worker_contexts()
+        pools = [ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"oxideon-loader-{c.id}") for c in ctxs]
+        try:
+            pending: Any = deque()
+            batches = iter(self.batch_sampler) if self._auto_batch else ([i] for i in self.sampler)
+            k = 0
+
+            def submit() -> bool:
+                nonlocal k
+                try:
+                    idx = list(next(batches))
+                except StopIteration:
+                    return False
+                c = ctxs[k % len(ctxs)]
+                job = (lambda idx=idx: self.collate_fn([self.dataset[i] for i in idx])) if self._auto_batch else (
+                    lambda i=idx[0]: self.collate_fn(self.dataset[i]))
+                pending.append(pools[c.id].submit(_run_as_worker, c, self.worker_init_fn, job))
+                k += 1
+                return True
+
+            for _ in range(self.num_workers * self.prefetch_factor):
+                if not submit():
+                    break
+            while pending:
+                out = pending.popleft().result()
+                submit()
+                yield out
+        finally:
+            for p in pools:
+                p.shutdown(wait=True, cancel_futures=True)
+
+    def _iter_workers_iterable(self) -> Iterator[Any]:
+        """Each worker thread iterates the dataset itself (use `current_worker()` to shard); batches are taken from
+        the workers in turn until all are exhausted."""
+        import queue
+        ctxs = self._worker_contexts()
+        b = self.batch_size
+        stop = object()
+        qs = [queue.Queue(maxsize=self.prefetch_factor) for _ in ctxs]
+
+        def produce(c: WorkerContext, q: Any) -> None:
+            def body() -> None:
+                buf: List[Any] = []
+                try:
+                    for item in self.dataset:
+                        if b is None:
+                            q.put(("ok", item))
+                            continue
+                        buf.append(item)
+                        if len(buf) == b:
+                            q.put(("ok", self.collate_fn(buf)))
+                            buf = []
+                    if buf and b is not None and not self.drop_last:
+                        q.put(("ok", self.collate_fn(buf)))
+                except BaseException as e:  # surfaced in the main thread
+                    q.put(("err", e))
+                q.put(("ok", stop))
+            _run_as_worker(c, self.worker_init_fn, body)
+
+        threads = [_threading.Thread(target=produce, args=(c, q), daemon=True) for c, q in zip(ctxs, qs)]
+        for t in threads:
+            t.start()
+        live = list(range(len(ctxs)))
+        while live:
+            for w in list(live):
+                kind, item = qs[w].get()
+                if kind == "err":
+                    raise item
+                if item is stop:
+                    live.remove(w)
+                    continue
+                yield item
+
     def __iter__(self) -> Iterator[Any]:
+        if self.num_workers > 0:
+            yield from (self._iter_workers_iterable() if self._is_iterable else self._iter_workers_map())
+            return
         if self._is_iterable:
             b = self.batch_size
             if b is None:
@@ -457,6 +596,11 @@ class DataLoader:
                     buf = []
             if buf and not self.drop_last:
                 yield self.collate_fn(buf)
+            return
+
+        if not self._auto_batch:
+            for idx in self.sampler:
+                yield self.collate_fn(self.dataset[idx])
             return
 
         if (
@@ -475,6 +619,13 @@ class DataLoader:
                     batch_t = tuple(t[i:end] for t in self.dataset.tensors)
                     yield batch_t[0] if len(batch_t) == 1 else batch_t
                 return
+            if all(isinstance(t, Tensor) and len(t.shape) > 0 for t in self.dataset.tensors):
+                # shuffled: one gather per tensor instead of per-sample indexing plus stack
+                for batch_indices in self.batch_sampler:
+                    rows = Tensor.from_numpy(np.asarray(batch_indices, dtype=np.int64))
+                    batch_t = tuple(t.index_select(0, rows) for t in self.dataset.tensors)
+                    yield batch_t[0] if len(batch_t) == 1 else batch_t
+                return
 
         for batch_indices in self.batch_sampler:
             batch_samples = [self.dataset[idx] for idx in batch_indices]
@@ -488,9 +639,13 @@ def random_split(
 ) -> List[Subset]:
     """Randomly split a dataset into non-overlapping new datasets of given lengths."""
     total_len = len(dataset)
-    if all(isinstance(x, float) for x in lengths) and math.isclose(sum(lengths), 1.0):
-        int_lengths = [int(f * total_len) for f in lengths]
-        int_lengths[-1] = total_len - sum(int_lengths[:-1])
+    if any(x < 0 for x in lengths):
+        raise ValueError(f"random_split: lengths must be non-negative, got {list(lengths)}")
+    if all(isinstance(x, float) for x in lengths) and math.isclose(sum(lengths), 1.0) and sum(lengths) <= 1.0 + 1e-12:
+        # floor each fraction, then hand the remainder out one at a time from the first split (the reference library's rule)
+        int_lengths = [int(math.floor(f * total_len)) for f in lengths]
+        for i in range(total_len - sum(int_lengths)):
+            int_lengths[i % len(int_lengths)] += 1
     else:
         int_lengths = [int(x) for x in lengths]
         if sum(int_lengths) != total_len:
@@ -612,6 +767,8 @@ __all__ = [
     "WeightedRandomSampler",
     "BatchSampler",
     "DataLoader",
+    "WorkerContext",
+    "current_worker",
     "default_collate",
     "random_split",
     "make_moons",
@@ -1250,3 +1407,51 @@ class InfiniteDataLoader:
 def cycle_batches(loader: Any) -> Iterator[Any]:
     """Yields batches endlessly from `loader`, automatically restarting epochs when exhausted."""
     return iter(InfiniteDataLoader(loader))
+
+
+class BoundaryBucketSampler(Sampler):
+    """Batch sampler bucketing examples by explicit length boundaries (unlike `LengthBucketSampler`, which sorts a
+    shuffled pool): `lengths[i]` is example `i`'s length;
+    `boundaries` split lengths into buckets (`len(boundaries) + 1` of them) and `batch_sizes[b]` is the batch size
+    used in bucket `b` (one int = the same everywhere). Yields lists of indices; batches are shuffled across
+    buckets (and inside them) each epoch when `shuffle`."""
+
+    def __init__(self, lengths: Sequence[int], boundaries: Sequence[int], batch_sizes: Any, drop_last: bool = False,
+                 shuffle: bool = True, seed: Optional[int] = None) -> None:
+        if list(boundaries) != sorted(boundaries):
+            raise ValueError("BoundaryBucketSampler: boundaries must be increasing")
+        nb = len(boundaries) + 1
+        sizes = [int(batch_sizes)] * nb if isinstance(batch_sizes, int) else [int(b) for b in batch_sizes]
+        if len(sizes) != nb or min(sizes) <= 0:
+            raise ValueError(f"BoundaryBucketSampler: needs {nb} positive batch sizes")
+        import bisect
+        self.buckets: List[List[int]] = [[] for _ in range(nb)]
+        for i, n in enumerate(lengths):
+            self.buckets[bisect.bisect_right(list(boundaries), int(n))].append(i)
+        self.sizes, self.drop_last, self.shuffle = sizes, bool(drop_last), bool(shuffle)
+        self.rng = np.random.default_rng(seed)
+
+    def _batches(self) -> List[List[int]]:
+        out = []
+        for idx, size in zip(self.buckets, self.sizes):
+            idx = list(self.rng.permutation(idx)) if self.shuffle else list(idx)
+            for s in range(0, len(idx), size):
+                b = [int(i) for i in idx[s:s + size]]
+                if len(b) == size or (b and not self.drop_last):
+                    out.append(b)
+        if self.shuffle:
+            out = [out[i] for i in self.rng.permutation(len(out))]
+        return out
+
+    def __iter__(self) -> Iterator[List[int]]:
+        return iter(self._batches())
+
+    def __len__(self) -> int:
+        n = 0
+        for idx, size in zip(self.buckets, self.sizes):
+            n += len(idx) // size if self.drop_last else math.ceil(len(idx) / size)
+        return n
+
+
+
+__all__ += ["BoundaryBucketSampler"]

@@ -34,7 +34,7 @@ def pick_device():
     if len(sys.argv) > 1:
         return sys.argv[1]
     try:
-        ox.Tensor.zeros([1]).to_device("wgpu")
+        ox.NdArray.zeros([1]).to_device("wgpu")
         return "wgpu"
     except Exception:
         return "cpu"
@@ -70,7 +70,7 @@ def counting(step, starts):
 
 
 def next_token_accuracy(lm, data):
-    tokens = ox.Tensor.from_i64([x for s in data for x in s], [len(data), L])
+    tokens = ox.NdArray.from_i64([x for s in data for x in s], [len(data), L])
     pred = [int(p) for p in lm.forward(tokens).argmax(2).to_list()]
     hits = sum(pred[b * L + i] == s[i + 1] for b, s in enumerate(data) for i in range(L - 1))
     return hits / (len(data) * (L - 1))
@@ -79,7 +79,7 @@ def next_token_accuracy(lm, data):
 def part_b():
     banner("B. CausalLM: pretrain on 'count by 1', fine-tune on 'count by 3'")
     t0 = time.time()
-    ox.manual_seed(1)
+    ox.seed_everything(1)
     plus1, train3, test3 = counting(1, range(V)), counting(3, range(0, 4)), counting(3, range(4, V))
     lm = ox.CausalLM(V, 32, 2, 2, 64, 32)
     lm.train_ntp_epochs_in_rust(plus1, epochs=40, lr=0.01)
@@ -99,9 +99,9 @@ def mlp_run(device, steps_pre=150, steps_ft=25):
     held = ox.MiniImageDataset.generate(num_images=500, seed=99)
 
     def init():
-        ox.manual_seed(0)
+        ox.seed_everything(0)
         shapes = [([256, 32], 0.06), ([32], 0.0), ([32, 4], 0.2), ([4], 0.0)]
-        return [(ox.Tensor.randn(s) * k).to_device(device).requires_grad_(True) for s, k in shapes]
+        return [(ox.NdArray.randn(s) * k).to_device(device).requires_grad_(True) for s, k in shapes]
 
     def forward(p, x):
         return (x @ p[0] + p[1]).relu() @ p[2] + p[3]

@@ -1,17 +1,17 @@
-//! Autograd utilities: [`gradcheck`] / [`gradgradcheck`] (`torch.autograd.gradcheck`), [`inference_mode`], and an
+//! Autograd utilities: [`gradcheck`] / [`gradgradcheck`], [`inference_mode`], and an
 //! anomaly guard ([`check_finite_grads`]) that reports the first parameter whose gradient contains NaN or infinity.
 
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::tensor::{Tensor, grad, no_grad};
 
-/// Runs `f` without recording gradients (`torch.inference_mode`; an alias of [`no_grad`] since this library has no
+/// Runs `f` without recording gradients (`inference_mode`; an alias of [`no_grad`] since this library has no
 /// separate inference tensors).
 pub fn inference_mode<R>(f: impl FnOnce() -> R) -> R {
     no_grad(f)
 }
 
-/// Returns an error naming the first tensor in `named` whose gradient holds a non-finite value (`torch.autograd.
+/// Returns an error naming the first tensor in `named` whose gradient holds a non-finite value (`autograd.
 /// detect_anomaly`, applied after a backward pass).
 pub fn check_finite_grads(named: &[(String, Tensor)]) -> Result<()> {
     for (name, t) in named {

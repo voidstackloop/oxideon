@@ -54,7 +54,7 @@ impl Module for GaussianNoise {
     }
 }
 
-/// An indexable list of parameters that registers all of them (`torch.nn.ParameterList`).
+/// An indexable list of parameters that registers all of them.
 #[derive(Default)]
 pub struct ParameterList {
     items: Vec<Tensor>,

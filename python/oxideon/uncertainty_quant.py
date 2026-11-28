@@ -10,18 +10,34 @@ import numpy as np
 from .oxideon import Tensor, from_numpy as _from_numpy
 
 
+_SHIFT = 6  # recurrences move the argument to >= 6 + x, where the asymptotic series below is accurate to ~1e-9
+
+
 def _digamma_tensor(x: Tensor) -> Tensor:
-    """Differentiable asymptotic digamma approximation psi(x) approx ln(x) - 1/(2x) - 1/(12x^2) for x >= 1."""
+    """Differentiable digamma: psi(x) = psi(x + 6) - sum_{i<6} 1/(x + i), with the asymptotic series at x + 6."""
     x_safe = x.clamp(1e-6, 1e12)
-    inv_x = x_safe.pow(-1.0)
-    return x_safe.log() - inv_x * 0.5 - (inv_x * inv_x) * (1.0 / 12.0)
+    shift = x_safe.pow(-1.0)
+    for i in range(1, _SHIFT):
+        shift = shift + (x_safe + float(i)).pow(-1.0)
+    z = x_safe + float(_SHIFT)
+    inv = z.pow(-1.0)
+    inv2 = inv * inv
+    series = inv2 * (1.0 / 12.0) - inv2 * inv2 * (1.0 / 120.0) + inv2 * inv2 * inv2 * (1.0 / 252.0)
+    return z.log() - inv * 0.5 - series - shift
 
 
 def _lgamma_tensor(x: Tensor) -> Tensor:
-    """Differentiable Stirling log-gamma approximation for x >= 1."""
+    """Differentiable log-gamma: lgamma(x) = lgamma(x + 6) - sum_{i<6} ln(x + i), with Stirling's series at x + 6."""
     x_safe = x.clamp(1e-6, 1e12)
+    logs = x_safe.log()
+    for i in range(1, _SHIFT):
+        logs = logs + (x_safe + float(i)).log()
+    z = x_safe + float(_SHIFT)
+    inv = z.pow(-1.0)
+    inv2 = inv * inv
     half_ln_2pi = 0.5 * math.log(2.0 * math.pi)
-    return (x_safe - 0.5) * x_safe.log() - x_safe + half_ln_2pi + x_safe.pow(-1.0) * (1.0 / 12.0)
+    series = inv * (1.0 / 12.0) - inv * inv2 * (1.0 / 360.0) + inv * inv2 * inv2 * (1.0 / 1260.0)
+    return (z - 0.5) * z.log() - z + half_ln_2pi + series - logs
 
 
 class DirichletLoss:

@@ -1,4 +1,4 @@
-//! Loss modules in the style of `torch.nn`: [`CrossEntropyLoss`], [`NllLoss`], [`MseLoss`], [`L1Loss`],
+//! Loss modules in the style of `nn`: [`CrossEntropyLoss`], [`NllLoss`], [`MseLoss`], [`L1Loss`],
 //! [`SmoothL1Loss`], [`HuberLoss`], [`BceLoss`], [`BceWithLogitsLoss`], [`KlDivLoss`], [`PoissonNllLoss`],
 //! [`GaussianNllLoss`], [`MultiLabelSoftMarginLoss`] and [`MultiMarginLoss`]. Each holds its options and exposes
 //! `forward(input, target)` through the [`Loss`] trait; they wrap the functions of [`super::loss_ext`].

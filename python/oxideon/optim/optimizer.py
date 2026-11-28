@@ -96,7 +96,7 @@ class Optimizer:
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         """Loads the optimizer state (copies, not aliases).
 
-        Like torch, hyper-parameters and per-param state are mapped onto the
+        Hyper-parameters and per-param state are mapped onto the
         CURRENT params by order; the checkpoint's stored param objects are
         never adopted.
         """
@@ -823,8 +823,8 @@ class Rprop(Optimizer):
 
 class SparseAdam(Optimizer):
     """Adam for parameters whose gradients touch few rows (embedding tables): each step updates the moments and the
-    values only for the rows whose gradient is non-zero; untouched rows keep their moments and values (a "lazy" Adam,
-    as `torch.optim.SparseAdam` does with sparse gradients). A row is a slice along dimension 0 (an element for 1-D
+    values only for the rows whose gradient is non-zero; untouched rows keep their moments and values (a lazy row-wise
+    Adam update). A row is a slice along dimension 0 (an element for 1-D
     parameters)."""
 
     def __init__(self, params: Union[Iterable[Tensor], Sequence[Dict[str, Any]]], lr: float = 1e-3,
@@ -861,7 +861,7 @@ class SparseAdam(Optimizer):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# SGD / Adam / AdamW: PyTorch's parameter-group API (per-group hyper-parameters, `param_groups[i][key] = value`,
+# SGD / Adam / AdamW: per-group parameter-group API (per-group hyper-parameters, `param_groups[i][key] = value`,
 # `add_param_group`) over the native Rust optimizers (one native optimizer per group; the update itself runs in Rust).
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -928,7 +928,7 @@ class _GroupedNative(Optimizer):
 
 
 class SGD(_GroupedNative):
-    """Stochastic gradient descent with momentum, Nesterov momentum, dampening and weight decay; parameter groups as in PyTorch."""
+    """Stochastic gradient descent with momentum, Nesterov momentum, dampening, weight decay, and parameter groups."""
     _native_name = "SGD"
     _hyper_keys = ("momentum", "dampening", "weight_decay", "nesterov", "maximize")
 
@@ -939,7 +939,7 @@ class SGD(_GroupedNative):
 
 
 class Adam(_GroupedNative):
-    """Adam (coupled L2 weight decay, optional AMSGrad); parameter groups as in PyTorch."""
+    """Adam (coupled L2 weight decay, optional AMSGrad, and parameter groups)."""
     _native_name = "Adam"
     _hyper_keys = ("betas", "eps", "weight_decay", "amsgrad", "maximize")
 
@@ -949,10 +949,47 @@ class Adam(_GroupedNative):
 
 
 class AdamW(_GroupedNative):
-    """AdamW (decoupled weight decay); parameter groups as in PyTorch."""
+    """AdamW (decoupled weight decay, optional AMSGrad, and parameter groups)."""
     _native_name = "AdamW"
     _hyper_keys = Adam._hyper_keys
 
     def __init__(self, params, lr: float = 1e-3, betas: Tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
                  weight_decay: float = 1e-2, amsgrad: bool = False, maximize: bool = False):
         super().__init__(params, dict(lr=lr, betas=tuple(betas), eps=eps, weight_decay=weight_decay, amsgrad=amsgrad, maximize=maximize))
+
+
+class Ftrl(Optimizer):
+    """FTRL-Proximal (McMahan et al. 2013): per-coordinate adaptive steps with L1 / L2 regularisation applied in
+    closed form, so L1 drives weights exactly to zero (sparse linear models, large categorical features).
+
+    `lr_power` (<= 0) sets how the step shrinks with the accumulated squared gradient (-0.5 is AdaGrad-like);
+    `initial_accumulator_value` > 0 keeps the first steps finite; `l2_shrinkage` adds an L2 pull that affects only
+    the linear term. The update runs in the Rust kernel (`optim_kernels.rs`)."""
+
+    def __init__(self, params, lr: float = 1e-3, lr_power: float = -0.5, initial_accumulator_value: float = 0.1,
+                 l1: float = 0.0, l2: float = 0.0, l2_shrinkage: float = 0.0):
+        if lr <= 0.0:
+            raise ValueError(f"Invalid learning rate: {lr}")
+        if lr_power > 0.0:
+            raise ValueError(f"lr_power must be <= 0, got {lr_power}")
+        if initial_accumulator_value < 0.0 or l1 < 0.0 or l2 < 0.0 or l2_shrinkage < 0.0:
+            raise ValueError("Ftrl: initial_accumulator_value, l1, l2 and l2_shrinkage must be >= 0")
+        defaults = dict(lr=lr, lr_power=lr_power, initial_accumulator_value=initial_accumulator_value, l1=l1, l2=l2,
+                        l2_shrinkage=l2_shrinkage)
+        super().__init__(params, defaults)
+
+    def step(self, closure=None):
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            hyper = {k: group[k] for k in ("lr", "lr_power", "l1", "l2", "l2_shrinkage")}
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                state = self.state[id(p)]
+                if len(state) == 0:
+                    state["step"] = 0
+                    state["accumulator"] = _zeros(p) + float(group["initial_accumulator_value"])
+                    state["linear"] = _zeros(p)
+                state["step"] += 1
+                _kernel(self, "ftrl", p, state, ("accumulator", "linear"), hyper)
+        return loss

@@ -1,10 +1,10 @@
-//! PyTorch-compatible attention and Transformer modules: [`MultiheadAttention`] with `key_padding_mask`, `attn_mask`,
+//! standard attention and Transformer modules: [`MultiheadAttention`] with `key_padding_mask`, `attn_mask`,
 //! `need_weights`, `kdim` / `vdim`, `batch_first` and attention dropout; [`TransformerEncoderLayerExt`] /
 //! [`TransformerDecoderLayerExt`] with `norm_first` and selectable activation; the stacks
 //! [`TransformerEncoderStack`] / [`TransformerDecoderStack`]; and the full encoder-decoder [`Transformer`] with
 //! [`generate_square_subsequent_mask`].
 //!
-//! Mask conventions follow `torch.nn`: a boolean mask marks the positions that must **not** be attended to
+//! Mask conventions follow `nn`: a boolean mask marks the positions that must **not** be attended to
 //! (`true` = masked); a float mask is added to the attention scores.
 
 use super::{Dropout, LayerNorm, Linear, Module};
@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::tensor::Tensor;
 
 /// Additive causal mask `[sz, sz]`: `-inf` above the diagonal, `0` elsewhere
-/// (`torch.nn.Transformer.generate_square_subsequent_mask`).
+/// 
 pub fn generate_square_subsequent_mask(sz: usize) -> Result<Tensor> {
     let v: Vec<f32> = (0..sz * sz)
         .map(|ix| if ix % sz > ix / sz { f32::NEG_INFINITY } else { 0.0 })
@@ -21,7 +21,7 @@ pub fn generate_square_subsequent_mask(sz: usize) -> Result<Tensor> {
 }
 
 /// Adds `mask` (bool: true = masked, float: additive) to attention scores `[N, H, L, S]`.
-/// `mask` may be `[L, S]`, `[N, H, L, S]`, or PyTorch's flattened `[N * H, L, S]`.
+/// `mask` may be `[L, S]`, `[N, H, L, S]`, or the reference library's flattened `[N * H, L, S]`.
 fn apply_attn_mask(scores: &Tensor, mask: &Tensor) -> Result<Tensor> {
     let (n, h, l, s) = (scores.shape()[0], scores.shape()[1], scores.shape()[2], scores.shape()[3]);
     let m = match mask.ndim() {
@@ -37,7 +37,7 @@ fn apply_attn_mask(scores: &Tensor, mask: &Tensor) -> Result<Tensor> {
     }
 }
 
-/// Multi-head attention with PyTorch's argument set.
+/// Multi-head attention with the reference library's argument set.
 pub struct MultiheadAttention {
     pub q_proj: Linear,
     pub k_proj: Linear,
@@ -222,7 +222,7 @@ fn attn_params(prefix: &str, a: &MultiheadAttention, out: &mut Vec<(String, Tens
     }
 }
 
-/// `torch.nn.TransformerEncoderLayer`: self-attention + feed-forward with residuals, post-norm by default or
+/// `TransformerEncoderLayer`: self-attention + feed-forward with residuals, post-norm by default or
 /// pre-norm with `norm_first`.
 pub struct TransformerEncoderLayerExt {
     pub self_attn: MultiheadAttention,
@@ -298,7 +298,7 @@ impl Module for TransformerEncoderLayerExt {
     }
 }
 
-/// `torch.nn.TransformerDecoderLayer`: masked self-attention, cross-attention over the memory, feed-forward.
+/// `TransformerDecoderLayer`: masked self-attention, cross-attention over the memory, feed-forward.
 pub struct TransformerDecoderLayerExt {
     pub self_attn: MultiheadAttention,
     pub cross_attn: MultiheadAttention,
@@ -386,7 +386,7 @@ impl TransformerDecoderLayerExt {
     }
 }
 
-/// `torch.nn.TransformerEncoder`: a stack of encoder layers with an optional final norm.
+/// `TransformerEncoder`: a stack of encoder layers with an optional final norm.
 pub struct TransformerEncoderStack {
     pub layers: Vec<TransformerEncoderLayerExt>,
     pub norm: Option<LayerNorm>,
@@ -426,7 +426,7 @@ impl Module for TransformerEncoderStack {
     }
 }
 
-/// `torch.nn.TransformerDecoder`: a stack of decoder layers with an optional final norm.
+/// `TransformerDecoder`: a stack of decoder layers with an optional final norm.
 pub struct TransformerDecoderStack {
     pub layers: Vec<TransformerDecoderLayerExt>,
     pub norm: Option<LayerNorm>,
@@ -500,7 +500,7 @@ impl Default for TransformerConfig {
     }
 }
 
-/// The full encoder-decoder Transformer (`torch.nn.Transformer`).
+/// The full encoder-decoder Transformer.
 pub struct Transformer {
     pub encoder: TransformerEncoderStack,
     pub decoder: TransformerDecoderStack,

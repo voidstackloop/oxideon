@@ -1,7 +1,7 @@
 //! Asynchronous Compute Streams, Stream Events, and Capture-Replay Compute Graphs.
 //!
-//! Provides PyTorch CUDA/Metal-style stream concurrency (`torch.cuda.Stream`, `StreamEvent`)
-//! and capture-and-replay compute graphs (`torch.cuda.CUDAGraph`) to eliminate host-device
+//! Provides the reference library CUDA/Metal-style stream concurrency
+//! and capture-and-replay compute graphs to eliminate host-device
 //! kernel launch and Python dispatch latency during inference and iterative training.
 
 use crate::device::device_type::Device;
@@ -124,7 +124,7 @@ impl ComputeStream {
 /// Type-erased executable operation recorded inside a [`ComputeGraph`].
 pub type GraphOp = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
-/// Capture-and-replay compute graph (`torch.cuda.CUDAGraph` style).
+/// Capture-and-replay compute graph.
 ///
 /// Captures a static sequence of kernel executions and memory transfers, then replays
 /// the entire execution graph with a single call, slashing kernel launch overhead.

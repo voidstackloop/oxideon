@@ -36,15 +36,15 @@
 ## 0.1.0 - 2026-11-23
 
 ### Added
-- `oxideon.tensor_utils`: 71 PyTorch-named tensor utilities, all exported at the top level and covered by `tests/test_tensor_utils.py`
-  (compared against NumPy and PyTorch): `ravel`, `movedim` / `moveaxis`, `swapaxes` / `swapdims`, `tensor_split`, `hsplit` / `vsplit` /
+- `oxideon.tensor_utils`: 71 conventional tensor utilities, all exported at the top level and covered by `tests/test_tensor_utils.py`
+  (compared against NumPy and the reference library): `ravel`, `movedim` / `moveaxis`, `swapaxes` / `swapdims`, `tensor_split`, `hsplit` / `vsplit` /
   `dsplit`, `broadcast_shapes` / `broadcast_to` / `broadcast_tensors`, `combinations`, `msort`, `lerp`, `float_power`, `addcmul`, `addcdiv`,
   `signbit`, `gcd`, `lcm`, `ldexp`, `frexp`, `nextafter`, `sgn`, `positive`, `negative`, `trunc` / `fix`, `frac`, `square`, `lgamma`,
   `mvlgamma`, `logspace`, `vander`, `isnan` / `isinf` / `isfinite` / `isposinf` / `isneginf` / `isreal`, `is_tensor`, `numel`, `result_type`,
   `logsumexp`, `cumulative_logsumexp`, `var_mean`, `std_mean`, `aminmax`, `count_nonzero`, `renorm`, `scatter_reduce`, `histogramdd`,
   `chain_matmul`, `matrix_power`, `matrix_exp`, `pinverse`, `cholesky_solve`, `lu`, `det`, `inverse`, `slogdet`, `ger`, the logical
   (`and` / `or` / `xor` / `not`) and bitwise operators. See [docs/PYTHON_API.md](docs/PYTHON_API.md) section 21.
-- `oxideon.tensor_methods`: 149 PyTorch-style `Tensor` methods, every one checked against PyTorch: method forms (`x.logsumexp(1)`,
+- `oxideon.tensor_methods`: 149 conventional `Tensor` methods, every one checked against the reference library: method forms (`x.logsumexp(1)`,
   `x.amax(0)`, `x.movedim(0, -1)`, `x.unique()`, `x.trace()`, ...), comparison and division aliases (`x.gt(y)`, `x.true_divide(y)`,
   `x.divide(y, rounding_mode="floor")`, `x.dist(y, p)`, ...), and 75 in-place forms (`x.exp_()`, `x.clamp_min_(0)`, `x.lerp_(y, w)`,
   `x.addcdiv_(a, b, value=)`, ...) that refuse shape changes, float results in integer tensors, tensors that require grad outside
@@ -55,12 +55,12 @@
   `ExponentialFamily`) and 18 transforms (`Exp`, `Affine`, `Sigmoid`, `Tanh`, `Softplus`, `Abs`, `Power`, `Softmax`, `StickBreaking`,
   `Compose`, `Independent`, `Reshape`, `Cat`, `Stack`, `CumulativeDistribution`, `CorrCholesky`, `LowerCholesky`, `PositiveDefinite`);
   `TransformedDistribution` gains `log_prob` and `cdf`; `mean` / `variance` / `stddev` on every distribution with a closed form. All
-  checked against `torch.distributions` (`tests/test_distributions_ext.py`).
+  checked against `distributions` (`tests/test_distributions_ext.py`).
 - `oxideon.diagnostics`: `detect_anomaly(model)` (the layer that first produces NaN / Inf, forward or backward), `precision_audit`
   (float32 error added by each layer, against a float64 run), `estimate_memory`, `lr_find` (learning-rate range test),
   `check_determinism`, `diff_checkpoints`, `TrainingMonitor` (gradient norms, update ratios, activation statistics, warnings),
   `hessian_top_eigenvalue` and `hessian_trace` (sharpness). `tests/test_diagnostics.py`.
-- More PyTorch parity, each checked against PyTorch (`tests/test_torch_parity_extra.py`): max pooling with `dilation`, `ceil_mode`
+- More reference behaviour, each checked against the reference library (`tests/test_torch_parity_extra.py`): max pooling with `dilation`, `ceil_mode`
   and `return_indices` (functional and `nn`, 1-3 D, plus the `*_with_indices` forms; one gather-based implementation replaces the
   Python window loops: a Rust kernel, parallel over planes, finds the maxima and the values are gathered, so they stay
   differentiable), `lp_pool3d` / `LPPool3d`, `multi_margin_loss`,
@@ -73,12 +73,12 @@
   `NLLLoss2d`, `Container`; `optim.SparseAdam` (its step runs in Rust); `data.DistributedSampler`, `data.StackDataset`.
 
 ### Speed (accuracy unchanged unless noted)
-- Balanced `gelu` 150 -> 135 us per 1M elements (PyTorch 111 us): the tail exponent `poly - z^2` is never positive, so it uses an `exp` without the
+- Balanced `gelu` 150 -> 135 us per 1M elements (the reference library 111 us): the tail exponent `poly - z^2` is never positive, so it uses an `exp` without the
   upper clamp and the NaN restore (a NaN input still gives NaN through `x * cdf`), the 0.5 of the cdf folds into the quotient factor, and
   two vectors run per iteration. Fastest `gelu` 113 -> 101 us. The measured errors are identical.
 - Balanced conv2d: the TwoSum error of each channel chain starts the next chain instead of living in a register set of its own (that
   spilled 24 vectors at every chain boundary), and from 32 input channels the chains are 8 deep. 4x64x56x56 conv2d 1690 -> 1340-1470 us
-  (PyTorch 1529 us); 8x16x64x64 665 -> 640-660 us (PyTorch 512 us). Accuracy vs PyTorch (worst / mean): 16 channels 3.05x / 1.55x -> 2.69x /
+  (the reference library 1529 us); 8x16x64x64 665 -> 640-660 us (the reference library 512 us). Accuracy vs a reference implementation (worst / mean): 16 channels 3.05x / 1.55x -> 2.69x /
   1.54x, 64 channels 4.64x / 2.99x -> 4.58x / 2.67x.
 
 ### Changed
@@ -93,24 +93,24 @@
   reproducible.
 
 ### Fixes
-- Bug hunt against PyTorch (regression tests in `tests/test_bug_hunt.py`): method-form binary ops accept Python scalars; `//`, `%`, `<<`, `>>`, unary `+`; integer `/` and `div` give floats; `x += y` writes in place (out-of-place when autograd is involved); `nan_to_num` keeps 0-d shape and gradient; `angle(-0.0)`; `x.to(y.dtype)` / `.to("float64")` / `.to(np.float64)`.
+- Bug hunt against the reference library (regression tests in `tests/test_bug_hunt.py`): method-form binary ops accept Python scalars; `//`, `%`, `<<`, `>>`, unary `+`; integer `/` and `div` give floats; `x += y` writes in place (out-of-place when autograd is involved); `nan_to_num` keeps 0-d shape and gradient; `angle(-0.0)`; `x.to(y.dtype)` / `.to("float64")` / `.to(np.float64)`.
 - `max`/`min` with a dim return `(values, indices)`; `sort`/`topk`/`median`/`mode`/`kthvalue`/`cummax` return named tuples; `max(other)` is the elementwise maximum.
 - Reductions over several dims (`sum`, `mean`, `var`, `std`, `amax`, `amin`, `logsumexp`, `nansum`, `nanmean`), `var`/`std` `correction=`, differentiable `amax`/`amin` (ties share the gradient), full `prod`/`all`/`any`/`count_nonzero` return 0-d tensors.
 - Differentiable `repeat`, `tile`, `repeat_interleave`, `hstack`/`vstack`/`dstack`, `diag_embed`, `take`, `index_add`, `index_copy`, `meshgrid`, `cumulative_trapezoid`; `einsum` is the native differentiable kernel (keeps dtype); `where` with a Python scalar; `put`, `scatter(value)`; varargs `permute`/`expand`/`flip`, `T`/`mT`/`H`/`mH`; `triu_indices`/`tril_indices` return one 2xN tensor.
-- Advanced indexing (`x[[0, 2]]`, `x[[0, 1], [1, 2]]`, `x[:, idx]`, masks) is one differentiable gather with PyTorch's placement rules (replaces the O(n^2) one-hot path).
+- Advanced indexing (`x[[0, 2]]`, `x[[0, 1], [1, 2]]`, `x[:, idx]`, masks) is one differentiable gather with the reference library's placement rules (replaces the O(n^2) one-hot path).
 - 0-d NumPy results no longer become shape `(1,)` (`np.ascontiguousarray` replaced by `_contig`).
-- Optimizers that disagreed with PyTorch: `RMSprop` added `eps` inside the square root (`sqrt(v + eps)` instead of
+- Optimizers that disagreed with the reference library: `RMSprop` added `eps` inside the square root (`sqrt(v + eps)` instead of
   `sqrt(v) + eps`), `RAdam` switched to the rectified update at rho > 4 instead of 5 and scaled `eps` differently, `ASGD` never
   applied its decay `lambd` to the parameters, `Adamax` added `eps` after the max instead of inside it; `Rprop` keyed its state by
-  the tensor instead of its id, so `state_dict` / `load_state_dict` lost it. All now match `torch.optim` step for step
+  the tensor instead of its id, so `state_dict` / `load_state_dict` lost it. All now match `optim` step for step
   (`tests/test_rust_kernels.py`).
 - `linalg.lu_factor` returned LAPACK's 0-based swaps when SciPy was installed and a plain row permutation when it was not, and
-  `lu_solve` guessed which one it got from whether SciPy imports; neither matched PyTorch. Both now use PyTorch's 1-based pivots
-  in every environment (no SciPy needed), work on batches, and accept factors computed by `torch.linalg.lu_factor`.
+  `lu_solve` guessed which one it got from whether SciPy imports; neither matched the reference library. Both now use the reference library's 1-based pivots
+  in every environment (no SciPy needed), work on batches, and accept factors computed by `lu_factor`.
 - `ox.autograd.grad` ran a backward pass and returned the inputs' `.grad`, so it added to (and returned) gradients left by
   earlier calls, left `.grad` changed, and made every second derivative wrong (`grad` of `w * w` with `create_graph=True`, then
   `grad` again, gave 2 + 2w instead of 2). It now uses the native graph traversal: the gradients are returned and `.grad` is not
-  touched, like `torch.autograd.grad` (custom `autograd.Function` outputs keep the old path, now with `.grad` saved and restored).
+  touched, like `grad` (custom `autograd.Function` outputs keep the old path, now with `.grad` saved and restored).
 - `ox.save(state_dict, "model.weights")`: a file name without a checkpoint extension was written with pickle, which `ox.load`
   refuses to read from such a name, so the file could never be loaded. Tensor dicts are now written as safetensors; other objects
   raise an error that names the extensions to use.
@@ -128,19 +128,19 @@
 - `PrecisionMode { Fastest, Balanced, Highest }`: one application-wide switch for `f32` matrix products (default `Balanced`; `Highest` does f64
   accumulation at ~1.9x the time of `Fastest`). Set with `oxideon_core::set_precision_mode`, the `OXIDEON_PRECISION` environment
   variable, or `oxideon.set_precision_mode("balanced")` in Python.
-- Float32 results measured against a float64 reference next to PyTorch (`benchmarks/accuracy_vs_pytorch.py`, 40 cases, worst and
+- Float32 results measured against a float64 reference next to a reference implementation (`benchmarks/accuracy_vs_reference.py`, 40 cases, worst and
   mean error together). Large wins on long sums/means/dot/norm (f64 accumulators), matmul, softmax/log_softmax, layer/batch/group
   norm and variance of offset data (accurate centring, `Tensor::centered_by_mean`), `cosine_similarity`, `softplus`, `elu`.
-- Default `Balanced` matmul: 48-deep f32 chains (matmul 2.35x / 1.66x better than PyTorch on worst / mean error); sigmoid, silu and tanh
-  use a hi/lo `exp` (accurate to ~0.03 ulp; tanh now ties PyTorch on worst and mean, sigmoid/silu worst 2.5-2.8x better); Winograd convolution sums channels in TwoSum-combined chains (conv2d 3.0x / 1.5x and 4.6x / 3.0x); `normalize`
+- Default `Balanced` matmul: 48-deep f32 chains (matmul 2.35x / 1.66x better than the reference library on worst / mean error); sigmoid, silu and tanh
+  use a hi/lo `exp` (accurate to ~0.03 ulp; tanh now ties the reference library on worst and mean, sigmoid/silu worst 2.5-2.8x better); Winograd convolution sums channels in TwoSum-combined chains (conv2d 3.0x / 1.5x and 4.6x / 3.0x); `normalize`
   (L2) and `var_axis` run in f64 on the host fast path.
-- `Fastest` matmul runs through the same block grid in 256-deep `f32` slices (was one `gemm` call: a 1x4096x4096 product took 2.5 ms, now 1.2 ms; matmul 512 / 1024 / k=4096 now 352 / 2823 / 707 us, all at or under PyTorch), and its k=512 error falls from about 6 to about 2.6 half-ulps. Balanced products inside a rayon worker run their chains serially instead of opening a parallel region per chain.
+- `Fastest` matmul runs through the same block grid in 256-deep `f32` slices (was one `gemm` call: a 1x4096x4096 product took 2.5 ms, now 1.2 ms; matmul 512 / 1024 / k=4096 now 352 / 2823 / 707 us, all at or under the reference library), and its k=512 error falls from about 6 to about 2.6 half-ulps. Balanced products inside a rayon worker run their chains serially instead of opening a parallel region per chain.
 - `Fastest` keeps plain `f32` accumulation for any `k` (the `f64` group combine of the long-`k` chain loop is `Balanced` only), the wide chain loop reuses per-thread work buffers, and the GELU mode is read once per tensor.
 - The buffer pool reads its limit and updates its byte accounting under one lock (a racing `give` could overshoot a freshly lowered limit, which made `typed_buffers_stay_inside_the_global_byte_limit` flaky).
-- `Fastest` mode evaluates GELU with a cheaper five-term erfc (150 -> 113 us per 1M elements, level with PyTorch; abs. CDF error ~1.5e-7).
+- `Fastest` mode evaluates GELU with a cheaper five-term erfc (150 -> 113 us per 1M elements, level with the reference library; abs. CDF error ~1.5e-7).
 - Faster `Balanced` matmul (bit-identical results): the accumulation chains of one product run inside a single parallel region over output
   blocks instead of one region per chain (matmul 512: 568 -> 391 us, 1024: 4.5 -> 3.3 ms, k=4096: 2.05 -> 0.96 ms, MLP step 1.35 -> 1.0 ms;
-  PyTorch 392 / 3045 / 804 / 832 us; with a 2-D block grid: 371 / 2813 / 866 / 860 us). The erfc polynomial of `gelu` and the plain `exp` polynomial use Estrin evaluation (gelu 184 -> 150 us, same error). Fused `layer_norm` variance is vectorized (83 -> 52 us, now faster than PyTorch and more accurate).
+  the reference library 392 / 3045 / 804 / 832 us; with a 2-D block grid: 371 / 2813 / 866 / 860 us). The erfc polynomial of `gelu` and the plain `exp` polynomial use Estrin evaluation (gelu 184 -> 150 us, same error). Fused `layer_norm` variance is vectorized (83 -> 52 us, now faster than the reference library and more accurate).
 - Faster: Winograd 3x3 convolution pipeline, fused unary backward, adaptive column blocks for leading-axis reductions.
 - Image codecs: PNG Adam7 interlacing and progressive JPEG decoding.
 - Fixed: `f32_row_broadcast` used x86 stubs on aarch64 (wrong layer-norm output on ARM); `c_char` portability on aarch64;
@@ -161,7 +161,7 @@
   - `serving`: `PrefixCache` (prompt-prefix KV block reuse, LRU eviction) wired into `ServingEngine`, KV block growth
     during generation, regex-constrained requests; `grammar::regex` (linear-time regex matcher and logit masker,
     cross-checked against Python `re`).
-  - dtypes: `U64` (exact above 2^53), `F8E4M3` and `F8E5M2` 8-bit floats (encodings match PyTorch), next to the
+  - dtypes: `U64` (exact above 2^53), `F8E4M3` and `F8E5M2` 8-bit floats (encodings match the reference library), next to the
     earlier `I8`/`I16`/`U16`/`U32`.
   - tests: finite-difference gradient checks for 57 linalg and core ops, bit-identical results across thread counts.
 - Rust library gap-filling (oxideon-core), each module with tests; several checked against external references
@@ -170,7 +170,7 @@
     i0/i0e/i1/i1e, Bessel j0/j1/y0/y1, mvlgamma, all with autograd (higher order through the gamma chain).
   - `ops_extra`, `tensor_misc`, `inplace`, `linalg_extra`: logaddexp, float_power, frexp/ldexp, gcd/lcm/shifts,
     index_put/index_copy/select|slice|diagonal_scatter, scatter_reduce, nonzero/unique/bucketize, mm/bmm/addmm family,
-    multi_dot, rot90, pdist, in-place `add_`/`mul_`/`fill_`/... with PyTorch's autograd safety rules, batched
+    multi_dot, rot90, pdist, in-place `add_`/`mul_`/`fill_`/... with the reference library's autograd safety rules, batched
     svd/eigh/qr/lu/pinv, svdvals, logdet, vector/matrix norms, general `eig`/`eigvals`, tensorinv/tensorsolve.
   - `complex::Complex` (autograd-aware complex tensors, FFT integration, `eig_complex`), `signal` (windows, fftfreq,
     fftshift, fftn with norm modes, stft/istft, DCT), `numeric_ext` (interp, polyfit/roots, convolve/correlate,
@@ -180,7 +180,7 @@
     them and for `Sgd`/`Adam`.
   - `nn`: `loss_ext`/`loss_modules` (reductions, class weights, ignore_index, label smoothing, probability targets),
     `functional_ext` (scaled_dot_product_attention, functional norms, reflect/replicate/circular padding, interpolate),
-    `attention_ext` (PyTorch-style MultiheadAttention with masks, norm_first Transformer layers and the full
+    `attention_ext` (conventional MultiheadAttention with masks, norm_first Transformer layers and the full
     encoder-decoder Transformer), `conv_ext`, `layers_ext` (embedding padding_idx/max_norm, fuse_conv_bn),
     `activations_ext`, `init_ext`, `utils` (EMA, SWA, clip_grad_norm_p, pruning), `hooks`.
   - `distributions_ext`/`distributions_transforms`: 23 more distributions, bijectors and `TransformedDistribution`.
@@ -216,30 +216,30 @@
     (grid/Chebyshev interpolation, finite differences). All covered by unit tests on synthetic data or
     hand-computed values at the time of writing; see the next entry for what was later cross-checked externally.
   - `Sgd` gained `nesterov`, `dampening` and `maximize`; `Adam`/`AdamW` gained `amsgrad` and `maximize` (all match
-    PyTorch in cross-validation batch 4, including the new state-dict entry `max_exp_avg_sq`). `RmsProp` gained
+    the reference implementation in cross-validation batch 4, including the new state-dict entry `max_exp_avg_sq`). `RmsProp` gained
     `alpha`/`eps`/`weight_decay`/`momentum`/`centered` (and a state dict); `Adagrad` gained `lr_decay`,
     `initial_accumulator_value`, `eps` (and a state dict). `ReduceLROnPlateau` gained `maximize`, `threshold` (relative
-    or absolute), `cooldown` and `eps`. Every scheduler is now cross-checked against PyTorch (batch 18). `LBFGS` now follows PyTorch's per-iteration rules
+    or absolute), `cooldown` and `eps`. Every scheduler is now cross-checked against the reference library (batch 18). `LBFGS` now follows the reference library's per-iteration rules
     (damped first step `min(1, 1/|g|_1) * lr`, unclamped `H_diag`, `tolerance_grad`/`tolerance_change` exits) and
-    matches `torch.optim.LBFGS(max_iter=1)`; `Adafactor` is cross-checked as well (batch 19).
+    matches `LBFGS(max_iter=1)`; `Adafactor` is cross-checked as well (batch 19).
   - Fixed: `Binomial::entropy` and `Poisson::entropy` returned constants with no gradient; both now carry the exact
-    derivative w.r.t. the logits / rate (batch 28 checks 89 distribution gradients against PyTorch).
-  - Fixed: `BatchNorm3d` updated `running_var` with the biased batch variance (PyTorch and the 1-D / 2-D layers use the
-    unbiased one), so eval-mode outputs drifted from PyTorch (batch 29).
+    derivative w.r.t. the logits / rate (batch 28 checks 89 distribution gradients against the reference library).
+  - Fixed: `BatchNorm3d` updated `running_var` with the biased batch variance (the reference library and the 1-D / 2-D layers use the
+    unbiased one), so eval-mode outputs drifted from the reference library (batch 29).
   - Review follow-ups: `norm_p(inf)`, `matrix_norm` and `aminmax` share the gradient among ties again (only
     `max_axis`/`min_axis` pick the first); `clamp` gives NaN inputs zero gradient; `multi_margin_loss` has zero gradient
     at an exactly-zero hinge; `celu` handles negative `alpha` (and rejects 0); SVD gradients through `U`/`Vt` are NaN
     for repeated or zero singular values instead of silently wrong; `jn` keeps relative accuracy for tiny values and
     no longer scales its cost with `|x|` (series / Hankel expansion); `kve` no longer overflows for large orders;
     `fresnel`, `sici`, `lambertw`, `ellipk`/`ellipe` return their limits at infinity.
-  - Changed (PyTorch parity, batch 26): `clamp` now passes the gradient at exactly `min`/`max`; `max_axis`/`min_axis`
+  - Changed (reference behaviour, batch 26): `clamp` now passes the gradient at exactly `min`/`max`; `max_axis`/`min_axis`
     route the gradient to the first extremal element on ties while `amax`/`amin` share it evenly; `diag_embed`
     accepts batched `[..., N]` input.
   - Fixed: `Tensor::svd()` only backpropagated through the singular values; `U` and `Vt` are now differentiable
     (Townsend backward, tall and wide inputs), so losses on singular vectors train. Gradients of 90 further tensor and
-    linear-algebra ops were verified against PyTorch (batches 24-25).
+    linear-algebra ops were verified against the reference library (batches 24-25).
   - Fixed: `ctc_loss` and `multilabel_margin_loss` produced no gradient (calling `backward()` failed); both are now
-    differentiable and match PyTorch (CTC uses the alpha-beta recursion). `max_unpool2d` overwrote-vs-summed
+    differentiable and match the reference library (CTC uses the alpha-beta recursion). `max_unpool2d` overwrote-vs-summed
     duplicate indices, `celu` had gradient 0 at 0, `triplet_margin_loss` lacked `eps` (batches 20-23).
   - `special_ext`: scalar special functions SciPy has and the library lacked — tail-accurate `erfc`/`erfcx`, complete
     elliptic integrals, `E1`/`Ei`, Lambert W (both real branches), Fresnel, Dawson, `Si`/`Ci`, dilogarithm (`spence`),
@@ -248,22 +248,22 @@
   - Cross-validation harness (`tools/crossval`, `crates/oxideon-core/tests/crossval_emit*.rs`): ~10,000 values from the
     statistics, metrics, clustering, classical-ML, graph, geometry, signal, special-function, distribution, loss,
     optimizer, tensor-op, attention, convolution, recurrent-layer, survival, HMM, Kalman, GP and image code are compared against SciPy, scikit-learn,
-    NetworkX, NumPy and PyTorch (run on demand with `--ignored`; agreement is typically 1e-9 to 1e-13, 1e-6 for float32
+    NetworkX, NumPy and the reference library (run on demand with `--ignored`; agreement is typically 1e-9 to 1e-13, 1e-6 for float32
     modules). It found and fixed: Butterworth high-pass pole scaling, FIR high-pass design (now `scipy.signal.firwin`),
     an infinite loop in `i1`/`i1e` at 0, `multilabel_margin_loss` counting target-vs-target pairs, CTC `mean` reduction
-    (now divides by target length like PyTorch), `scatter_reduce(sum|mean, include_self=false)`, and `ComplementNb`
+    (now divides by target length), `scatter_reduce(sum|mean, include_self=false)`, and `ComplementNb`
     (new `norm` flag; `false` matches scikit-learn). Batches 13-15 added string metrics, BM25, the RDP accountant,
     sketches, Apriori, item-kNN, evolutionary optimizers, particle filter, TPE, Hyperband and Bayesian optimization,
     and found two more bugs: `jaro_winkler` applied the prefix bonus below Winkler's 0.7 threshold, and
     `expected_improvement` used a 1e-7-accurate erf (now the exact normal CDF).
 - Fixed: BatchNorm running statistics were missing from `state_dict`/`save`/`load` (new `Module::named_buffers`).
 - Bitwise/logical/predicate tensor ops (3 new `ops::tests`, 1 new pytest, all
-  torch-verified): `bitwise_and/or/xor/not` (exact native-width integer/bool
+  reference-verified): `bitwise_and/or/xor/not` (exact native-width integer/bool
   kernels, `&`/`|`/`^`/`~` dunders included), `logical_and/or/xor/not` with
   `!= 0` truthiness on any dtype (mixed dtypes allowed: no promotion rule is
   needed), and `isnan`/`isinf`/`isfinite` (integers/bools never NaN/inf,
-  always finite). Float bitwise operands are rejected like torch; mixed-dtype
-  bitwise fails closed while torch promotes (deliberate, matches `binary_op`).
+  always finite). Float bitwise operands are rejected; mixed-dtype
+  bitwise fails closed while the reference library promotes (deliberate, matches `binary_op`).
 - Offline-first eval harness (`oxideon.evals`, `tests/test_evals.py`): text metrics
   (`accuracy`, `exact_match`, `token_f1`, `pass_at_k`, `math_equal`, `rouge_l`,
   `corpus_bleu`, `perplexity_from_nll`), four task families (`MultipleChoiceTask`
@@ -324,7 +324,7 @@
   Tests: `test_speech_frontend.py`, `test_vision_toolkit.py`,
   `test_nerf_splat.py`.
 - Classical science stack (additive-only, no behavior change to existing
-  code; SciPy/PyTorch used as test oracles only, never imported at
+  code; SciPy/the reference library used as test oracles only, never imported at
   runtime):
   - `oxideon.numerical`: adaptive `quad`/`dblquad`, `gauss_legendre`/
     `fixed_quad`, `Interp1D`, `CubicSpline`, `minimize_scalar`,
@@ -348,42 +348,42 @@
 
 ### Fixed
 - nn autograd restoration (Batch CV, `tests/test_bug_hunt_cv.py`, 21
-  regression tests, PyTorch oracle for values/gradients/validation):
+  regression tests, the reference library oracle for values/gradients/validation):
   - `BatchNorm1d/2d/3d` and `GroupNorm` now propagate input gradients
     (previously silently None below any norm); `running_var` tracks the
-    unbiased estimate (torch ddof parity).
+    unbiased estimate (the reference library ddof parity).
   - `MultiMarginLoss`, `MultiLabelMarginLoss`,
     `MultiLabelSoftMarginLoss` rewritten with Tensor ops (grad flows;
     bad reductions and out-of-range labels are `ValueError`).
   - `Flatten` honors `start_dim`/`end_dim`; `CTCLoss` accepts
-    torch-style lengths/targets (validated native subset, N*S `sum`
+    conventional lengths/targets (validated native subset, N*S `sum`
     rescaling); `PReLU` broadcasts per-channel weights with grad.
   - `adaptive_max_pool1d/2d/3d`, `lp_pool1d/2d` (also fixes signed
     odd-power values), `F.pad` (all modes), and
     `local_response_norm` (also fixes even sizes) keep autograd.
 - Collective/parallel-container hardening (Batch CU,
-  `tests/test_bug_hunt_cu.py`, 18 regression tests, torch gloo oracle
+  `tests/test_bug_hunt_cu.py`, 18 regression tests, the reference library gloo oracle
   for op/dtype domains):
   - `all_reduce` list path and `DataParallel` numpy gather no longer
     force float32 (f64/i64 preserved); unknown collective ops raise
     `ValueError` instead of silently summing or shuffling garbage.
   - Bitwise `BAND`/`BOR`/`BXOR` reductions implemented in `all_reduce`
     and `ring_all_reduce`; bitwise-on-float and `AVG`-on-int raise
-    `TypeError` (torch parity).
+    `TypeError` (reference behaviour).
   - `init_process_group` rejects out-of-range ranks before mutating
     state; `scatter`/`reduce_scatter` require `world_size` entries;
     `reduce_scatter_tensor` chunks the input and reduces per rank
     (previously always crashed on legitimate shapes).
-  - `DataParallel` gathers tuple/list outputs elementwise (torch
+  - `DataParallel` gathers tuple/list outputs elementwise (the reference library
     parity); `PipelineParallel` forwards kwargs on the microbatched
     path and rejects batch-0 input with `ValueError`.
   - `KVMemoryBank.read` on empty memory returns grad-connected zeros
     so `backward()` works; `all_gather` accepts array-like lists.
 - Optimizer/scheduler/serialization hardening (Batch CT,
-  `tests/test_bug_hunt_ct.py`, 11 regression tests, torch-oracle
+  `tests/test_bug_hunt_ct.py`, 11 regression tests, reference-oracle
   verified where applicable):
   - Optimizer: bare-Tensor/empty/set/non-Tensor params rejected
-    (`TypeError`/`ValueError`, torch parity); `load_state_dict` maps
+    (`TypeError`/`ValueError`, reference behaviour); `load_state_dict` maps
     hyper-parameters and per-param state onto the live params by order
     instead of adopting checkpoint objects; `state_dict` deep-copies.
   - LBFGS honors `max_iter` (inner loop) and `tolerance_change`
@@ -399,17 +399,17 @@
     into a model raises `TypeError` instead of silently returning the
     untouched model.
 - Index-fill audit (engine + binding + shim unwiring, 1 new `ops::tests`,
-  2 new pytest in `tests/test_masked.py`, all torch-verified): new engine
+  2 new pytest in `tests/test_masked.py`, all reference-verified): new engine
   `index_fill` (axis mask + `where_cond` composition, so gradients flow
   around filled slices) replacing the numpy shim. Negatives wrap, empty
   and 0-d indices work, 0-d inputs behave as size-1, and indices must be
-  int64 vectors/scalars like torch. Tensor values coerce through item()
-  at the module level, like torch Scalar. Deliberate divergences:
+  int64 vectors/scalars. Tensor values coerce through item
+  at the module level Scalar. Deliberate divergences:
   out-of-range indices and bad dims raise the engine's `RuntimeError`
-  (torch: `IndexError`).
+  (the reference library: `IndexError`).
 - Masked-select/scatter audit (engine + bindings + shim unwiring, 1 new
   `ops::tests`, 3 new pytest in `tests/test_masked.py`, all
-  torch-verified): new engine `masked_select`/`masked_scatter` composed
+  reference-verified): new engine `masked_select`/`masked_scatter` composed
   from `index_select`/`scatter` (masks broadcast, must be boolean;
   N-D sources flatten, tails drop, short sources fail closed), so both
   operands differentiate (select scatters grads back; scatter splits
@@ -418,45 +418,45 @@
   delegation) and the `_Tensor` monkeypatches are deleted. `index_fill`
   stays a shim (follow-up).
 - Mode audit (engine + binding + shim unwiring, 1 new `ops::tests`, 8
-  new pytest in `tests/test_mode.py`, all torch-verified): new engine
+  new pytest in `tests/test_mode.py`, all reference-verified): new engine
   `mode_axis` (per-slice counts with i64 keys past 2^53, values gathered
   so gradients flow) replacing the scipy/numpy shim; ties resolve to
   the smallest value, NaN groups and sorts smallest, +-0.0 group, 0-d
-  and bool inputs work like torch. The module function delegates (keeps
+  and bool inputs work. The module function delegates (keeps
   the `_ModeResult` namedtuple) and the `_Tensor.mode` monkeypatch is
   deleted. Deliberate divergence: indices address the FIRST occurrence
-  (the shim's documented contract) while torch follows its internal
+  (the shim's documented contract) while the reference library follows its internal
   unstable sort order (content-dependent, usually last); empty/bad-dim
-  raise the engine's `RuntimeError` (torch: `IndexError`).
+  raise the engine's `RuntimeError` (the reference library: `IndexError`).
 - Quantile audit (engine + bindings + shim unwiring, 2 new `ops::tests`,
-  13 new pytest in `tests/test_quantile.py`, all torch-verified): new
+  13 new pytest in `tests/test_quantile.py`, all reference-verified): new
   engine `quantile_axis`/`quantile`, `nanquantile_axis`/`nanquantile`
   composed from stable `sort` + `gather` with all five interpolations
   (linear lerps `lo+(hi-lo)*frac` in-width; midpoint averages the
   overflow-safe way; nearest rounds half up). Rank positions run in f64
   with q in the input width (near-integral f32 hits like 0.9*140 bracket
-  downwards, torch-verified); `quantile` propagates NaN (any NaN wins,
+  downwards, reference-verified); `quantile` propagates NaN (any NaN wins,
   gradients address the first NaN) while `nanquantile` positions each
   slice by its own valid count. Scalar q drops the q dim; tensor q must
   match the input dtype and be 0/1-D. The module functions delegate and
   the `_Tensor.quantile`/`_Tensor.nanquantile` monkeypatches are deleted,
   so gradients flow (linear splits across brackets, midpoint evenly).
   Deliberate extension: list/tuple q converts with the input dtype
-  (torch rejects it with `TypeError`).
+  (the reference library rejects it with `TypeError`).
 - Median audit (engine + binding + shim unwiring, 1 new `ops::tests`, 6
-  new pytest in `tests/test_median.py`, all torch-verified): new engine
+  new pytest in `tests/test_median.py`, all reference-verified): new engine
   `median_axis`/`median` composed from stable `sort` + `gather` with
-  torch's lower-middle rule for even counts (the old numpy shim averaged
+  the reference library's lower-middle rule for even counts (the old numpy shim averaged
   them) and NaN propagation (any NaN wins; values/indices/gradients
   address the FIRST NaN via an `argmax(isnan)` + `where_cond` branch).
   The module function delegates and the `_Tensor.median` monkeypatch is
   deleted, so gradients flow to the winner only. Deliberate divergences:
-  empty reductions raise the engine's `RuntimeError` (torch: `IndexError`);
-  `dim` form returns a plain tuple (torch: namedtuple); `keepdim` without
-  `dim` is accepted ones-shaped (torch rejects it); bool input sorts
-  (torch: `NotImplementedError`).
+  empty reductions raise the engine's `RuntimeError` (the reference library: `IndexError`);
+  `dim` form returns a plain tuple (the reference library: namedtuple); `keepdim` without
+  `dim` is accepted ones-shaped (the reference library rejects it); bool input sorts
+  (the reference library: `NotImplementedError`).
 - NaN-reduction audit (engine + bindings + shim unwiring, 2 new
-  `ops::tests`, 13 new pytest in `tests/test_nan.py`, all torch-verified):
+  `ops::tests`, 13 new pytest in `tests/test_nan.py`, all reference-verified):
   new engine `nanmean_axes`/`nanmean`, `nansum_axes`/`nansum`,
   `nanmedian_axis`/`nanmedian` composed from `masked_fill`/`isnan`,
   `sum_axes`, and stable `sort` + `gather` (counts cast to i64 before
@@ -464,41 +464,41 @@
   collapse to true/false). The module functions delegate, so gradients
   flow (1/count on valid entries for `nanmean`, chosen-element-only for
   `nanmedian`); `nanmedian` with `dim` returns a `(values, indices)`
-  tuple with torch's lower-middle rule for even counts, and `nanmean`/
+  tuple with the reference library's lower-middle rule for even counts, and `nanmean`/
   `nansum` accept tuple dims via the multi-axis kernels. Deliberate
   divergences: integer `nanmean` and empty `nanmedian` raise the engine's
-  `RuntimeError` (torch: `NotImplementedError`/`IndexError`); `nanmedian`
-  returns a plain tuple (torch: namedtuple); `nanmedian` accepts
-  `keepdim` without `dim` (ones-shaped, torch rejects it). `median`,
+  `RuntimeError` (the reference library: `NotImplementedError`/`IndexError`); `nanmedian`
+  returns a plain tuple (the reference library: namedtuple); `nanmedian` accepts
+  `keepdim` without `dim` (ones-shaped, the reference library rejects it). `median`,
   `quantile`/`nanquantile`, `mode`, `gradient`, and `trapz` stay numpy
   shims (follow-up).
 - Histogram audit (engine weights/range + bindings + shim unwiring, 6 new
-  pytest in `tests/test_histogram.py`, all torch-verified): engine
+  pytest in `tests/test_histogram.py`, all reference-verified): engine
   `bincount` gains `weights` (output follows floating weights dtypes,
-  else F64 — the old numpy shim always downcast to F32) with torch's
+  else F64 — the old numpy shim always downcast to F32) with the reference library's
   1-D same-length rejections, plus new `bincount`/`histc` bindings; the
   module functions delegate, so `bincount` now rejects negatives, N-D
-  input, and float input with torch's `RuntimeError` instead of silently
-  flattening/casting, and negative `minlength` raises torch's
+  input, and float input with the reference library's `RuntimeError` instead of silently
+  flattening/casting, and negative `minlength` raises the reference library's
   `RuntimeError`; engine `histc` implements the `min == max` data-range
   rule (all-equal expands +/-0.5, empty reads zeros, any NaN raises)
   instead of erroring on every `min == max`. `histogram` keeps its numpy
   path (counts exact; edges carry f32 linspace noise, pinned with
   tolerance). Deliberate superset: integer `histc` input is binned
-  although torch rejects it. (Existing `bincount` Rust call sites updated
+  although the reference library rejects it. (Existing `bincount` Rust call sites updated
   for the new `weights` parameter.)
 - Cumulative ops audit (bindings + shim unwiring + diff edge fix, 4 new
-  pytest in `tests/test_cumulative.py`, all torch-verified): `cumprod`
+  pytest in `tests/test_cumulative.py`, all reference-verified): `cumprod`
   and `diff` had engine methods but no bindings, served by numpy-shim
   monkeypatches with no autograd — new bindings (`cumprod(dim)`,
   `diff(n=1, dim=-1)`) serve the methods (the diff wrapper keeps
-  `prepend`/`append` via cat plus torch's `RuntimeError` for negative n),
+  `prepend`/`append` via cat plus the reference library's `RuntimeError` for negative n),
   and the module functions delegate so gradients flow (cumprod backward
   is division-free, hence exact with zeros in the row). Engine `diff`
-  reads empty on short/empty dims like torch instead of raising; `n = 0`
+  reads empty on short/empty dims instead of raising; `n = 0`
   returns the input. No `cummax`/`cummin`/`logcumsumexp` yet (follow-up).
 - Masked/gather/scatter audit (shim unwiring + engine `scatter`, 1 new
-  `ops::tests`, 4 new pytest in `tests/test_masked.py`, all torch-verified):
+  `ops::tests`, 4 new pytest in `tests/test_masked.py`, all reference-verified):
   the `masked_fill` Tensor method was monkeypatched with a numpy shim
   (exact-shape mask only, no autograd) shadowing the native binding — the
   patch is deleted so the native method serves (broadcasting mask,
@@ -506,7 +506,7 @@
   `scatter_add` module functions delegated from numpy to the native
   methods (gradients now flow); new engine `Tensor::scatter` (backend
   `scatter_vals`, binding, delegated module function) with last-write-wins
-  duplicates matching torch CPU and a backward that zeroes base grads at
+  duplicates CPU and a backward that zeroes base grads at
   scattered positions while src gathers grad; new module-level
   `masked_fill`; removed a dead duplicate `masked_select` definition.
   Deliberate notes: negative indices wrap (the pinned gather-family
@@ -514,38 +514,38 @@
   `masked_scatter`, and `index_fill` stay value-correct numpy shims with
   no autograd (engine follow-up).
 - `kthvalue` implemented natively (engine + binding + module function, 1 new
-  `ops::tests`, 4 new pytest in `tests/test_kthvalue.py`, all torch-verified):
+  `ops::tests`, 4 new pytest in `tests/test_kthvalue.py`, all reference-verified):
   the op existed nowhere (no engine method, binding, or shim). O(n)-average
-  quickselect per row with `total_cmp` (NaN largest, torch parity) and an
+  quickselect per row with `total_cmp` (NaN largest, reference behaviour) and an
   I64-native path past 2^53; 1-based k with `keepdim`, differentiable values
-  via `gather`, torch-matching `RuntimeError` on out-of-range k/dim. The
+  via `gather`, reference-matching `RuntimeError` on out-of-range k/dim. The
   module function is pure delegation (no legacy `ValueError` shell: none
   existed to preserve).
 - Sort/topk/searchsorted audit (native bindings + shim unwiring + 2 engine
   fixes, 3 new `ops::tests`, 10 new pytest in `tests/test_sort.py`, all
-  torch-verified): the native `sort`/`argsort`/`topk`/`searchsorted` engine
+  reference-verified): the native `sort`/`argsort`/`topk`/`searchsorted` engine
   methods had no Python surface — `primitives.py` monkeypatched the Tensor
   methods with numpy shims (unstable/anti-stable ties, no autograd) and the
-  module functions shadowed the engine. New bindings use torch's `dim`
+  module functions shadowed the engine. New bindings use the reference library's `dim`
   names; the monkeypatches are deleted and the module functions keep
   their exact `ValueError` validation shells (`non-negative`, `out of
   range`, `above the limit`) while delegating compute to the engine
   (stable ties, gradients flow, existing error-contract tests green).
   Engine fixes: `topk`/`searchsorted` compare I64 natively (f64 keys
   rounded past 2^53 and misordered/misplaced); `searchsorted` grows N-D
-  row support with torch's exact shape rule (same ndim, exactly matching
+  row support with the reference library's exact shape rule (same ndim, exactly matching
   leading dims, output = values shape — the old numpy fallback raised a
   cryptic error on any N-D input) and reads NaN queries as the row
   length. Deliberate notes: no `stable` flag (always stable, a valid
-  refinement of torch's undefined tie order) and no `sorter` variant;
-  bool topk sorts False < True although torch CPU rejects bool topk.
+  refinement of the reference library's undefined tie order) and no `sorter` variant;
+  bool topk sorts False < True although the reference library CPU rejects bool topk.
 - Special-functions audit (12 fixes in `python/oxideon/special.py`, 15 new
-  pytest in `tests/test_special.py`, all torch-verified): `erfinv`/`ndtri`
+  pytest in `tests/test_special.py`, all reference-verified): `erfinv`/`ndtri`
   now return ±inf at the closed endpoint and NaN outside instead of
   silently clamping (ndtri also keeps f64 end to end, no f32 roundtrip);
   `gammaln` uses Euler reflection left of 0 with +inf at poles instead of
   clamping to 1e-12 (shared with `multigammaln`, which raised on invalid
-  input and now reads +inf like torch); `digamma` uses reflection with
+  input and now reads +inf); `digamma` uses reflection with
   NaN/-inf poles instead of 1e15-scale garbage; `polygamma`/`zeta` gain
   Euler-Maclaurin tails (0.2%/5% low before); `entr` reads -inf for x<0
   and `rel_entr` matches the `xlogy(x,x)-xlogy(x,y)` convention (NaN for
@@ -553,8 +553,8 @@
   the branch point; `i1`/`bessel_j0`/`bessel_j1` move to Miller's
   downward recurrence (fixes a small-branch aliasing bug that zeroed J1
   and a 0.5% large-x I1 error). Deliberate divergence: Miller agrees
-  with the Taylor series to 1e-15 at x=8 while torch's cephes port reads
-  ~1e-8 high, so the Bessel tolerance covers torch's noise; `zeta`
+  with the Taylor series to 1e-15 at x=8 while the reference library's cephes port reads
+  ~1e-8 high, so the Bessel tolerance covers the reference library's noise; `zeta`
   reads NaN for x<1 (no analytic continuation) and Hankel leading-order
   remains past |x|=200 for J (both documented in the shims).
 - Activations audit (libm erf upgrade + 7 new Python bindings, 2 new
@@ -564,24 +564,24 @@
   approximation (max error 1.5e-7, `erf(0)` returned 1e-9). `erf` and exact
   GELU now match reference values at 1e-12 in f64, forward and backward
   (GELU grad calls `.erf()`). New bindings: `relu6`, `hardtanh`,
-  `log_sigmoid`, `softshrink`, `hardshrink`, `elu`, `erf` (torch defaults;
+  `log_sigmoid`, `softshrink`, `hardshrink`, `elu`, `erf` (the reference library defaults;
   `softplus(beta)` already covered `softplus_beta`). Deliberate divergence:
   the f32 GELU kernel evaluates erf in f64 internally, so at x=-2 it lands
-  ~500x closer to the true value than torch's pure-f32 gelu; pytest
-  tolerance (2e-5) covers torch's own f32 noise. GPU (WGSL) kernels keep
+  ~500x closer to the true value than the reference library's pure-f32 gelu; pytest
+  tolerance (2e-5) covers the reference library's own f32 noise. GPU (WGSL) kernels keep
   the f32 approximation (documented, single-precision only).
 - Autograd engine edges (1 fix + 5 new `tests/autograd.rs` tests): `grad()`
-  with duplicate inputs now returns a gradient per entry like torch (the
+  with duplicate inputs now returns a gradient per entry (the
   remove-based result lookup starved every repeat after the first to `None`).
   Also pinned: duplicate-output seed accumulation, `None` for off-graph
   inputs, `grad()` never writing `.grad` slots, `backward_with_grad`
   second-order flow, `no_grad`/`enable_grad` nesting restore +
   thread-locality, and hook-`None` passthrough.
-- RNN audit (1 fix + first `nn::rnn::tests` module, 6 tests, torch-verified):
+- RNN audit (1 fix + first `nn::rnn::tests` module, 6 tests, reference-verified):
   `RNN`/`LSTM`/`GRU` `forward_seq` now validates initial states exactly like
-  torch (`[num_layers, batch, hidden]`; extra layers used to be silently
+  the reference library (`[num_layers, batch, hidden]`; extra layers used to be silently
   ignored). Also pinned: cell + 2-layer batch-first sequence parity against
-  `torch.nn` with gate-distinct weights (catches any gate-order/wiring
+  `nn` with gate-distinct weights (catches any gate-order/wiring
   mixup), `h_n`-equals-last-output and zero-state/`None` equivalence, and
   fail-closed malformed input (non-3D, zero layers, empty sequences).
   (Engine-level; Python already serves RNNs via the native-op `nn.py` cells.)
@@ -598,23 +598,23 @@
   packing, BitLinear hand-computed integer path, and AWQ/GPTQ/FP8/Linear
   forward tracking. (Engine-level only; quant has no Python bindings yet.)
 - Distributions audit (4 fixes + 7 new `distributions::tests` + 3 new native
-  classes + `tests/test_distributions.py`, torch-verified): `Normal`/`Laplace`
-  now broadcast `loc`/`scale` like torch (the struct doc already promised
+  classes + `tests/test_distributions.py`, reference-verified): `Normal`/`Laplace`
+  now broadcast `loc`/`scale` (the struct doc already promised
   broadcastable tensors but `new` rejected mismatched shapes; entropy is
   broadcast to the union batch shape too), `Categorical::sample` on 1D logits
-  returns a scalar like torch (was `[1]`), and `Categorical::log_prob` works
+  returns a scalar (was `[1]`), and `Categorical::log_prob` works
   for 1D logits (gather rank mismatch used to error). New `sample()` shorthands
   on Normal/Laplace. The engine is exposed to Python for the first time as
   `oxideon.oxideon.Normal/Categorical/Laplace` (the only differentiable
   distribution path; top-level `ox.Normal` stays the 18-class numpy shim by
-  the package's shims-win wiring rule). Also pinned: torch cross-checked
+  the package's shims-win wiring rule). Also pinned: the reference library cross-checked
   closed-form values and `rsample` gradients.
 - Sparse audit (2 new Python classes + `tests/test_sparse.py`, all
-  torch.sparse-verified): the Rust COO/CSR core was already correct and is now
+  sparse-verified): the Rust COO/CSR core was already correct and is now
   exposed to Python for the first time (`ox.SparseCoo` with coalescing
   construction/`from_dense`/`transpose`/`to_dense`/`to_csr`, `ox.SparseCsr`
   with layout accessors/`transpose`/`to_dense`/differentiable `spmm`), pinned
-  against `torch.sparse_coo_tensor` values, CSR row pointers, rectangular
+  against `sparse_coo_tensor` values, CSR row pointers, rectangular
   matmuls, and autograd gradients. Also documented the deliberate `coalesce()`
   divergence (oxideon drops exact zeros from storage; values are identical,
   only `nnz` differs).
@@ -629,8 +629,8 @@
   presence/frequency/bias math with out-of-vocab ids ignored, unfiltered-NaN
   deterministic fallback, and negative-temperature clamping to greedy.
 - FFT audit (2 fail-closed guards + 7 new Python bindings + 5 new `fft::tests` +
-  `tests/test_fft_bindings.py`, all torch-verified): `fft`/`ifft` now reject
-  non-floating dtypes like torch instead of silently truncating the spectrum
+  `tests/test_fft_bindings.py`, all reference-verified): `fft`/`ifft` now reject
+  non-floating dtypes instead of silently truncating the spectrum
   back to int, and `complex_mul`/`complex_abs` require a trailing complex-pair
   dim 2 instead of silently operating on the wrong lanes. New bindings expose
   the differentiable Rust path to Python (`fft2d`/`ifft2d`/`rfft`/`irfft`/
@@ -638,7 +638,7 @@
   Also pinned: hand-computed DFT values, the Hann DC-bin == n_fft/2 property,
   and the deliberate `rfft` divergence (Rust returns the full two-sided
   spectrum for the internal `stft`/mel frontend; the numpy-backed
-  `oxideon.fft.rfft` shim keeps true torch one-sided semantics).
+  `oxideon.fft.rfft` shim keeps true one-sided semantics).
 - Safetensors spec strictness (2 fixes + 5 new `safetensors::tests`, spec-verified
   against the safetensors format doc): duplicate header keys are now rejected
   (the spec disallows them; the reader used to last-win silently) and
@@ -649,62 +649,62 @@
   escape-heavy tensor names, byte-for-byte spec layout (the 8-byte space
   padding the writer emits is explicitly permitted by the spec), and the
   `load_state_dict` contract (missing keys and shape mismatches error,
-  unexpected keys are ignored like torch `strict=False`, dtype mismatches
-  cast like torch `copy_`).
-- Indexing torch parity (3 new `ops::tests` + 1 gradcheck + 1 pytest,
-  torch-verified): `index_select`/`index_add`/`gather`/`scatter_add` are now
+  unexpected keys are ignored `strict=False`, dtype mismatches
+  cast `copy_`).
+- Indexing reference behaviour (3 new `ops::tests` + 1 gradcheck + 1 pytest,
+  reference-verified): `index_select`/`index_add`/`gather`/`scatter_add` are now
   exposed to Python and run on exact-width
   typed kernels instead of an f64 roundtrip (values beyond 2^53 survived
   selection corrupted; integer adds now wrap and bool adds OR instead of
   inheriting float-cast rules); add/scatter sources must match dtype like
-  torch raises (the numpy `index_add` shim, which shadows the kernel to add
+  the reference library raises (the numpy `index_add` shim, which shadows the kernel to add
   `alpha`/inplace support, got the same check). Negative indices keep wrapping
-  (torch rejects them here:
+  (the reference library rejects them here:
   deliberate, pinned by three sibling tests, consistent with
   take/advanced-indexing); non-bool `masked_fill`/`where` masks keep
-  `!= 0` coercion (torch errors: deliberate, documented).
-- Linalg values verification (1 new `linalg::tests`, all torch float64, no
+  `!= 0` coercion (the reference library errors: deliberate, documented).
+- Linalg values verification (1 new `linalg::tests`, all the reference library float64, no
   bugs found): `pinv` (full-rank + rank-deficient rcond), `lstsq`, 10th-order
   `matrix_exp` (small + scaled norms), `matrix_power` (0/3), `cond`, `kron`
   (1D/2D), general `cdist`, and negative-determinant `slogdet`/`det` now lock
-  torch numerics. `matrix_rank`'s `tol<=0` fallback scales by 1e-6 while
-  torch's default scales by eps (deliberate, documented).
+  the reference library numerics. `matrix_rank`'s `tol<=0` fallback scales by 1e-6 while
+  the reference library's default scales by eps (deliberate, documented).
 - Linalg backward verification (1 new gradcheck sweep, 15/15 pass, no bugs
   found): `triangular_solve`, `slogdet`, `pinv`, `lstsq`, `matrix_exp`,
   `matrix_power` (+3/-2), `cond`, `kron`, `cdist`, `norm_p` (L1/L2/L3/inf)
   and `normalize` now lock their analytic gradients against central finite
   differences. Joins the existing cholesky/solve/inv/det/qr/eigh/svd
   gradchecks; every differentiable linalg op is now covered.
-- Comparison torch parity (4 new `ops::tests`, all torch-verified): `cmp`
+- Comparison reference behaviour (4 new `ops::tests`, all reference-verified): `cmp`
   compares I64 operands exactly instead of through f64 (2^53+1 no longer
   equals 2^53); `allclose` broadcasts singleton dims, treats same-signed inf
   as close and unequal infinities as never close, and errors on incompatible
   shapes instead of returning false. NaN ordering, bool operands,
   `logical_not` on float/int/bool, cross-dtype `allclose`, and empty inputs
   were already correct and are now locked. Mixed-dtype comparisons still fail
-  closed (torch promotes: deliberate, matches `binary_op`); bitwise ops,
+  closed (the reference library promotes: deliberate, matches `binary_op`); bitwise ops,
   `logical_and/or/xor`, and `isnan/isinf/isfinite` do not exist yet.
-- Scheduler torch parity (5 new `optim::tests`, 5 new pytest, all torch-verified):
+- Scheduler reference behaviour (5 new `optim::tests`, 5 new pytest, all reference-verified):
   `CosineAnnealingLR` oscillates past `T_max` instead of clamping at `eta_min`;
-  `OneCycleLR` uses torch's float spans (`up = pct*total - 1`) with a cosine
+  `OneCycleLR` uses the reference library's float spans (`up = pct*total - 1`) with a cosine
   warmup ramp (a linear ramp only matches at the midpoint) and raises past
   `total_steps` instead of clamping; `ExponentialLR` compounds the live lr so
-  external edits are picked up; `ReduceLROnPlateau` defaults to torch's
+  external edits are picked up; `ReduceLROnPlateau` defaults to the reference library's
   relative `threshold_mode='rel'` (new opt-in `'abs'` mode). StepLR, SGDR,
   LinearLR, and warmup-cosine values were already correct and are now locked.
-- Shape-manip torch parity (4 new `ops::tests`, all torch-verified): `split`
+- Shape-manip reference behaviour (4 new `ops::tests`, all reference-verified): `split`
   of an empty dim yields one empty view (was zero pieces), `chunk` yields
   `chunks` empty views with fan-out capped, and nonzero-constant `pad` works
   on bool tensors via an equality mask (was an unsupported-dtype error).
   Uneven split/chunk tails, pad backward, diagonals, `repeat_interleave`,
   and `diag_embed` are now locked by tests.
-- Dtype casting torch parity (4 new `dtype::tests`, all torch-verified):
+- Dtype casting reference behaviour (4 new `dtype::tests`, all reference-verified):
   integer narrowing wraps low bits exactly beyond 2^53 (was losing precision
   through f64); float→int truncates with NaN/inf/overflow landing on INT_MIN
-  like torch-CPU, and float→u8 wraps through i64 (negatives no longer
+-CPU, and float→u8 wraps through i64 (negatives no longer
   saturate to 0). Bool/half/int→float edges were already correct and are now
   locked by tests.
-- Matmul/einsum torch parity (5 new `ops::tests`, all torch-verified): `matmul`
+- Matmul/einsum reference behaviour (5 new `ops::tests`, all reference-verified): `matmul`
   now accepts 1D vector operands (row/column semantics, batched included) with
   gradients flowing through the views; two-operand `einsum` backward zeroes
   off-diagonal gradient for repeated target labels (was broadcasting the
@@ -712,47 +712,47 @@
   contractions, einsum values/implicit outputs, and 3-operand limits are now
   locked by tests.
 - Embedding and RNG coverage (4 new `nn::layers::tests` + 4 new `rng::tests`,
-  torch-verified): `EmbeddingBag` pools empty bags to zeros in every mode
-  instead of erroring; decreasing offsets fail closed (torch silently
+  reference-verified): `EmbeddingBag` pools empty bags to zeros in every mode
+  instead of erroring; decreasing offsets fail closed (the reference library silently
   computes garbage there: deliberate). Embedding selection/grads, dropout
   scaling/modes/mask-consistent backward, and RNG determinism, state
   roundtrip, fork isolation, and shuffle permutation are now locked by tests.
-- Pooling torch parity (6 new `ops::tests`, all torch-verified): `max_pool2d`
+- Pooling reference behaviour (6 new `ops::tests`, all reference-verified): `max_pool2d`
   (and `max_pool1d` via it) now excludes padding from the max instead of
   letting zero-fill win over all-negative windows, for float and integer
-  dtypes; both poolings reject padding beyond half the kernel like torch.
+  dtypes; both poolings reject padding beyond half the kernel.
   `avg_pool2d` padding, nearest/bilinear upsampling, adaptive avg/max, and
   Lp pooling were already correct and are now locked by tests.
-- Attention coverage (5 new `nn::transformer::tests`, all torch-verified): the
+- Attention coverage (5 new `nn::transformer::tests`, all reference-verified): the
   tiled `flash_attention` kernel matches full-matrix SDPA across block sizes,
   causal/non-causal modes, KV prefixes, single queries/keys, and sharp
   softmax rows; causal masking provably never peeks at future KV; GQA-style
-  head broadcasting works and is locked; empty KV returns zeros like torch.
+  head broadcasting works and is locked; empty KV returns zeros.
   Empty queries now fail with a pointed error instead of a `cat` internal.
-- Optimizer torch parity (4 new `optim::tests`, all torch-verified): Adam and
+- Optimizer reference behaviour (4 new `optim::tests`, all reference-verified): Adam and
   RiemannianAdam bias correction is now per-parameter (a shared step counter
   under-corrected params that skipped steps, e.g. fresh params joining late);
   RiemannianAdam's pub-field length check covers the new counter. SGD with
   momentum/decay, Adam/AdamW/L2, beta1=0, RMSprop, Adagrad, Lion, and both
   gradient clippers were already correct and are now locked by tests.
-- Loss coverage (4 new `nn::loss::tests` + 3 gradcheck cases, all torch-verified):
+- Loss coverage (4 new `nn::loss::tests` + 3 gradcheck cases, all reference-verified):
   `cross_entropy` values/grads, label smoothing (incl. the exact ε=0 collapse),
   `bce_with_logits` stability at ±50, focal (incl. the γ=0 reduction),
   `kl_div` batchmean, huber/mse/l1/cosine values, GAE/DPO/PPO hand values with
   PPO's detach routing, and fail-closed validation (empty batch errors where
-  torch returns NaN: deliberate). No bugs found; all lock-ins.
-- Transposed convolution torch parity (4 new `ops::tests` + 2 gradcheck cases,
-  all torch-verified): `conv_transpose2d` no longer rejects valid
+  the reference library returns NaN: deliberate). No bugs found; all lock-ins.
+- Transposed convolution reference behaviour (4 new `ops::tests` + 2 gradcheck cases,
+  all reference-verified): `conv_transpose2d` no longer rejects valid
   `output_padding` + stride-1 + dilation configs (the shared `fold2d` size
   check was too strict); forward scatters over the input grid with zero fringe
   cells and backward narrows the unfolded gradient to the live subgrid, both
-  verified against torch values and finite differences. Also validates
-  stride/dilation positivity and torch's output_padding rule explicitly.
+  verified against the reference library values and finite differences. Also validates
+  stride/dilation positivity and the reference library's output_padding rule explicitly.
   `conv2d`/`conv1d`/grouped/depthwise/`unfold2d`/`fold2d` values were already
   correct and are now locked by tests.
-- BatchNorm torch parity (5 new `nn::layers::tests`, all torch-verified):
+- BatchNorm reference behaviour (5 new `nn::layers::tests`, all reference-verified):
   running variance now tracks the Bessel-corrected batch variance, training
-  with a single value per channel errors like torch, `BatchNorm1d` eval mode
+  with a single value per channel errors, `BatchNorm1d` eval mode
   and affine parameters broadcast per channel on 3-D input (previously
   errored or silently misaligned when `C == L`), and both norms reject
   wrong-rank input. `LayerNorm`/`GroupNorm`/`RMSNorm` values were already
@@ -763,7 +763,7 @@
   `backward_with_grad`. Double-`backward` accumulation, diamond fan-out,
   retain-grad opt-in, lenient/strict grad flags, detach sharing, and `no_grad`
   tracking are now locked by tests.
-- Elementwise edge parity (6 new `ops::tests`, all torch-verified): `maximum`/
+- Elementwise edge parity (6 new `ops::tests`, all reference-verified): `maximum`/
   `minimum` propagate NaN on CPU (f32/f64/f16/bf16) and WGSL instead of
   returning the non-NaN operand, ties split the gradient 0.5/0.5 and NaN
   inputs route full gradient to both sides; `clamp` gradients flow strictly
@@ -782,14 +782,14 @@
   `total_cmp`, so NaN logits rank first deterministically; greedy decoding
   deliberately skips NaN logits (best finite token wins) rather than
   argmax-first-NaN.
-- `squeeze_axis` on a non-1 dimension now errors like PyTorch instead of
+- `squeeze_axis` on a non-1 dimension now errors instead of
   silently returning the input unchanged (all in-repo callers squeeze
   known size-1 dims). Indexing coverage (`ops::tests`): hand-checked
   `index_select`/`index_add`/`gather`/`scatter_add` values, negative and
   out-of-bounds indices, empty selections, duplicate-index gradient
   accumulation, and `narrow`/`select`/`slice`/`flip`/`roll` behavior.
 - `var` with `unbiased=True` over a single element now yields NaN like
-  PyTorch instead of silently falling back to the biased (zero) estimate;
+  the reference library instead of silently falling back to the biased (zero) estimate;
   `std`'s `1e-12` stability floor is now documented. Reductions coverage
   (`ops::tests`): hand-checked `var`/`std`/`cumsum`/`cumprod` values and
   gradients (including the division-free `cumprod` backward at zeros),
@@ -805,15 +805,15 @@
 - Non-finite max handling in `logsumexp`/`softmax`/`log_softmax`: the
   `x - max` shift turned any non-finite max into NaN (`inf - inf`).
   `logsumexp` now returns `+inf`/`-inf` for +inf-max/all-`-inf` slices
-  (values verified against `torch.logsumexp`), `softmax` returns a uniform
-  one-hot over `+inf` entries (PyTorch returns NaN there), and `log_softmax`
+  (values verified against `logsumexp`), `softmax` returns a uniform
+  one-hot over `+inf` entries (the reference library returns NaN there), and `log_softmax`
   returns `ln(1/k)`/`-inf` accordingly — all with zero gradients instead of
   NaN poison. NaN inputs still propagate, and all-`-inf` `softmax`/
-  `log_softmax` stay NaN like PyTorch. Locked by `ops::tests::logsumexp_*`,
-  `softmax_*`, `log_softmax_*` (values cross-checked against torch).
+  `log_softmax` stay NaN. Locked by `ops::tests::logsumexp_*`,
+  `softmax_*`, `log_softmax_*` (values cross-checked against the reference library).
 - NaN ordering in `topk`/`sort`/`argsort`: NaN compared equal to everything
   and lodged mid-slice; it now sorts as the largest value via `total_cmp`,
-  verified value- and index-for-index against `torch.topk`/`torch.sort`.
+  verified value- and index-for-index against `topk`/`sort`.
 - Removed the OpenAI-compatible serving layer (`oxideon.serve`,
   `tests/test_serve.py`) per owner direction: no HTTP/REST server, SSE
   streaming, metrics, adapter registry, or Modelfile export. The
@@ -928,7 +928,7 @@
   `gumbel_softmax` temperature validation, positive-finite `Normal`/`Laplace`
   scales; trainer rejects empty train loaders and reports `None` for empty val
   loaders instead of fake 0.0; batch losses return `Err` on N==0 instead of silent
-  NaN; `CosineAnnealingWarmRestarts` torch parity; 7 loss modules honor
+  NaN; `CosineAnnealingWarmRestarts` reference behaviour; 7 loss modules honor
   `reduction="sum"` (24 Rust + 7 Python tests).
 - Engines/serving: fixed engine step truncation, `block_size==0`, seeded-sampling
   repeat draw, ZeRO3 `world_size==0`, DDP partial grads, quant 4x scalar unwrap,
@@ -940,7 +940,7 @@
   submodule/`__all__` coverage from runtime ground truth (140/140, +30 exported
   names); stale `v[::-1]` ValueError assertion in
   `tests/test_python_ergonomics.py` updated to the new behavior (63 tests).
-- `Tensor.is_contiguous()` reports real layout contiguity (torch parity) via a native binding to
+- `Tensor.is_contiguous` reports real layout contiguity (reference behaviour) via a native binding to
   `Tensor::is_contiguous`; the Python patch layer previously overwrote it with `lambda self: True`, so
   transposed views wrongly reported contiguous (`tests/test_is_contiguous.py`).
 - Fuzz children run in a fresh `$FUZZ_OUT/scratch` directory instead of inheriting the caller's working
@@ -972,13 +972,13 @@
   products (they panicked on overflow); the per-head product is now computed lazily inside the `Full` branch, and
   `QkNorm` is re-exported from `oxideon::nn` (`tests/robustness.rs`).
 - `topk` rejects negative `k` with `ValueError` (`nn._check_non_negative`); it previously returned a silent empty
-  result, while `k = 0` keeps returning empty (PyTorch parity).
+  result, while `k = 0` keeps returning empty (reference behaviour).
 - `DeviceMesh::new` uses a checked node count (overflowing shapes panicked) and `DeviceMesh::homogeneous` additionally
   honours the repeat limit instead of attempting absurd allocations (`tests/robustness.rs`).
 - `ox.grad(tensor)` without `inputs` raises a clear `TypeError` naming the missing argument instead of
   `'NoneType' object is not iterable`; removed a dead `checkpoint` assignment shadowed by the submodule import.
   Both live in the `tools/gen_stubs.py` template (`__init__.py` is generated), and the generated file now says so.
-- All eight window constructors match PyTorch at degenerate sizes: length 1 returns `[1.0]`, length 0 returns empty,
+- All eight window constructors match the reference library at degenerate sizes: length 1 returns `[1.0]`, length 0 returns empty,
   and negative lengths raise `ValueError` (`nn._check_non_negative`); lengths 0 and below previously returned `[1.0]`.
 - `topk` rejects out-of-range `k` and `dim` with descriptive `ValueError`s (previously bare `IndexError`/`AxisError`)
   and honours `sorted=False` (previously always returned sorted).
@@ -998,7 +998,7 @@
   faster), and the calls now succeed where memory fits or fail with a clean out-of-memory error - never abort or hang.
 - `GatedGraphConv`, `GraphSAGE`, and `GINConv` (`gnn_ext`) are rewritten in differentiable oxideon ops: every forward
   previously round-tripped through NumPy, detaching the autograd graph (`backward()` errored on gated/SAGE outputs;
-  GIN silently trained only its last layer). Forward values are pinned to PyTorch-validated goldens
+  GIN silently trained only its last layer). Forward values are pinned to reference-validated goldens
   (`test_gnn_ext_forward_values`, `test_gnn_ext_layers_stay_differentiable`); integer adjacency now raises the
   standard matmul dtype error like every other op instead of promoting through NumPy.
 - `ox.cat` delegates to the new differentiable native `Tensor.cat` (forward values unchanged); scalars, mixed
@@ -1108,7 +1108,7 @@
   ties or beats serial everywhere instead of cliffing (`large_elementwise_matches_exact_reference` covers the
   serial path in debug and the parallel path in release).
 - `Tensor.clone()` copies storage once via a typed copy (`memcpy` when contiguous) instead of gather-to-`Vec` plus
-  rebuild: cloning 128k f32 drops from ~1.9 ms to ~0.014 ms, matching PyTorch (`test_clone_is_an_independent_copy`).
+  rebuild: cloning 128k f32 drops from ~1.9 ms to ~0.014 ms (`test_clone_is_an_independent_copy`).
 - safetensors save/load move tensor bytes in bulk on little-endian hosts instead of converting element-by-element:
   saving 1M float32 drops from ~31 ms to ~3.8 ms and loading from ~33 ms to ~1 ms. Big-endian keeps the portable
   loops, and an exact all-dtype roundtrip test (f32/f64/i32/i64/u8/bool/f16/bf16, huge i64, strided views) pins the
@@ -1158,7 +1158,7 @@ First semver version.
 - `tools/ops_bench.py` and `tools/gpu_bench.py` time the operations a training step is made of on both devices.
 
 ### Added (found by running the library as a user)
-- Python tensors now behave like NumPy / PyTorch tensors for everyday code: scalar arithmetic on either side (`x * 2.0 + 1.0`,
+- Python tensors now behave like NumPy tensors for everyday code: scalar arithmetic on either side (`x * 2.0 + 1.0`,
   `1.0 / x`, `x ** 2`), `abs`, element-wise comparisons, `len`, `[]` indexing and iteration, `float()` / `bool()`, `reshape([-1])`,
   `dim=` / `keepdim=` on `sum`, `mean`, `max`, `min`, `argmax`, `argmin`, `var`, `std`, plus `log`, `abs`, `neg`, `clamp`, `pow`,
   `flatten`, `size`, `from_slice`, `full`, `rand` and the module functions `cat`, `stack`, `where`, `einsum`
@@ -1167,7 +1167,7 @@ First semver version.
   `ReLU`; the optimizers `SGD` and `Adam`; 18 loss functions (`mse_loss`, `l1_loss`, `huber_loss`, `nll_loss`, `cross_entropy` with
   label smoothing, `binary_cross_entropy_with_logits`, `kl_div_loss`, `focal_loss`, `info_nce_loss`, `dpo_loss`, ...);
   `Tensor.clone()` and `Tensor.numpy()`. Layers (`Linear`, `MLP`, `Sequential` included) are now callable, `model(x)`.
-  `ox.nn` and `ox.optim` re-export them PyTorch-style. Bad hyper-parameters raise `ValueError`.
+  `ox.nn` and `ox.optim` re-export them conventional. Bad hyper-parameters raise `ValueError`.
 - `oxideon::limits`: shared upper bounds for user-chosen work (`MAX_ITERATIONS`, `MAX_REPEATS`, `MAX_ELEMENTS`) with
   `check_iterations` / `check_repeats` / `check_elements` helpers.
 - CI runs the tests on Linux, Windows and macOS, and installs one wheel per OS under Python 3.9, 3.10, 3.11, 3.12 and 3.13; the

@@ -29,13 +29,13 @@ def vocode(wav, meta, eq):
     n_fft, nm = meta["n_fft"], meta["n_mels"]
     spec = ox.audio.Spectrogram(n_fft=n_fft, hop_length=HOP, power=1.0)
     fb = ox.audio.mel_filter_bank(n_mels=nm, n_fft=n_fft, sample_rate=SR).astype(np.float32)
-    mag = spec(ox.from_numpy(wav)).to_numpy()
+    mag = spec(ox.from_ndarray(wav)).to_numpy()
     logmel = np.log(np.maximum(fb @ mag, 1e-5)).T.astype(np.float32)
-    f0, conf = (t.to_numpy() for t in ox.audio.pitch_track(ox.from_numpy(wav), SR, HOP, 60.0, 450.0))
+    f0, conf = (t.to_numpy() for t in ox.audio.pitch_track(ox.from_ndarray(wav), SR, HOP, 60.0, 450.0))
     T = min(len(f0), len(logmel))
     env = ox.audio.mel_envelope(logmel[:T], nm, n_fft, SR) * eq[None, :]
     out = ox.audio.harmonic_synth(f0[:T].astype(np.float32), (conf[:T] > 0.7).astype(np.float32), env.astype(np.float32), SR, n_fft, HOP).to_numpy()
-    vmag = spec(ox.from_numpy(np.ascontiguousarray(out.astype(np.float32)))).to_numpy()
+    vmag = spec(ox.from_ndarray(np.ascontiguousarray(out.astype(np.float32)))).to_numpy()
     n = min(mag.shape[1], vmag.shape[1])
     return mag[:, :n], vmag[:, :n]
 

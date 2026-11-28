@@ -1,4 +1,4 @@
-//! `torch.nn.utils`-style helpers: [`parameters_to_vector`] / [`vector_to_parameters`], gradient clipping with any
+//! `utils`-style helpers: [`parameters_to_vector`] / [`vector_to_parameters`], gradient clipping with any
 //! norm type ([`clip_grad_norm_p`], [`get_total_norm`]), exponential moving averages ([`Ema`]) and stochastic weight
 //! averaging ([`Swa`]), [`pad_sequence`], and magnitude / random pruning masks ([`prune_l1`], [`prune_random`],
 //! [`prune_global_l1`]).
@@ -61,7 +61,7 @@ pub fn get_total_norm(grads: &[Tensor], norm_type: f64) -> Result<f64> {
 }
 
 /// Scales gradients so their total `norm_type`-norm is at most `max_norm`; returns the norm before clipping
-/// (`torch.nn.utils.clip_grad_norm_`). With `error_if_nonfinite` a NaN / infinite norm is an error.
+/// With `error_if_nonfinite` a NaN / infinite norm is an error.
 pub fn clip_grad_norm_p(params: &[Tensor], max_norm: f64, norm_type: f64, error_if_nonfinite: bool) -> Result<f64> {
     if max_norm.is_nan() || max_norm < 0.0 || norm_type <= 0.0 || norm_type.is_nan() {
         return Err(Error::Msg("clip_grad_norm_p: max_norm must be >= 0 and norm_type > 0".into()));
@@ -190,7 +190,7 @@ impl Swa {
 }
 
 /// Stacks variable-length sequences `[len_i, ...]` into one tensor, padding with `padding_value`
-/// (`torch.nn.utils.rnn.pad_sequence`). Output is `[batch, max_len, ...]` with `batch_first`, else
+/// Output is `[batch, max_len, ...]` with `batch_first`, else
 /// `[max_len, batch, ...]`.
 pub fn pad_sequence(seqs: &[Tensor], batch_first: bool, padding_value: f64) -> Result<Tensor> {
     if seqs.is_empty() {

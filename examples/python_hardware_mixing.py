@@ -24,10 +24,10 @@ def main():
     print(f"Inventory Breakdown: {cpu_cores} CPU cores | {gpu_count} GPU accelerator(s) | {tpu_cores} simulated TPU core(s)")
 
     banner("2. Explicit Multi-Device Hardware Placement & Predicates")
-    cpu_dev = ox.Device.cpu()
-    gpu_dev = ox.Device.gpu(0)
-    cuda_dev = ox.Device.cuda(1)
-    tpu_dev = ox.Device.tpu(0, 1)
+    cpu_dev = ox.ComputeDevice.cpu()
+    gpu_dev = ox.ComputeDevice.gpu(0)
+    cuda_dev = ox.ComputeDevice.cuda(1)
+    tpu_dev = ox.ComputeDevice.tpu(0, 1)
 
     print(f"CPU Device:   {cpu_dev} (is_cpu={cpu_dev.is_cpu}, is_gpu={cpu_dev.is_gpu})")
     print(f"GPU Device:   {gpu_dev} (is_gpu={gpu_dev.is_gpu}, is_cpu={gpu_dev.is_cpu})")
@@ -35,7 +35,7 @@ def main():
     print(f"TPU Device:   {tpu_dev} (is_tpu={tpu_dev.is_tpu}, is_cpu={tpu_dev.is_cpu})")
 
     banner("3. Differentiable Cross-Device Tensor Migrations")
-    x = ox.Tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], shape=[2, 3])
+    x = ox.NdArray([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], shape=[2, 3])
     print(f"Host CPU Tensor: {x} on {x.device} (is_cpu={x.is_cpu})")
 
     # Migrate across accelerators
@@ -82,14 +82,14 @@ def main():
     print(f"Configured Pipeline Stages: {len(pipeline)}")
     print(f"Hardware Traversal Path:    {' -> '.join(pipeline.devices())}")
 
-    input_data = ox.Tensor([1.0, 2.0, 3.0, 4.0], shape=[1, 4])
+    input_data = ox.NdArray([1.0, 2.0, 3.0, 4.0], shape=[1, 4])
     print(f"Input:  {input_data.to_list()} on {input_data.device}")
 
     output_data = pipeline.forward(input_data)
     print(f"Output: {output_data.to_list()} on {output_data.device}")
 
     banner("7. Heterogeneous Tensor Sharding (Scatter / Gather)")
-    source_tensor = ox.Tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], shape=[4, 2])
+    source_tensor = ox.NdArray([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], shape=[4, 2])
     target_mesh = ["cpu", "cuda:0", "tpu:0:0", "tpu:0:1"]
     sharded = ox.HeterogeneousShardedTensor.scatter_from(source_tensor, target_mesh, axis=0)
     print(f"Sharded {source_tensor.shape} across {sharded.num_shards()} heterogeneous devices along axis 0")

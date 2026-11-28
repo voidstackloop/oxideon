@@ -949,24 +949,26 @@ impl CpuStorage {
 
     pub fn full(numel: usize, val: f64, dtype: DType) -> Result<Self> {
         crate::limits::check_elements("cpu storage element count", &[numel])?;
+        // fallible fill: an allocation the OS refuses becomes an error instead of aborting the host process
+        use crate::layout::try_filled;
         Ok(match dtype {
-            DType::Bool => Self::Bool(vec![val != 0.0; numel]),
-            DType::U8 => Self::U8(vec![val as u8; numel]),
-            DType::I8 => Self::I8(vec![val as i8; numel]),
-            DType::I16 => Self::I16(vec![val as i16; numel]),
-            DType::U16 => Self::U16(vec![val as u16; numel]),
-            DType::U32 => Self::U32(vec![val as u32; numel]),
-            DType::U64 => Self::U64(vec![val as u64; numel]),
-            DType::I32 => Self::I32(vec![val as i32; numel]),
-            DType::I64 => Self::I64(vec![val as i64; numel]),
-            DType::F16 => Self::F16(vec![f16::from_f32(val as f32); numel]),
-            DType::BF16 => Self::BF16(vec![bf16::from_f32(val as f32); numel]),
-            DType::F8E4M3 => Self::F8E4M3(vec![f8e4m3::from_f32(val as f32); numel]),
-            DType::F8E5M2 => Self::F8E5M2(vec![f8e5m2::from_f32(val as f32); numel]),
-            DType::F32 => Self::F32(vec![val as f32; numel]),
-            DType::F64 => Self::F64(vec![val; numel]),
-            DType::C64 => Self::C64(vec![[val as f32, 0.0]; numel]),
-            DType::C128 => Self::C128(vec![[val, 0.0]; numel]),
+            DType::Bool => Self::Bool(try_filled(numel, val != 0.0)?),
+            DType::U8 => Self::U8(try_filled(numel, val as u8)?),
+            DType::I8 => Self::I8(try_filled(numel, val as i8)?),
+            DType::I16 => Self::I16(try_filled(numel, val as i16)?),
+            DType::U16 => Self::U16(try_filled(numel, val as u16)?),
+            DType::U32 => Self::U32(try_filled(numel, val as u32)?),
+            DType::U64 => Self::U64(try_filled(numel, val as u64)?),
+            DType::I32 => Self::I32(try_filled(numel, val as i32)?),
+            DType::I64 => Self::I64(try_filled(numel, val as i64)?),
+            DType::F16 => Self::F16(try_filled(numel, f16::from_f32(val as f32))?),
+            DType::BF16 => Self::BF16(try_filled(numel, bf16::from_f32(val as f32))?),
+            DType::F8E4M3 => Self::F8E4M3(try_filled(numel, f8e4m3::from_f32(val as f32))?),
+            DType::F8E5M2 => Self::F8E5M2(try_filled(numel, f8e5m2::from_f32(val as f32))?),
+            DType::F32 => Self::F32(try_filled(numel, val as f32)?),
+            DType::F64 => Self::F64(try_filled(numel, val)?),
+            DType::C64 => Self::C64(try_filled(numel, [val as f32, 0.0])?),
+            DType::C128 => Self::C128(try_filled(numel, [val, 0.0])?),
         })
     }
 
@@ -2413,7 +2415,7 @@ impl CpuStorage {
             }};
         }
         // Native-width ops: no f64 roundtrip, so i64 bit patterns stay exact.
-        // Floats are rejected (torch raises `NotImplementedError` there too).
+        // Floats are rejected (the reference library raises `NotImplementedError` there too).
         match (self, rhs) {
             (Self::Bool(a), Self::Bool(b)) => bit_typed!(Bool, a, b),
             (Self::U8(a), Self::U8(b)) => bit_typed!(U8, a, b),
@@ -2440,7 +2442,7 @@ impl CpuStorage {
     ) -> Result<Self> {
         // Unlike value ops (add/cmp/bitwise), mixed dtypes are fine here: each
         // side reduces to truthiness independently, so no promotion rule is
-        // needed. Torch allows mixed logical operands too.
+        // needed. the reference library allows mixed logical operands too.
         if lhs_l.shape() != rhs_l.shape() {
             return Err(Error::ShapeMismatch {
                 op: "logical_op",
@@ -2448,7 +2450,7 @@ impl CpuStorage {
                 got: rhs_l.shape().to_vec(),
             });
         }
-        // Truthiness is `!= 0` on every dtype (NaN is truthy, like torch).
+        // Truthiness is `!= 0` on every dtype (NaN is truthy).
         let a = self.to_vec::<bool>(lhs_l);
         let b = rhs.to_vec::<bool>(rhs_l);
         let out: Vec<bool> = a
@@ -2464,7 +2466,7 @@ impl CpuStorage {
     }
 
     pub fn pred_op(&self, layout: &Layout, op: PredOp) -> Result<Self> {
-        // Torch defines these on every dtype: integers/bools are never NaN or
+        // the reference library defines these on every dtype: integers/bools are never NaN or
         // infinite and always finite.
         if !matches!(
             self.dtype(),
@@ -2512,7 +2514,7 @@ impl CpuStorage {
     }
 
     /// Index validation for the index_* family: negatives wrap (deliberate
-    /// divergence — torch rejects negatives in these four ops, but wrapping
+    /// divergence — the reference library rejects negatives in these four ops, but wrapping
     /// matches take/advanced indexing and is pinned by three `ops::tests`);
     /// still-OOB indices error.
     pub(crate) fn check_index(op: &'static str, raw: i64, dim: usize) -> Result<usize> {
@@ -2619,7 +2621,7 @@ impl CpuStorage {
     }
 
     /// Typed `index_add` core: same-dtype sources, wrapping integer adds and
-    /// OR-combined bools (torch semantics, mirroring `view_scatter`).
+    /// OR-combined bools (reference behaviour, mirroring `view_scatter`).
     pub fn index_add_vals(
         &self,
         layout: &Layout,
@@ -3959,7 +3961,7 @@ pub(crate) fn eval_unary_f32(x: f32, op: UnaryOp) -> f32 {
         UnaryOp::Cos => x.cos(),
         UnaryOp::Tanh => x.tanh(),
         UnaryOp::Sigmoid => fast_sigmoid_f32(x),
-        // not `x.max(0.0)`: that maps NaN to 0 and hides a diverged activation (torch.relu propagates NaN)
+        // not `x.max(0.0)`: that maps NaN to 0 and hides a diverged activation (relu propagates NaN)
         UnaryOp::Relu => if x < 0.0 { 0.0 } else { x },
         UnaryOp::LeakyRelu(s) => {
             if x > 0.0 {
@@ -3996,7 +3998,7 @@ pub(crate) fn eval_unary_f32(x: f32, op: UnaryOp) -> f32 {
         UnaryOp::Recip => 1.0 / x,
         UnaryOp::Floor => x.floor(),
         UnaryOp::Ceil => x.ceil(),
-        UnaryOp::Round => x.round_ties_even(), // half to even, like torch.round / numpy.round / WGSL round
+        UnaryOp::Round => x.round_ties_even(), // half to even, like round / numpy.round / WGSL round
         UnaryOp::Erf => libm::erf(x as f64) as f32 /* double precision, then one rounding: erff alone is ~1.3 half-ulps */,
         UnaryOp::Powf(p) => x.powf(p as f32),
         UnaryOp::AddScalar(s) => x + (s as f32),
@@ -4041,7 +4043,7 @@ pub(crate) fn eval_unary_f64(x: f64, op: UnaryOp) -> f64 {
                 e / (1.0 + e)
             }
         }
-        // not `x.max(0.0)`: that maps NaN to 0 and hides a diverged activation (torch.relu propagates NaN)
+        // not `x.max(0.0)`: that maps NaN to 0 and hides a diverged activation (relu propagates NaN)
         UnaryOp::Relu => if x < 0.0 { 0.0 } else { x },
         UnaryOp::LeakyRelu(s) => {
             if x > 0.0 {
@@ -4070,7 +4072,7 @@ pub(crate) fn eval_unary_f64(x: f64, op: UnaryOp) -> f64 {
         UnaryOp::Recip => 1.0 / x,
         UnaryOp::Floor => x.floor(),
         UnaryOp::Ceil => x.ceil(),
-        UnaryOp::Round => x.round_ties_even(), // half to even, like torch.round / numpy.round / WGSL round
+        UnaryOp::Round => x.round_ties_even(), // half to even, like round / numpy.round / WGSL round
         UnaryOp::Erf => libm::erf(x),
         UnaryOp::Powf(p) => x.powf(p),
         UnaryOp::AddScalar(s) => x + s,
@@ -4198,7 +4200,7 @@ pub(crate) fn eval_bin_f32(x: f32, y: f32, op: BinaryOp) -> f32 {
         BinaryOp::Sub => x - y,
         BinaryOp::Mul => x * y,
         BinaryOp::Div => x / y,
-        // NaN propagates (torch.maximum/minimum parity). Rust's `f32::max`
+        // NaN propagates (maximum/minimum parity). Rust's `f32::max`
         // would silently return the non-NaN operand instead.
         BinaryOp::Maximum => {
             if x.is_nan() || y.is_nan() {
@@ -4228,7 +4230,7 @@ pub(crate) fn eval_bin_f64(x: f64, y: f64, op: BinaryOp) -> f64 {
         BinaryOp::Sub => x - y,
         BinaryOp::Mul => x * y,
         BinaryOp::Div => x / y,
-        // NaN propagates (torch.maximum/minimum parity). Rust's `f64::max`
+        // NaN propagates (maximum/minimum parity). Rust's `f64::max`
         // would silently return the non-NaN operand instead.
         BinaryOp::Maximum => {
             if x.is_nan() || y.is_nan() {
@@ -4257,7 +4259,7 @@ impl Default for DimMap {
     }
 }
 
-/// Maximum / minimum that propagate NaN (`f64::max` ignores it), matching `torch.max` / `torch.amax`: a slice
+/// Maximum / minimum that propagate NaN (`f64::max` ignores it), matching `max` / `amax`: a slice
 /// containing NaN reduces to NaN instead of looking like a normal extremum.
 trait NanProp: Copy {
     fn nmax(self, other: Self) -> Self;
@@ -4282,7 +4284,7 @@ macro_rules! impl_nan_prop {
 impl_nan_prop!(f32);
 impl_nan_prop!(f64);
 
-// `torch.remainder` / `torch.floor_divide` kernels (c10::div_floor_floating and the modulo adjustment), exact per element
+// `remainder` / `floor_divide` kernels (c10::div_floor_floating and the modulo adjustment), exact per element
 // instead of `a - floor(a / b) * b`, which is off by one near exact multiples.
 macro_rules! float_division_kernels {
     ($t:ty, $remainder:ident, $floor_div:ident) => {

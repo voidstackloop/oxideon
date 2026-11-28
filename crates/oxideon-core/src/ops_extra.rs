@@ -1,4 +1,4 @@
-//! Tensor operations that PyTorch has and the core op set was missing: log-add-exp and float power, `frexp` / `ldexp`,
+//! Tensor operations that the reference library has and the core op set was missing: log-add-exp and float power, `frexp` / `ldexp`,
 //! integer helpers (`gcd`, `lcm`, shifts), index-based writes (`index_put`, `index_copy`, `scatter_reduce`, the
 //! `*_scatter` family), `nonzero` / `unique` / `bucketize`, matrix-product helpers (`mm`, `bmm`, `addmm`, ...), and
 //! small shape / reduction conveniences. Everything that has a derivative is composed from differentiable ops.
@@ -81,7 +81,7 @@ impl Tensor {
     // Elementwise math
     // ------------------------------------------------------------------------------------------------------
 
-    /// `ln(exp(self) + exp(other))` without overflow (`torch.logaddexp`).
+    /// `ln(exp(self) + exp(other))` without overflow.
     pub fn logaddexp(&self, other: &Tensor) -> Result<Tensor> {
         let shape = broadcast_shapes("logaddexp", self.shape(), other.shape())?;
         let a = self.broadcast_to(&shape)?;
@@ -89,7 +89,7 @@ impl Tensor {
         Tensor::stack(&[a, b], 0)?.logsumexp(0, false)
     }
 
-    /// `log2(2^self + 2^other)` (`torch.logaddexp2`).
+    /// `log2(2^self + 2^other)`.
     pub fn logaddexp2(&self, other: &Tensor) -> Result<Tensor> {
         let ln2 = std::f64::consts::LN_2;
         self.mul_scalar(ln2)?
@@ -97,12 +97,12 @@ impl Tensor {
             .mul_scalar(1.0 / ln2)
     }
 
-    /// `self ** exponent` computed in `f64` (`torch.float_power`).
+    /// `self ** exponent` computed in `f64`.
     pub fn float_power(&self, exponent: &Tensor) -> Result<Tensor> {
         self.to_dtype(DType::F64)?.pow(&exponent.to_dtype(DType::F64)?)
     }
 
-    /// `self * 2 ** other` (`torch.ldexp`).
+    /// `self * 2 ** other`.
     pub fn ldexp(&self, other: &Tensor) -> Result<Tensor> {
         let x = if matches!(self.dtype(), DType::F16 | DType::BF16 | DType::F32 | DType::F64) {
             self.clone()
@@ -113,7 +113,7 @@ impl Tensor {
     }
 
     /// Decomposes into a mantissa in `[0.5, 1)` and an integer exponent with `self = mantissa * 2 ** exponent`
-    /// (`torch.frexp`). The mantissa is differentiable.
+    /// The mantissa is differentiable.
     pub fn frexp(&self) -> Result<(Tensor, Tensor)> {
         let vals = self.to_vec::<f64>()?;
         let exps: Vec<i32> = vals.iter().map(|&v| libm::frexp(v).1).collect();
@@ -127,14 +127,14 @@ impl Tensor {
         Ok((x.mul(&scale.to_dtype(x.dtype())?)?, e))
     }
 
-    /// Step function: `0` for negative, `values` at zero, `1` for positive (`torch.heaviside`).
+    /// Step function: `0` for negative, `values` at zero, `1` for positive.
     pub fn heaviside(&self, values: &Tensor) -> Result<Tensor> {
         let pos = self.gt(&self.zeros_like()?)?.to_dtype(self.dtype())?;
         let at_zero = self.eq_tensor(&self.zeros_like()?)?;
         Tensor::where_cond(&at_zero, &values.to_dtype(self.dtype())?.broadcast_to(self.shape())?, &pos)
     }
 
-    /// Whether the sign bit is set, so `-0.0` counts (`torch.signbit`).
+    /// Whether the sign bit is set, so `-0.0` counts.
     pub fn signbit(&self) -> Result<Tensor> {
         let v: Vec<bool> = self.to_vec::<f64>()?.iter().map(|x| x.is_sign_negative()).collect();
         Tensor::from_slice_on(&v, self.shape(), &self.device())
@@ -148,26 +148,26 @@ impl Tensor {
         self.mul_scalar(180.0 / std::f64::consts::PI)
     }
 
-    /// Elementwise maximum that ignores NaN when the other operand is a number (`torch.fmax`).
+    /// Elementwise maximum that ignores NaN when the other operand is a number.
     pub fn fmax(&self, other: &Tensor) -> Result<Tensor> {
         let m = self.maximum(other)?;
         let m = Tensor::where_cond(&self.isnan()?, other, &m)?;
         Tensor::where_cond(&other.isnan()?, self, &m)
     }
 
-    /// Elementwise minimum that ignores NaN when the other operand is a number (`torch.fmin`).
+    /// Elementwise minimum that ignores NaN when the other operand is a number.
     pub fn fmin(&self, other: &Tensor) -> Result<Tensor> {
         let m = self.minimum(other)?;
         let m = Tensor::where_cond(&self.isnan()?, other, &m)?;
         Tensor::where_cond(&other.isnan()?, self, &m)
     }
 
-    /// `floor(self / other)` (`torch.floor_divide`).
+    /// `floor(self / other)`.
     pub fn floor_divide(&self, other: &Tensor) -> Result<Tensor> {
         self.division_family(other, crate::ops::DivKind::FloorDivide)
     }
 
-    /// Alias of [`div`](Self::div) (`torch.true_divide`).
+    /// Alias of [`div`](Self::div).
     pub fn true_divide(&self, other: &Tensor) -> Result<Tensor> {
         self.div(other)
     }
@@ -180,7 +180,7 @@ impl Tensor {
         self.clamp(f64::NEG_INFINITY, max)
     }
 
-    /// `|self - other| <= atol + rtol * |other|` (`torch.isclose`).
+    /// `|self - other| <= atol + rtol * |other|`.
     pub fn isclose(&self, other: &Tensor, rtol: f64, atol: f64, equal_nan: bool) -> Result<Tensor> {
         let tol = other.abs()?.mul_scalar(rtol)?.add_scalar(atol)?;
         let close = self.sub(other)?.abs()?.le(&tol)?;
@@ -192,7 +192,7 @@ impl Tensor {
         Ok(out)
     }
 
-    /// Whether both tensors have the same shape and values (`torch.equal`).
+    /// Whether both tensors have the same shape and values.
     pub fn equal(&self, other: &Tensor) -> Result<bool> {
         if self.shape() != other.shape() {
             return Ok(false);
@@ -200,7 +200,7 @@ impl Tensor {
         self.eq_tensor(other)?.all()?.item::<bool>()
     }
 
-    /// Next representable float after `self` towards `other` (`torch.nextafter`; `f32` and `f64`).
+    /// Next representable float after `self` towards `other` (`nextafter`; `f32` and `f64`).
     pub fn nextafter(&self, other: &Tensor) -> Result<Tensor> {
         let dt = self.dtype();
         if !matches!(dt, DType::F32 | DType::F64) {
@@ -242,12 +242,12 @@ impl Tensor {
         Tensor::from_slice_on(&out, &shape, &self.device())?.to_dtype(dt)
     }
 
-    /// Greatest common divisor of integer tensors (`torch.gcd`).
+    /// Greatest common divisor of integer tensors.
     pub fn gcd(&self, other: &Tensor) -> Result<Tensor> {
         int_binary("gcd", self, other, gcd_i64)
     }
 
-    /// Least common multiple of integer tensors (`torch.lcm`).
+    /// Least common multiple of integer tensors.
     pub fn lcm(&self, other: &Tensor) -> Result<Tensor> {
         int_binary("lcm", self, other, |a, b| {
             let g = gcd_i64(a, b);
@@ -255,14 +255,14 @@ impl Tensor {
         })
     }
 
-    /// `self << other` on integer tensors (`torch.bitwise_left_shift`).
+    /// `self << other` on integer tensors.
     pub fn bitwise_left_shift(&self, other: &Tensor) -> Result<Tensor> {
         int_binary("bitwise_left_shift", self, other, |a, b| {
             if (0..64).contains(&b) { a.wrapping_shl(b as u32) } else { 0 }
         })
     }
 
-    /// Arithmetic `self >> other` on integer tensors (`torch.bitwise_right_shift`).
+    /// Arithmetic `self >> other` on integer tensors.
     pub fn bitwise_right_shift(&self, other: &Tensor) -> Result<Tensor> {
         int_binary("bitwise_right_shift", self, other, |a, b| {
             if (0..64).contains(&b) { a >> b } else if a < 0 { -1 } else { 0 }
@@ -273,12 +273,12 @@ impl Tensor {
     // Reductions
     // ------------------------------------------------------------------------------------------------------
 
-    /// Maximum over several axes at once (`torch.amax`).
+    /// Maximum over several axes at once.
     pub fn amax(&self, axes: &[isize], keepdim: bool) -> Result<Tensor> {
         self.extreme_over(axes, keepdim, true)
     }
 
-    /// Minimum over several axes at once (`torch.amin`).
+    /// Minimum over several axes at once.
     pub fn amin(&self, axes: &[isize], keepdim: bool) -> Result<Tensor> {
         self.extreme_over(axes, keepdim, false)
     }
@@ -304,7 +304,7 @@ impl Tensor {
         let out = kept.reshape(&out_shape)?;
         let (inp, full_shape) = (self.clone(), self.shape().to_vec());
         Ok(Tensor::from_op(out.storage().clone(), out.layout().clone(), "amax_amin", vec![self.clone()], move |g| {
-            // torch.amax / amin: the gradient is shared evenly among all tied extremal elements
+            // amax / amin: the gradient is shared evenly among all tied extremal elements
             let mask = inp.detach().eq_tensor(&kept.broadcast_to(&full_shape)?)?.to_dtype(g.dtype())?;
             let mut count = mask.clone();
             for &a in ax.iter().rev() {
@@ -314,23 +314,23 @@ impl Tensor {
         }))
     }
 
-    /// `(std, mean)` along `axis` (`torch.std_mean`).
+    /// `(std, mean)` along `axis`.
     pub fn std_mean(&self, axis: isize, unbiased: bool, keepdim: bool) -> Result<(Tensor, Tensor)> {
         Ok((self.std_axis(axis, unbiased, keepdim)?, self.mean_axis(axis, keepdim)?))
     }
 
-    /// `(var, mean)` along `axis` (`torch.var_mean`).
+    /// `(var, mean)` along `axis`.
     pub fn var_mean(&self, axis: isize, unbiased: bool, keepdim: bool) -> Result<(Tensor, Tensor)> {
         Ok((self.var_axis(axis, unbiased, keepdim)?, self.mean_axis(axis, keepdim)?))
     }
 
-    /// Product along `axis` treating NaN as one (`torch.nanprod`).
+    /// Product along `axis` treating NaN as one.
     pub fn nanprod(&self, axis: isize, keepdim: bool) -> Result<Tensor> {
         let clean = Tensor::where_cond(&self.isnan()?, &self.ones_like()?, self)?;
         clean.prod_axis(axis, keepdim)
     }
 
-    /// Cumulative trapezoid integral along `axis` with uniform spacing `dx` (`torch.cumulative_trapezoid`).
+    /// Cumulative trapezoid integral along `axis` with uniform spacing `dx`.
     pub fn cumulative_trapezoid(&self, axis: isize, dx: f64) -> Result<Tensor> {
         let ax = normalize_axis("cumulative_trapezoid", axis, self.ndim())?;
         let n = self.shape()[ax];
@@ -373,12 +373,12 @@ impl Tensor {
         self.transpose(a, b)
     }
 
-    /// Flattens to one dimension (`torch.ravel`).
+    /// Flattens to one dimension.
     pub fn ravel(&self) -> Result<Tensor> {
         self.reshape(&[self.numel()])
     }
 
-    /// Rotates by 90 degrees `k` times in the plane of `dims` (`torch.rot90`).
+    /// Rotates by 90 degrees `k` times in the plane of `dims`.
     pub fn rot90(&self, k: i64, dims: [isize; 2]) -> Result<Tensor> {
         let nd = self.ndim();
         let d0 = normalize_axis("rot90", dims[0], nd)?;
@@ -394,7 +394,7 @@ impl Tensor {
         }
     }
 
-    /// The elements at flat `index` positions, shaped like `index` (`torch.take`).
+    /// The elements at flat `index` positions, shaped like `index`.
     pub fn take(&self, index: &Tensor) -> Result<Tensor> {
         let n = self.numel() as i64;
         let flat = index.to_vec::<i64>()?;
@@ -409,7 +409,7 @@ impl Tensor {
         self.reshape(&[self.numel()])?.index_select(0, &idx)?.reshape(index.shape())
     }
 
-    /// Writes (or accumulates) `source` at flat `index` positions, returning the new tensor (`torch.Tensor.put`).
+    /// Writes (or accumulates) `source` at flat `index` positions, returning the new tensor.
     pub fn put(&self, index: &Tensor, source: &Tensor, accumulate: bool) -> Result<Tensor> {
         let n = self.numel() as i64;
         let rows: Vec<i64> = index
@@ -426,7 +426,7 @@ impl Tensor {
     }
 
     /// `gather` along `axis` where `indices` and `self` broadcast against each other in the other dimensions
-    /// (`torch.take_along_dim`).
+    /// 
     pub fn take_along_dim(&self, indices: &Tensor, axis: isize) -> Result<Tensor> {
         let nd = self.ndim();
         if indices.ndim() != nd {
@@ -447,7 +447,7 @@ impl Tensor {
     }
 
     /// Advanced-indexing write: `out[indices[0], indices[1], ...] = values` (or `+=` with `accumulate`), the
-    /// functional form of `torch.index_put`. `indices` index the leading dimensions; `values` broadcasts to
+    /// functional form of `index_put`. `indices` index the leading dimensions; `values` broadcasts to
     /// `[broadcast(indices)..., remaining dims...]`.
     pub fn index_put(&self, indices: &[Tensor], values: &Tensor, accumulate: bool) -> Result<Tensor> {
         let k = indices.len();
@@ -485,7 +485,7 @@ impl Tensor {
         put_rows(&base, &lin, &vals, accumulate)?.reshape(self.shape())
     }
 
-    /// Copies the slices of `source` into positions `index` along `axis` (`torch.index_copy`).
+    /// Copies the slices of `source` into positions `index` along `axis`.
     pub fn index_copy(&self, axis: isize, index: &Tensor, source: &Tensor) -> Result<Tensor> {
         let ax = normalize_axis("index_copy", axis, self.ndim())?;
         let rows = index.to_vec::<i64>()?;
@@ -506,13 +506,13 @@ impl Tensor {
             .transpose(0, ax as isize)
     }
 
-    /// Embeds `src` into a copy of `self` at position `index` of dimension `dim` (`torch.select_scatter`).
+    /// Embeds `src` into a copy of `self` at position `index` of dimension `dim`.
     pub fn select_scatter(&self, src: &Tensor, dim: isize, index: usize) -> Result<Tensor> {
         let idx = Tensor::from_slice_on(&[index as i64], &[1], &self.device())?;
         self.index_copy(dim, &idx, &src.unsqueeze(dim)?)
     }
 
-    /// Embeds `src` into the slice `[start, end)` with `step` of dimension `dim` (`torch.slice_scatter`).
+    /// Embeds `src` into the slice `[start, end)` with `step` of dimension `dim`.
     pub fn slice_scatter(&self, src: &Tensor, dim: isize, start: usize, end: usize, step: usize) -> Result<Tensor> {
         if step == 0 {
             return Err(Error::Msg("slice_scatter: step must be positive".into()));
@@ -525,7 +525,7 @@ impl Tensor {
         self.index_copy(dim, &idx, src)
     }
 
-    /// Embeds `src` into the diagonal of `self` (`torch.diagonal_scatter`); `src` has the diagonal as its last dim.
+    /// Embeds `src` into the diagonal of `self`; `src` has the diagonal as its last dim.
     pub fn diagonal_scatter(&self, src: &Tensor, offset: isize, dim1: isize, dim2: isize) -> Result<Tensor> {
         let nd = self.ndim();
         let (d1, d2) = (
@@ -563,7 +563,7 @@ impl Tensor {
         out.permute(&inv)
     }
 
-    /// Scatter with a reduction (`torch.scatter_reduce`): `"sum"`, `"mean"`, `"prod"`, `"amax"` or `"amin"`.
+    /// Scatter with a reduction: `"sum"`, `"mean"`, `"prod"`, `"amax"` or `"amin"`.
     /// `index` and `src` must have the same shape. `"sum"` and `"mean"` are differentiable; the others are
     /// forward-only.
     pub fn scatter_reduce(
@@ -745,7 +745,7 @@ impl Tensor {
     // Searching and sets
     // ------------------------------------------------------------------------------------------------------
 
-    /// Coordinates of the non-zero elements, `[count, ndim]` (`torch.nonzero`).
+    /// Coordinates of the non-zero elements, `[count, ndim]`.
     pub fn nonzero(&self) -> Result<Tensor> {
         let vals = self.to_vec::<f64>()?;
         let shape = self.shape();
@@ -763,12 +763,12 @@ impl Tensor {
         Tensor::from_slice_on(&out, &[count, shape.len()], &self.device())
     }
 
-    /// Alias of [`nonzero`](Self::nonzero) (`torch.argwhere`).
+    /// Alias of [`nonzero`](Self::nonzero).
     pub fn argwhere(&self) -> Result<Tensor> {
         self.nonzero()
     }
 
-    /// Sorted unique values of the flattened tensor (`torch.unique`).
+    /// Sorted unique values of the flattened tensor.
     pub fn unique(&self) -> Result<Tensor> {
         Ok(self.unique_with()?.0)
     }
@@ -799,7 +799,7 @@ impl Tensor {
         ))
     }
 
-    /// Collapses runs of equal values (`torch.unique_consecutive`); returns `(values, inverse, counts)`.
+    /// Collapses runs of equal values; returns `(values, inverse, counts)`.
     pub fn unique_consecutive(&self) -> Result<(Tensor, Tensor, Tensor)> {
         let vals = self.to_vec::<f64>()?;
         let mut uniq: Vec<f64> = Vec::new();
@@ -822,12 +822,12 @@ impl Tensor {
         ))
     }
 
-    /// Index of the bucket of every element given sorted `boundaries` (`torch.bucketize`).
+    /// Index of the bucket of every element given sorted `boundaries`.
     pub fn bucketize(&self, boundaries: &Tensor, right: bool) -> Result<Tensor> {
         Tensor::searchsorted(boundaries, self, right)
     }
 
-    /// `[2, N]` row / column indices of the lower triangle (`torch.tril_indices`).
+    /// `[2, N]` row / column indices of the lower triangle.
     pub fn tril_indices(rows: usize, cols: usize, offset: isize) -> Result<Tensor> {
         let mut r = Vec::new();
         let mut c = Vec::new();
@@ -844,7 +844,7 @@ impl Tensor {
         Tensor::from_vec(r, &[2, n])
     }
 
-    /// `[2, N]` row / column indices of the upper triangle (`torch.triu_indices`).
+    /// `[2, N]` row / column indices of the upper triangle.
     pub fn triu_indices(rows: usize, cols: usize, offset: isize) -> Result<Tensor> {
         let mut r = Vec::new();
         let mut c = Vec::new();
@@ -861,7 +861,7 @@ impl Tensor {
         Tensor::from_vec(r, &[2, n])
     }
 
-    /// All length-`r` combinations of the elements of a 1-D tensor, `[count, r]` (`torch.combinations`).
+    /// All length-`r` combinations of the elements of a 1-D tensor, `[count, r]`.
     pub fn combinations(&self, r: usize, with_replacement: bool) -> Result<Tensor> {
         if self.ndim() != 1 {
             return Err(Error::Msg("combinations: expects a 1-D tensor".into()));
@@ -892,7 +892,7 @@ impl Tensor {
         self.index_select(0, &it)?.reshape(&[count, r])
     }
 
-    /// `[steps]` values `base ** linspace(start, end)` (`torch.logspace`).
+    /// `[steps]` values `base ** linspace(start, end)`.
     pub fn logspace(start: f64, end: f64, steps: usize, base: f64, dtype: DType) -> Result<Tensor> {
         let exps = Tensor::linspace(start, end, steps, DType::F64)?;
         Tensor::full(&[steps], base, DType::F64, &crate::backend::Device::Cpu)?
@@ -904,7 +904,7 @@ impl Tensor {
     // Matrix products
     // ------------------------------------------------------------------------------------------------------
 
-    /// Matrix product of two 2-D tensors (`torch.mm`).
+    /// Matrix product of two 2-D tensors.
     pub fn mm(&self, other: &Tensor) -> Result<Tensor> {
         if self.ndim() != 2 || other.ndim() != 2 {
             return Err(Error::Msg("mm: both operands must be 2-D".into()));
@@ -912,7 +912,7 @@ impl Tensor {
         self.matmul(other)
     }
 
-    /// Batched matrix product of two 3-D tensors (`torch.bmm`).
+    /// Batched matrix product of two 3-D tensors.
     pub fn bmm(&self, other: &Tensor) -> Result<Tensor> {
         if self.ndim() != 3 || other.ndim() != 3 || self.shape()[0] != other.shape()[0] {
             return Err(Error::Msg("bmm: both operands must be 3-D with the same batch size".into()));
@@ -920,7 +920,7 @@ impl Tensor {
         self.matmul(other)
     }
 
-    /// Matrix-vector product (`torch.mv`).
+    /// Matrix-vector product.
     pub fn mv(&self, vec: &Tensor) -> Result<Tensor> {
         if self.ndim() != 2 || vec.ndim() != 1 {
             return Err(Error::Msg("mv: expects a matrix and a vector".into()));
@@ -928,7 +928,7 @@ impl Tensor {
         self.matmul(vec)
     }
 
-    /// Inner product over the last dimension (`torch.inner`).
+    /// Inner product over the last dimension.
     pub fn inner(&self, other: &Tensor) -> Result<Tensor> {
         if self.ndim() == 0 || other.ndim() == 0 {
             return self.mul(other);
@@ -944,7 +944,7 @@ impl Tensor {
         a.matmul(&b.t()?)?.reshape(&shape)
     }
 
-    /// Dot product of two 1-D tensors (`torch.vdot`; real inputs).
+    /// Dot product of two 1-D tensors (`vdot`; real inputs).
     pub fn vdot(&self, other: &Tensor) -> Result<Tensor> {
         if self.ndim() != 1 || other.ndim() != 1 {
             return Err(Error::Msg("vdot: expects 1-D tensors".into()));
@@ -952,27 +952,27 @@ impl Tensor {
         self.dot(other)
     }
 
-    /// `beta * self + alpha * (m1 @ m2)` (`torch.addmm`).
+    /// `beta * self + alpha * (m1 @ m2)`.
     pub fn addmm(&self, m1: &Tensor, m2: &Tensor, beta: f64, alpha: f64) -> Result<Tensor> {
         self.mul_scalar(beta)?.add(&m1.mm(m2)?.mul_scalar(alpha)?)
     }
 
-    /// `beta * self + alpha * (mat @ vec)` (`torch.addmv`).
+    /// `beta * self + alpha * (mat @ vec)`.
     pub fn addmv(&self, mat: &Tensor, vec: &Tensor, beta: f64, alpha: f64) -> Result<Tensor> {
         self.mul_scalar(beta)?.add(&mat.mv(vec)?.mul_scalar(alpha)?)
     }
 
-    /// `beta * self + alpha * outer(v1, v2)` (`torch.addr`).
+    /// `beta * self + alpha * outer(v1, v2)`.
     pub fn addr(&self, v1: &Tensor, v2: &Tensor, beta: f64, alpha: f64) -> Result<Tensor> {
         self.mul_scalar(beta)?.add(&v1.outer(v2)?.mul_scalar(alpha)?)
     }
 
-    /// `beta * self + alpha * bmm(b1, b2)` (`torch.baddbmm`).
+    /// `beta * self + alpha * bmm(b1, b2)`.
     pub fn baddbmm(&self, b1: &Tensor, b2: &Tensor, beta: f64, alpha: f64) -> Result<Tensor> {
         self.mul_scalar(beta)?.add(&b1.bmm(b2)?.mul_scalar(alpha)?)
     }
 
-    /// Rescales every sub-tensor along `dim` whose `p`-norm exceeds `maxnorm` (`torch.renorm`).
+    /// Rescales every sub-tensor along `dim` whose `p`-norm exceeds `maxnorm`.
     pub fn renorm(&self, p: f64, dim: isize, maxnorm: f64) -> Result<Tensor> {
         let d = normalize_axis("renorm", dim, self.ndim())?;
         let axes: Vec<isize> = (0..self.ndim()).filter(|&a| a != d).map(|a| a as isize).collect();
@@ -986,7 +986,7 @@ impl Tensor {
         self.mul(&factor)
     }
 
-    /// Condensed pairwise `p`-norm distances between the rows of a 2-D tensor (`torch.pdist`).
+    /// Condensed pairwise `p`-norm distances between the rows of a 2-D tensor.
     pub fn pdist(&self, p: f64) -> Result<Tensor> {
         if self.ndim() != 2 {
             return Err(Error::Msg("pdist: expects a 2-D tensor".into()));
@@ -1008,23 +1008,23 @@ impl Tensor {
         a.sub(&b)?.norm_p(p, &[1], false)
     }
 
-    /// `||self - other + eps||_p` over the last dimension (`torch.nn.functional.pairwise_distance`).
+    /// `||self - other + eps||_p` over the last dimension.
     pub fn pairwise_distance(&self, other: &Tensor, p: f64, eps: f64, keepdim: bool) -> Result<Tensor> {
         self.sub(other)?.add_scalar(eps)?.norm_p(p, &[-1], keepdim)
     }
 
-    /// `softmax(-self)` along `axis` (`torch.nn.functional.softmin`).
+    /// `softmax(-self)` along `axis`.
     pub fn softmin(&self, axis: isize) -> Result<Tensor> {
         self.neg()?.softmax(axis)
     }
 
-    /// `x - tanh(x)` (`torch.nn.functional.tanhshrink`).
+    /// `x - tanh(x)`.
     pub fn tanhshrink(&self) -> Result<Tensor> {
         self.sub(&self.tanh()?)
     }
 }
 
-/// Product of a chain of matrices with the cheapest parenthesization (`torch.linalg.multi_dot`).
+/// Product of a chain of matrices with the cheapest parenthesization.
 pub fn multi_dot(mats: &[Tensor]) -> Result<Tensor> {
     match mats.len() {
         0 => return Err(Error::Msg("multi_dot: expects at least one tensor".into())),
@@ -1090,7 +1090,7 @@ pub fn multi_dot(mats: &[Tensor]) -> Result<Tensor> {
     }
 }
 
-/// Alias of [`multi_dot`] (`torch.chain_matmul`).
+/// Alias of [`multi_dot`].
 pub fn chain_matmul(mats: &[Tensor]) -> Result<Tensor> {
     multi_dot(mats)
 }
@@ -1144,7 +1144,7 @@ mod tests {
         assert!(f(&[f64::NAN], &[1]).relu().unwrap().to_vec::<f64>().unwrap()[0].is_nan());
         close(&f(&[0.5, 1.5, 2.5, -0.5], &[4]).round().unwrap(), &[0.0, 2.0, 2.0, -0.0]);
         assert_eq!(f(&[f64::INFINITY], &[1]).hypot(&f(&[f64::NAN], &[1])).unwrap().to_vec::<f64>().unwrap(), vec![f64::INFINITY]);
-        // NaN propagates through max / min / amax and wins argmax, as in torch
+        // NaN propagates through max / min / amax and wins argmax
         let nn = f(&[1.0, f64::NAN, 3.0], &[3]);
         assert!(nn.max_axis(0, false).unwrap().to_vec::<f64>().unwrap()[0].is_nan());
         assert!(nn.min_axis(0, false).unwrap().to_vec::<f64>().unwrap()[0].is_nan());
@@ -1246,7 +1246,7 @@ mod tests {
         let idx = i(&[0, 0, 2], &[3]);
         let src = f(&[10.0, 20.0, 30.0], &[3]);
         close(&base.scatter_reduce(0, &idx, &src, "sum", true).unwrap(), &[31.0, 2.0, 33.0]);
-        close(&base.scatter_reduce(0, &idx, &src, "sum", false).unwrap(), &[30.0, 2.0, 30.0]); // untouched slots keep self, as in torch
+        close(&base.scatter_reduce(0, &idx, &src, "sum", false).unwrap(), &[30.0, 2.0, 30.0]); // untouched slots keep self
         close(&base.scatter_reduce(0, &idx, &src, "mean", false).unwrap(), &[15.0, 2.0, 30.0]);
         close(&base.scatter_reduce(0, &idx, &src, "mean", true).unwrap(), &[31.0 / 3.0, 2.0, 16.5]);
         close(&base.scatter_reduce(0, &idx, &src, "prod", true).unwrap(), &[200.0, 2.0, 90.0]);

@@ -349,7 +349,7 @@ pub fn roi_align(
             "roi_align: roi coordinates must not be NaN".into(),
         ));
     }
-    // Batch indices must name a real batch (torchvision errors; silently
+    // Batch indices must name a real batch (referencevision errors; silently
     // clamping would pool (and backprop) the wrong image).
     for r in 0..num_rois {
         let b = roi_vec[r * 5].round();

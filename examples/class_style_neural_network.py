@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Showcase of Class-Style Neural Network Architecture in Oxideon (`ox.nn.Module`).
+"""Showcase of Class-Style Neural Network Architecture in Oxideon (`ox.nn.Unit`).
 
 Demonstrates:
-1. Subclassing `ox.nn.Module` to build custom neural network architectures.
-2. Mixing native Rust layers (`Linear`, `Conv2d`, `Dropout`, etc.) and custom `Parameter`s.
+1. Subclassing `ox.nn.Unit` to build custom neural network architectures.
+2. Mixing native Rust layers (`Linear`, `Conv2d`, `Dropout`, etc.) and custom `Weight`s.
 3. Modular hierarchy: nested modules, Sequential, ModuleList, and ModuleDict.
-4. Clean PyTorch-style training loop: forward pass, loss computation, backward pass, optimizer step.
+4. Clean conventional training loop: forward pass, loss computation, backward pass, optimizer step.
 5. Model state dict serialization and weight restoration.
 6. Transfer learning utilities: layer freezing/unfreezing and forward hooks.
 """
@@ -15,8 +15,8 @@ import oxideon as ox
 import oxideon.nn as nn
 
 
-class ResidualBlock(nn.Module):
-    """A custom residual block subclassing `ox.nn.Module`."""
+class ResidualBlock(nn.Unit):
+    """A custom residual block subclassing `ox.nn.Unit`."""
     def __init__(self, channels):
         super().__init__()
         self.fc1 = nn.Linear(channels, channels)
@@ -29,25 +29,25 @@ class ResidualBlock(nn.Module):
         return (out + residual).relu()
 
 
-class VisionClassifier(nn.Module):
+class VisionClassifier(nn.Unit):
     """Deep Neural Network constructed via OOP inheritance and nested modules."""
     def __init__(self, in_features=16*16, hidden_dim=64, num_classes=4):
         super().__init__()
         # Input projection
-        self.stem = nn.Sequential(
+        self.stem = nn.Series(
             nn.Linear(in_features, hidden_dim),
             nn.ReLU(),
             nn.Dropout(p=0.1),
         )
 
         # Residual processing backbone using ModuleList
-        self.blocks = nn.ModuleList([
+        self.blocks = nn.UnitList([
             ResidualBlock(hidden_dim),
             ResidualBlock(hidden_dim),
         ])
 
         # Multi-task heads using ModuleDict
-        self.heads = nn.ModuleDict({
+        self.heads = nn.UnitDict({
             "classification": nn.Linear(hidden_dim, num_classes),
             "reconstruction": nn.Linear(hidden_dim, in_features),
         })
@@ -90,8 +90,8 @@ def main():
     x_np = np.random.randn(batch_size, 256).astype(np.float32)
     y_np = np.random.randint(0, 4, size=(batch_size,)).astype(np.int64)
 
-    x = ox.from_numpy(x_np)
-    target = ox.from_numpy(y_np)
+    x = ox.from_ndarray(x_np)
+    target = ox.from_ndarray(y_np)
 
     # 5. Training loop with Adam optimizer and CrossEntropyLoss
     criterion = nn.CrossEntropyLoss()

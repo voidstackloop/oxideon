@@ -59,6 +59,30 @@ def wave_batch(d, audio, idx, hop, meta=None):
     return (y, f0, d.frames[idx].astype(np.int64)) + ((cond,) if meta is not None else ())
 
 
+GAP_IDS = [3, 5, 6, 7, 8, 9, 10, 11, 12]  # <sp> and the punctuation tokens
+
+
+def utterance_style(d, meta):
+    """Per-clip speaking style `[n, 4]`, z-scored within each voice: rate (minus the mean log frames of the spoken phonemes),
+    pitch (mean normalised log-F0 of confidently voiced frames), energy (mean normalised log-mel) and pause share (frames in
+    word gaps and punctuation / all frames). Measured from the clip itself, so no labels are needed."""
+    s = np.zeros((d.n, 4))
+    for i in range(d.n):
+        a, e, lo, t = d.ph_off[i], d.ph_off[i + 1], d.mel_off[i], int(d.frames[i])
+        ids, dur = d.ids[a:e], d.dur[a:e].astype(np.float64)
+        spoken = ~np.isin(ids, [1, 2] + GAP_IDS) & (dur > 0)
+        mu, sd = meta["f0_stats"][str(int(d.voice[i]))]
+        v = d.conf[lo:lo + t] > 0.8
+        s[i, 0] = -np.log(dur[spoken]).mean() if spoken.any() else 0.0
+        s[i, 1] = ((np.log(np.maximum(d.f0[lo:lo + t][v], 1.0)) - mu) / sd).mean() if v.any() else 0.0
+        s[i, 2] = ((d.mel[lo:lo + t].astype(np.float32) - d.mean) / d.std).mean()
+        s[i, 3] = dur[np.isin(ids, GAP_IDS)].sum() / max(t, 1)
+    for vo in np.unique(d.voice):
+        m = d.voice == vo
+        s[m] = (s[m] - s[m].mean(0)) / np.maximum(s[m].std(0), 1e-6)
+    return np.clip(s, -4.0, 4.0).astype(np.float32)
+
+
 def spectral(sp, p, t, lens, hop_frames, dev):
     """(multi-resolution STFT loss, log-mel L1), frames past an utterance's end masked."""
     total = None
@@ -96,7 +120,7 @@ def take_crops(w, flat, size, dev):  # w [B, N], flat sample indices -> [crops, 
 def forward(tts, head, b, f0, lens, phase, true_cond=None, teacher=None):
     """Waveform and the TinyTTS outputs. With an acoustic stage (`prosody_layers`), utterances flagged in `teacher` are conditioned
     on `true_cond`, the rest on the model's own (detached, hardened) prosody prediction, as at inference."""
-    enc, log_dur = tts.encode(b["ph"], b["ws"], b["voice"], b["ph_mask"])
+    enc, log_dur = tts.encode(b["ph"], b["ws"], b["voice"], b["ph_mask"], b.get("style"))
     vpred = None
     if tts.variance:
         vpred = tts.predict_variance(enc)
@@ -114,7 +138,7 @@ def forward(tts, head, b, f0, lens, phase, true_cond=None, teacher=None):
 
 
 def _put_like(a, like):
-    t = ox.from_numpy(np.ascontiguousarray(a))
+    t = ox.from_ndarray(np.ascontiguousarray(a))
     return t if str(like.device) == "cpu" else t.to(like.device)
 
 
@@ -194,6 +218,8 @@ def main():
     ap.add_argument("--jitter", type=float, default=0.0, help="per-cycle relative period deviation of the head's voice source (e.g. 0.01)")
     ap.add_argument("--shimmer", type=float, default=0.0, help="per-cycle relative amplitude deviation of the head's voice source (e.g. 0.04)")
     ap.add_argument("--keep-evals", action="store_true", help="also keep every evaluation's checkpoint as tts_e2e_s<step>.oxd / head_s<step>.oxd")
+    ap.add_argument("--style", action="store_true", help="condition on each clip's measured style (z-scored rate, pitch, energy, "
+                    "pause share; zero-initialised, so a warm start is unchanged at step 0)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--voiced-vowels", action="store_true", help="tiny-voca: vowel frames are voiced by definition (voicing target "
                     "and condition 1), so the model never learns to whisper a vowel the pitch tracker missed")
@@ -226,16 +252,20 @@ def main():
     if a.scratch:
         enc_l, dec_l, post_l = (int(v) for v in a.scratch.split(","))
         tts = ox.models.TinyTTS(meta["n_phones"], n_mels=meta["n_mels"], n_flags=meta.get("n_flags", 2), n_aux=2, conv_kernel=7,
-                                enc_layers=enc_l, dec_layers=dec_l, prosody_layers=post_l)
+                                enc_layers=enc_l, dec_layers=dec_l, prosody_layers=post_l, style_dim=4 if a.style else 0)
         if a.tts:  # resume a run that started from scratch (same layout)
-            tts.load_file(a.tts)
+            tts.load_file(a.tts, strict=not a.style)
         if dev != "cpu":
             tts.to(device=dev)
         a.prosody_layers = post_l
     else:
         tts, _ = load(a.data, a.tts, dev, prosody_layers=a.prosody_layers)
+    if a.style and not a.scratch:
+        raise SystemExit("--style needs --scratch (the tiny-voca layout)")
+    st_tr, st_va = (utterance_style(d, meta) if a.style else None for d in (train, val))
+    with_style = lambda bb, idx, st: (bb.__setitem__("style", put(st[list(idx)], dev)), bb)[1] if st is not None else bb
     tts.train()
-    ox.manual_seed(a.seed)
+    ox.seed_everything(a.seed)
     head = ox.models.SourceFilterHead(dim=tts.dim, sample_rate=sr, hop=hop)
     head.jitter, head.shimmer = a.jitter, a.shimmer
     sp = Spectra(dev, sr, meta["n_mels"])
@@ -248,6 +278,7 @@ def main():
         head.to(device=dev)
         disc.to(device=dev)
     new = list(tts.post.parameters()) + [tts.energy_w, tts.energy_b, tts.pros_w, tts.pros_b] if tts.prosody_layers else []
+    new += [tts.style_w] if a.style else []
     old = [p for p in tts.parameters() if all(p is not q for q in new)]
     opt = ox.optim.AdamW([{"params": old, "lr": a.lr * a.tts_lr_scale}, {"params": list(head.parameters()) + new, "lr": a.lr}],
                          lr=a.lr, betas=(0.8, 0.99), weight_decay=0.01)
@@ -272,7 +303,7 @@ def main():
             for g in od.param_groups:
                 g["lr"] = a.lr * sched
             tick("(between steps)")
-            b = train.collate(idx, dev)
+            b = with_style(train.collate(idx, dev), idx, st_tr)
             Y, F0, lens, TC = wave_batch(train, au_tr, idx, hop, meta)
             y = put(Y, dev)
             tick("data")
@@ -325,7 +356,7 @@ def main():
                 w2 = wave.detach().requires_grad_(True)
                 la = lfm = 0.0
                 for (c0, c1), ci in zip(chunks, cid):
-                    with ox.no_grad():
+                    with ox.gradients_off():
                         real = disc(take_crops(y, ci, size, dev))
                     adv, fm = gan_terms(disc, real, disc(take_crops(w2, ci, size, dev)))
                     wgt = (c1 - c0) / ncrop
@@ -378,14 +409,14 @@ def main():
             if step % a.eval_every == 0:
                 tts.eval()
                 vm = []
-                with ox.no_grad():
+                with ox.gradients_off():
                     for vi in vidx:
-                        vb = val.collate(vi, dev)
+                        vb = with_style(val.collate(vi, dev), vi, st_va)
                         VY, VF, vl = wave_batch(val, au_va, vi, hop)
                         w = forward(tts, head, vb, VF, vl, np.zeros(len(vi)))[0]  # own prosody (as at inference)
                         vm.append(float(spectral(sp, w, put(VY, dev), vl, hop, dev)[1].item()))
                     for k, vi in enumerate((vidx[0][0], vidx[-1][0])):
-                        vb = val.collate([vi], dev)
+                        vb = with_style(val.collate([vi], dev), [vi], st_va)
                         t = int(val.frames[vi])
                         aux_v = forward(tts, head, vb, np.full((1, t), 120.0), np.array([t]), np.zeros(1))[2]
                         wv = forward(tts, head, vb, predicted_f0(aux_v, val.voice[vi], meta, t)[None], np.array([t]), np.zeros(1))[0]

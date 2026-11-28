@@ -30,7 +30,7 @@ fn check_positive_scale(op: &'static str, scale: &Tensor) -> Result<()> {
 impl Normal {
     /// Builds `N(loc, scale)`; `scale` must be finite and positive everywhere
     /// (a zero/negative scale would silently yield NaN log-densities).
-    /// `loc`/`scale` broadcast like torch (only genuinely incompatible shapes
+    /// `loc`/`scale` broadcast (only genuinely incompatible shapes
     /// fail here). Fields stay `pub`, so mutating `scale` afterwards bypasses
     /// this check.
     pub fn new(loc: Tensor, scale: Tensor) -> Result<Self> {
@@ -49,7 +49,7 @@ impl Normal {
     }
 
     /// Draws a sample (identical to [`Normal::rsample`]: the Normal is fully
-    /// reparameterized, so no detach is needed — same as torch).
+    /// reparameterized, so no detach is needed —).
     pub fn sample(&self) -> Result<Tensor> {
         self.rsample()
     }
@@ -63,7 +63,7 @@ impl Normal {
     }
 
     /// Elementwise differential entropy $\mathcal{H}(\mathcal{N}(\mu, \sigma^2)) = \frac{1}{2}\ln(2\pi e) + \ln \sigma$,
-    /// broadcast to the `loc`/`scale` union batch shape like torch.
+    /// broadcast to the `loc`/`scale` union batch shape.
     pub fn entropy(&self) -> Result<Tensor> {
         let term = self.scale.ln()?.add_scalar(0.5 * (TAU * E).ln())?;
         term.add(&self.loc.zeros_like()?.to_dtype(self.scale.dtype())?)
@@ -100,7 +100,7 @@ impl Categorical {
     }
 
     /// Draws discrete category indices (`I64`) along the last axis: a scalar for
-    /// 1D logits, one index per row otherwise (torch `sample` shapes).
+    /// 1D logits, one index per row otherwise (the reference library `sample` shapes).
     pub fn sample(&self) -> Result<Tensor> {
         let p = self.probs()?;
         let s = p.multinomial(1, true)?;
@@ -113,7 +113,7 @@ impl Categorical {
     }
 
     /// Evaluates $\log P(X = \text{indices})$ for `indices` (`I64`), with the
-    /// output reshaped back to the indices shape (torch broadcasts batch shapes;
+    /// output reshaped back to the indices shape (the reference library broadcasts batch shapes;
     /// mixed-rank batch/index pairs that `gather` cannot express stay an error).
     pub fn log_prob(&self, indices: &Tensor) -> Result<Tensor> {
         let lp = self.log_probs()?;
@@ -187,7 +187,7 @@ pub struct Laplace {
 
 impl Laplace {
     /// Builds `Laplace(loc, scale)`; `scale` must be finite and positive
-    /// everywhere. `loc`/`scale` broadcast like torch (only genuinely
+    /// everywhere. `loc`/`scale` broadcast (only genuinely
     /// incompatible shapes fail here). Fields stay `pub`, so mutating `scale`
     /// afterwards bypasses this check.
     pub fn new(loc: Tensor, scale: Tensor) -> Result<Self> {
@@ -225,7 +225,7 @@ impl Laplace {
     }
 
     /// Elementwise differential entropy $\mathcal{H}(\operatorname{Laplace}(\mu, b)) = 1 + \ln(2 b)$,
-    /// broadcast to the `loc`/`scale` union batch shape like torch.
+    /// broadcast to the `loc`/`scale` union batch shape.
     pub fn entropy(&self) -> Result<Tensor> {
         let _ = PI;
         let term = self.scale.mul_scalar(2.0)?.ln()?.add_scalar(1.0)?;
@@ -246,10 +246,10 @@ mod tests {
         t.to_vec::<f64>().unwrap()[0]
     }
 
-    /// Closed-form values cross-checked against `torch.distributions`: N(0,1)
+    /// Closed-form values cross-checked against `distributions`: N(0,1)
     /// log_prob(0) = -ln(2pi)/2, entropy = ln(2pi*e)/2, KL(N(1,4)||N(0,1)).
     #[test]
-    fn normal_values_match_torch() {
+    fn normal_values_match_reference() {
         let d = Normal::new(t(&[0.0], &[1]), t(&[1.0], &[1])).unwrap();
         assert!((item(&d.log_prob(&t(&[0.0], &[1])).unwrap()) - -0.9189385332).abs() < 1e-9);
         assert!((item(&d.entropy().unwrap()) - 1.4189385332).abs() < 1e-9);
@@ -259,28 +259,28 @@ mod tests {
         assert!(item(&p.kl_divergence(&p).unwrap()).abs() < 1e-12);
     }
 
-    /// Laplace(0,1): log_prob(0) = -ln 2, entropy = 1 + ln 2 (torch-verified).
+    /// Laplace(0,1): log_prob(0) = -ln 2, entropy = 1 + ln 2 (reference-verified).
     #[test]
-    fn laplace_values_match_torch() {
+    fn laplace_values_match_reference() {
         let d = Laplace::new(t(&[0.0], &[1]), t(&[1.0], &[1])).unwrap();
         assert!((item(&d.log_prob(&t(&[0.0], &[1])).unwrap()) - -LN_2).abs() < 1e-9);
         assert!((item(&d.entropy().unwrap()) - (1.0 + LN_2)).abs() < 1e-9);
     }
 
-    /// Uniform-binary entropy = ln 2; log_prob(2) of logits [1,2,3] (torch-verified).
+    /// Uniform-binary entropy = ln 2; log_prob(2) of logits [1,2,3] (reference-verified).
     #[test]
-    fn categorical_values_match_torch() {
+    fn categorical_values_match_reference() {
         let c = Categorical::from_logits(t(&[0.0, 0.0], &[2]));
         assert!((item(&c.entropy().unwrap()) - LN_2).abs() < 1e-9);
         let c3 = Categorical::from_logits(t(&[1.0, 2.0, 3.0], &[3]));
         let idx = Tensor::from_slice(&[2i64], &[1]).unwrap();
-        // f64 truth 3 - ln(e + e^2 + e^3) (torch float32 prints -0.40760588…).
+        // f64 truth 3 - ln(e + e^2 + e^3) (the reference library float32 prints -0.40760588…).
         assert!((item(&c3.log_prob(&idx).unwrap()) - -0.4076059644).abs() < 1e-9);
     }
 
-    /// Like torch, 1D logits sample a scalar and batched logits sample per-row.
+    /// Like the reference library, 1D logits sample a scalar and batched logits sample per-row.
     #[test]
-    fn categorical_sample_shape_matches_torch() {
+    fn categorical_sample_shape_matches_reference() {
         let c1 = Categorical::from_logits(t(&[1.0, 2.0], &[2]));
         assert_eq!(c1.sample().unwrap().shape(), &[] as &[usize]);
         let c2 = Categorical::from_logits(t(&[1.0, 2.0, 3.0, 4.0], &[2, 2]));
@@ -291,12 +291,12 @@ mod tests {
         }
     }
 
-    /// Torch broadcasts loc/scale (the struct doc already promised
+    /// the reference library broadcasts loc/scale (the struct doc already promised
     /// "broadcastable" tensors, but `new` rejected mismatched shapes):
     /// loc [3] + scalar scale acts with batch shape [3] everywhere, while
     /// genuinely incompatible shapes still fail fast at construction.
     #[test]
-    fn normal_broadcasts_loc_and_scale_like_torch() {
+    fn normal_broadcasts_loc_and_scale_like_reference() {
         let d = Normal::new(t(&[0.0, 1.0, 2.0], &[3]), t(&[2.0], &[])).unwrap();
         assert_eq!(d.entropy().unwrap().shape(), &[3]);
         assert_eq!(
@@ -314,7 +314,7 @@ mod tests {
 
     /// Same broadcast contract for Laplace (entry shape [3] + scalar scale).
     #[test]
-    fn laplace_broadcasts_loc_and_scale_like_torch() {
+    fn laplace_broadcasts_loc_and_scale_like_reference() {
         let d = Laplace::new(t(&[0.0, 1.0, 2.0], &[3]), t(&[2.0], &[])).unwrap();
         assert_eq!(d.entropy().unwrap().shape(), &[3]);
         assert_eq!(

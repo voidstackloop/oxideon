@@ -194,6 +194,39 @@ def child(start):
     log.write("FINISHED\n")
 
 
+def windows_memory_cap(popen, limit_bytes):
+    """Puts the child in a Windows Job Object with a per-process memory limit (the RLIMIT_AS equivalent); an
+    allocation past the limit fails in the child instead of exhausting the machine."""
+    import ctypes
+    from ctypes import wintypes
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                                                         "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class BASIC(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+    class EXTENDED(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", BASIC), ("IoInfo", IO_COUNTERS), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    job = k32.CreateJobObjectW(None, None)
+    info = EXTENDED()
+    info.BasicLimitInformation.LimitFlags = 0x100 | 0x2000  # PROCESS_MEMORY | KILL_ON_JOB_CLOSE
+    info.ProcessMemoryLimit = limit_bytes
+    ok = k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))  # 9 = ExtendedLimitInformation
+    ok = ok and k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(popen._handle)))
+    if not ok:
+        raise OSError(ctypes.get_last_error(), "could not apply the Windows memory cap")
+    return job  # keep the handle alive while the child runs
+
+
 def parent(only):
     OUT.mkdir(exist_ok=True, parents=True)
     for f in ("progress.log", "results.jsonl"):
@@ -209,6 +242,7 @@ def parent(only):
     script = os.path.abspath(__file__)  # the child runs in scratch, so this must be absolute
     while start < total:
         p = subprocess.Popen([py, script, "child", str(start)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=scratch)
+        job = windows_memory_cap(p, int(float(os.environ.get("FUZZ_MEM_GB", "4")) * 2**30)) if os.name == "nt" else None
         last_size, last_t = -1, time.time()
         killed_for_stall = False
         while p.poll() is None:
@@ -252,5 +286,7 @@ def parent(only):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "child":
         child(int(sys.argv[2]))
+    elif len(sys.argv) > 1 and sys.argv[1] == "run":
+        parent(sys.argv[2] if len(sys.argv) > 2 else "")
     else:
-        parent(sys.argv[1] if len(sys.argv) > 1 else "")
+        sys.exit(__doc__)

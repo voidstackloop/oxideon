@@ -84,7 +84,7 @@ impl Rng {
     }
 }
 
-/// Standalone pseudo-random number generator (`torch.Generator`).
+/// Standalone pseudo-random number generator.
 /// Manages independent PRNG streams per thread, task, device, or request.
 #[derive(Clone, Debug)]
 pub struct Generator {
@@ -212,7 +212,7 @@ thread_local! {
     });
 }
 
-/// Re-seeds the thread-local global generator (`ox.manual_seed(seed)` / `torch.manual_seed(seed)`).
+/// Re-seeds the thread-local global generator (`ox.manual_seed(seed)` / `manual_seed(seed)`).
 pub fn manual_seed(seed: u64) {
     GLOBAL_RNG.with(|r| {
         let mut cell = r.borrow_mut();
@@ -221,19 +221,19 @@ pub fn manual_seed(seed: u64) {
     });
 }
 
-/// Returns the initial seed set on the global generator (`torch.initial_seed()`).
+/// Returns the initial seed set on the global generator.
 pub fn initial_seed() -> u64 {
     GLOBAL_RNG.with(|r| r.borrow().initial_seed)
 }
 
-/// Re-seeds the global generator with fresh system entropy and returns the chosen seed (`torch.seed()`).
+/// Re-seeds the global generator with fresh system entropy and returns the chosen seed.
 pub fn seed() -> u64 {
     let s = entropy_seed();
     manual_seed(s);
     s
 }
 
-/// Returns the serialized state bytes of the global thread-local generator (`torch.get_rng_state()`).
+/// Returns the serialized state bytes of the global thread-local generator.
 pub fn get_rng_state() -> Vec<u8> {
     GLOBAL_RNG.with(|r| {
         let cell = r.borrow();
@@ -244,7 +244,7 @@ pub fn get_rng_state() -> Vec<u8> {
     })
 }
 
-/// Sets the serialized state bytes of the global thread-local generator (`torch.set_rng_state(state)`).
+/// Sets the serialized state bytes of the global thread-local generator.
 pub fn set_rng_state(state: &[u8]) -> Result<()> {
     if state.len() != 16 {
         return Err(Error::Msg(format!(
@@ -263,7 +263,7 @@ pub fn set_rng_state(state: &[u8]) -> Result<()> {
 }
 
 /// Restores the saved global RNG state on drop, so [`fork_rng`] restores it even
-/// when the closure panics (like `torch.random.fork_rng`).
+/// when the closure panics.
 struct ForkRestoreGuard {
     state: Vec<u8>,
 }
@@ -274,7 +274,7 @@ impl Drop for ForkRestoreGuard {
     }
 }
 
-/// Executes a closure with an isolated RNG state, restoring the pre-execution RNG state upon exit (`torch.random.fork_rng`).
+/// Executes a closure with an isolated RNG state, restoring the pre-execution RNG state upon exit.
 pub fn fork_rng<R>(f: impl FnOnce() -> R) -> R {
     let _guard = ForkRestoreGuard {
         state: get_rng_state(),

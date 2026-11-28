@@ -9,7 +9,7 @@ fn big_values_round_trip_through_ops_and_files() {
     let a = Tensor::from_slice(&[BIG, 1, u64::MAX], &[3]).unwrap();
     assert_eq!(a.dtype(), DType::U64);
     let b = Tensor::from_slice(&[1u64, 2, 1], &[3]).unwrap();
-    // wrapping arithmetic like torch / numpy
+    // wrapping arithmetic like numpy
     assert_eq!(a.add(&b).unwrap().to_vec::<u64>().unwrap(), vec![BIG + 1, 3, 0]);
     assert_eq!(a.sub(&b).unwrap().to_vec::<u64>().unwrap(), vec![BIG - 1, u64::MAX, u64::MAX - 1]);
     assert_eq!(a.maximum(&b).unwrap().to_vec::<u64>().unwrap(), vec![BIG, 2, u64::MAX]);

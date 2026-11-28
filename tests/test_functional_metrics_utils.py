@@ -245,7 +245,7 @@ def test_utils_model_summary():
     summary = utils.model_summary(model)
     assert "Layer (type)" in summary
     assert "conv (Conv2d)" in summary
-    assert "head (Sequential)" in summary
+    assert "head (Series)" in summary
     assert "Total params:" in summary
     assert "Trainable params:" in summary
     assert "Estimated Model Size:" in summary

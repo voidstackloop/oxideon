@@ -16,7 +16,7 @@ import time
 import numpy as np
 
 import oxideon as ox
-from oxideon import Tensor, from_numpy
+from oxideon import NdArray, from_ndarray
 from oxideon.protein import (
     amino_acid_to_onehot,
     compute_contact_map,
@@ -35,7 +35,7 @@ def banner(title: str) -> None:
 
 
 def main():
-    ox.manual_seed(42)
+    ox.seed_everything(42)
     np.random.seed(42)
 
     banner("Oxideon Geometric Deep Learning, Equivariant GNNs & Graph Matching")
@@ -53,7 +53,7 @@ def main():
     num_residues = len(seq)
     t = np.linspace(0, 4.0 * np.pi, num_residues)
     coords_np = np.stack([np.cos(t) * 5.0, np.sin(t) * 5.0, np.linspace(0, 15.0, num_residues)], axis=1).astype(np.float32)
-    ca_coords = from_numpy(coords_np)
+    ca_coords = from_ndarray(coords_np)
 
     contact_threshold = 8.0  # Angstroms
     contact_map = compute_contact_map(ca_coords, threshold_angstrom=contact_threshold)
@@ -77,7 +77,7 @@ def main():
     shift = np.array([12.0, -5.0, 7.5], dtype=np.float32)
 
     rotated_np = (coords_np @ rot_matrix.T) + shift + np.random.randn(*coords_np.shape).astype(np.float32) * 0.05
-    rotated_coords = from_numpy(rotated_np)
+    rotated_coords = from_ndarray(rotated_np)
 
     unaligned_rmsd = float(np.sqrt(np.mean(np.sum((coords_np - rotated_np) ** 2, axis=-1))))
     aligned_rmsd = kabsch_rmsd(ca_coords, rotated_coords)
@@ -112,8 +112,8 @@ def main():
     # -----------------------------------------------------------------------
     print("\n[Step 4] Entropic Gromov-Wasserstein Topological Graph Matching...")
     # Generate two graph distance cost matrices
-    cost1 = from_numpy(np.abs(coords_np[:8, None] - coords_np[None, :8]).sum(axis=-1))
-    cost2 = from_numpy(np.abs(rotated_np[:8, None] - rotated_np[None, :8]).sum(axis=-1))
+    cost1 = from_ndarray(np.abs(coords_np[:8, None] - coords_np[None, :8]).sum(axis=-1))
+    cost2 = from_ndarray(np.abs(rotated_np[:8, None] - rotated_np[None, :8]).sum(axis=-1))
 
     t0 = time.perf_counter()
     gw_dist, plan = gromov_wasserstein_distance(cost1, cost2, num_iters=20, epsilon=0.05)
@@ -137,7 +137,7 @@ def main():
 
     # Simulated targets for 4-class functional residue annotation
     targets_np = (np.arange(num_residues) % 4).astype(np.int64)
-    targets = from_numpy(targets_np)
+    targets = from_ndarray(targets_np)
 
     init_loss = 0.0
     final_loss = 0.0

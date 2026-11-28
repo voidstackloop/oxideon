@@ -414,7 +414,7 @@ impl Module for ConvNeXt {
 // 3. Bidirectional LSTM (`BiLSTM`) & Causal Temporal Convolutional Net (`TCN`)
 // ---------------------------------------------------------------------------
 
-/// **Bidirectional LSTM (`BiLSTM`)** (`torch.nn.LSTM(bidirectional=True)`):
+/// **Bidirectional LSTM (`BiLSTM`)**:
 /// Runs a forward [`LSTM`] on $x_{1:T}$ and a backward [`LSTM`] on reversed $x_{T:1}$,
 /// concatenating hidden states at each timestep into `[batch, seq_len, 2 * hidden_size]`.
 pub struct BiLSTM {

@@ -367,8 +367,10 @@ def _operators() -> None:
     _Tensor.__mod__ = lambda self, other: self.remainder(other)
     _Tensor.__rmod__ = lambda self, other: _as_tensor(self, other).remainder(self)
     _Tensor.__pos__ = lambda self: self
-    _Tensor.__lshift__ = lambda self, n: self * (2 ** n)
-    _Tensor.__rshift__ = lambda self, n: self.floor_divide(2 ** n)
+    def _pow2(n):  # 2 ** n for an int or an integer tensor of shift amounts
+        return (n * 0 + 2) ** n if isinstance(n, _Tensor) else 2 ** n
+    _Tensor.__lshift__ = lambda self, n: self * _pow2(n)
+    _Tensor.__rshift__ = lambda self, n: self.floor_divide(_pow2(n))
     for dunder, method in (("__iadd__", "add_"), ("__isub__", "sub_"), ("__imul__", "mul_"), ("__itruediv__", "div_"),
                            ("__ifloordiv__", "floor_divide_"), ("__imod__", "remainder_")):
         if hasattr(_Tensor, method):

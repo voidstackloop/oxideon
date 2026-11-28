@@ -71,10 +71,14 @@ pub mod python_flops;
 #[cfg(feature = "python")]
 pub mod python_hardware;
 #[cfg(feature = "python")]
+pub mod python_toolkit;
+#[cfg(feature = "python")]
+pub mod python_crypto;
+#[cfg(feature = "python")]
 pub mod python_tokenizer;
 #[cfg(feature = "python")]
 pub mod python_interop;
 #[cfg(feature = "python")]
-pub mod python_millennium;
+pub mod python_foundry;
 #[cfg(feature = "python")]
 pub mod python_vision;

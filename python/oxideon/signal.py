@@ -19,6 +19,51 @@ class windows:
     """Standard analytical window functions for spectral analysis and filter design."""
 
     @staticmethod
+    def _native(kind: str, M: int, sym: bool, dtype: Any, alpha: float = 0.5, coeffs: Any = None) -> _Tensor:
+        from .oxideon import _window
+        M = _check_non_negative("window_length", M)
+        w = _window(kind, M, not sym, float(alpha), None if coeffs is None else [float(c) for c in coeffs])
+        return tensor(w.to_numpy().astype(np.float64), dtype=dtype)
+
+    @staticmethod
+    def cosine_sum(M: int, coeffs: Sequence[float], sym: bool = True, *, dtype: Any = float32) -> _Tensor:
+        """`sum_k (-1)^k a_k cos(2 pi k n / N)` for `coeffs = [a_0, a_1, ...]`."""
+        return windows._native("cosine_sum", M, sym, dtype, coeffs=coeffs)
+
+    @staticmethod
+    def general_hamming(M: int, alpha: float = 0.54, sym: bool = True, *, dtype: Any = float32) -> _Tensor:
+        """`alpha - (1 - alpha) cos(2 pi n / N)` (0.5 = Hann, 0.54 = Hamming)."""
+        return windows._native("generalized_hamming", M, sym, dtype, alpha=alpha)
+
+    @staticmethod
+    def nuttall(M: int, sym: bool = True, *, dtype: Any = float32) -> _Tensor:
+        """Minimum 4-term Nuttall window."""
+        return windows._native("nuttall", M, sym, dtype)
+
+    @staticmethod
+    def blackman_harris(M: int, sym: bool = True, *, dtype: Any = float32) -> _Tensor:
+        return windows._native("blackman_harris", M, sym, dtype)
+
+    @staticmethod
+    def flat_top(M: int, sym: bool = True, *, dtype: Any = float32) -> _Tensor:
+        return windows._native("flat_top", M, sym, dtype)
+
+    @staticmethod
+    def sine(M: int, sym: bool = True, *, dtype: Any = float32) -> _Tensor:
+        """`sin(pi n / N)`."""
+        return windows._native("sine", M, sym, dtype)
+
+    @staticmethod
+    def tukey(M: int, alpha: float = 0.5, sym: bool = True, *, dtype: Any = float32) -> _Tensor:
+        """Flat top with cosine tapers over the fraction `alpha` of the length (0 = rectangular, 1 = Hann)."""
+        return windows._native("tukey", M, sym, dtype, alpha=alpha)
+
+    @staticmethod
+    def vorbis(M: int, *, dtype: Any = float32) -> _Tensor:
+        """Power-complementary `sin(pi/2 * sin^2(pi (n + 1/2) / M))`: squared copies at 50% overlap sum to 1."""
+        return windows._native("vorbis", M, True, dtype)
+
+    @staticmethod
     def hann(M: int, sym: bool = True, *, dtype: Any = float32, device: str = "cpu") -> _Tensor:
         M = _check_non_negative("window_length", M)
         if M == 0:
@@ -139,7 +184,7 @@ class windows:
         return _from_numpy(_contig(w, dtype=np.float32))
 
 
-# Top-level window helpers matching standard PyTorch conventions
+# Top-level spectral window helpers
 def hann_window(window_length: int, periodic: bool = True, *, dtype: Any = float32, device: str = "cpu") -> _Tensor:
     return windows.hann(window_length, sym=not periodic, dtype=dtype, device=device)
 
@@ -519,3 +564,38 @@ __all__ = [
     "resample_poly",
     "find_peaks",
 ]
+
+
+def cosine_transform(x: _Tensor, inverse: bool = False, ortho: bool = True) -> _Tensor:
+    """Type-II discrete cosine transform along the last axis (`inverse=True`: its inverse, a scaled type III).
+    `ortho` uses the orthonormal scaling. Differentiable."""
+    from .oxideon import _cosine_transform
+    return _cosine_transform(x, inverse, ortho)
+
+
+def phase_from_magnitude(magnitude: _Tensor, n_fft: int, hop_length: int, window: Optional[_Tensor] = None,
+                         win_length: Optional[int] = None, center: bool = True, normalized: bool = False, n_iter: int = 32,
+                         momentum: float = 0.99, seed: int = 0) -> _Tensor:
+    """A waveform whose short-time spectrum magnitude matches `magnitude` (`[freq, frames]` or `[B, freq, frames]`,
+    one-sided), found by alternating projections with momentum (Griffin-Lim style phase recovery)."""
+    from .oxideon import _phase_from_magnitude
+    return _phase_from_magnitude(magnitude, n_fft, hop_length, window, win_length, center, normalized, n_iter, momentum, seed)
+
+
+def frame_signal(x: _Tensor, frame_length: int, hop_length: int, pad_end: bool = False, pad_value: float = 0.0) -> _Tensor:
+    """Slices the last dimension into frames: `[..., T] -> [..., n_frames, frame_length]` with frames starting every
+    `hop_length` samples. Without `pad_end` only full frames are kept; with it the end is padded with `pad_value`
+    so every sample lands in a frame. The inverse (overlap-add) is `stitch_frames`. Differentiable."""
+    t = x.shape[-1]
+    if pad_end:
+        n = max(1, -(-max(t - frame_length, 0) // hop_length) + 1)
+        extra = (n - 1) * hop_length + frame_length - t
+        if extra > 0:
+            from .functional import pad
+            x = pad(x, (0, extra), value=float(pad_value))
+    elif t < frame_length:
+        raise ValueError(f"frame_signal: a {t}-sample signal is shorter than one {frame_length}-sample frame")
+    return x.unfold(-1, int(frame_length), int(hop_length))
+
+
+__all__ += ["frame_signal"]

@@ -65,55 +65,20 @@ def notears_linear(
     """
     NOTEARS algorithm for continuous DAG discovery from observational data (Zheng et al., NeurIPS 2018).
     Minimizes: (1 / 2n) * ||X - XW||_F^2 + lambda1 * ||W||_1 subject to h(W) = tr(exp(W * W)) - d = 0.
+
+    Runs in Rust (``causal::notears_linear``): the reference augmented-Lagrangian schedule with a proximal-gradient
+    (FISTA + backtracking) inner solver. The previous pure-Python solver took 40 fixed 1e-3 steps per inner solve and
+    returned an empty graph on ordinary problems (SHD equal to the number of true edges).
     """
-    x_np = X.to_numpy().astype(np.float64)
+    from .oxideon import _notears_linear
+
+    x_np = (X.to_numpy() if isinstance(X, Tensor) else np.asarray(X)).astype(np.float64)
+    if x_np.ndim != 2:
+        raise ValueError(f"X must be a 2-D [n_samples, n_vars] array, got shape {x_np.shape}")
     n, d = x_np.shape
-    w_est = np.zeros((d, d), dtype=np.float64)
-    rho = 1.0
-    alpha = 0.0
-    h_curr = np.inf
-
-    xtx = x_np.T @ x_np / float(max(n, 1))
-
-    for it in range(max_iter):
-        w_new = w_est.copy()
-        while rho < rho_max:
-            w_inner = w_est.copy()
-            for _ in range(40):
-                grad_loss = xtx @ w_inner - xtx
-                h_val, grad_h = _h_and_grad(w_inner)
-                grad_penalty = (rho * h_val + alpha) * grad_h
-                grad_l1 = lambda1 * np.sign(w_inner)
-
-                total_grad = grad_loss + grad_penalty + grad_l1
-                np.fill_diagonal(total_grad, 0.0)
-
-                gnorm = float(np.linalg.norm(total_grad))
-                if gnorm > 50.0:
-                    total_grad = total_grad * (50.0 / gnorm)
-
-                step_size = 1e-3 / (1.0 + 0.05 * it + 0.001 * np.log1p(rho))
-                w_inner -= step_size * total_grad
-                w_inner = np.clip(w_inner, -10.0, 10.0)
-                np.fill_diagonal(w_inner, 0.0)
-
-            w_new = w_inner
-            h_new = _h(w_new)
-            if np.isfinite(h_curr) and h_new > 0.25 * h_curr:
-                rho *= 10.0
-            else:
-                break
-
-        w_est = w_new
-        h_curr = _h(w_est)
-        alpha += rho * h_curr
-        if h_curr <= h_tol or rho >= rho_max:
-            break
-
-    w_est[np.abs(w_est) < w_threshold] = 0.0
-    np.fill_diagonal(w_est, 0.0)
-
-    return _from_numpy(w_est.astype(np.float32))
+    w = _notears_linear(np.ascontiguousarray(x_np).reshape(-1).tolist(), int(n), int(d), float(lambda1),
+                        int(max_iter), float(h_tol), float(rho_max), float(w_threshold))
+    return _from_numpy(np.asarray(w, dtype=np.float32).reshape(d, d))
 
 
 def correlation_skeleton(X: Tensor, threshold: float = 0.2) -> Tensor:

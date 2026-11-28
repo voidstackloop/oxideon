@@ -663,9 +663,13 @@ def extract_boxed(text: str) -> Optional[str]:
     k = text.rfind("\\boxed")
     if k == -1:
         return None
-    i = text.find("{", k)
-    if i == -1:
-        return None
+    i = k + len("\\boxed")
+    while i < len(text) and text[i] == " ":
+        i += 1
+    if i >= len(text) or text[i] != "{":
+        # "\boxed 5": the token right after it (find("{") used to take some later, unrelated brace group)
+        tok = re.match(r"[^\s$]+", text[i:])
+        return tok.group(0) if tok else None
     depth = 0
     for j in range(i, len(text)):
         depth += text[j] == "{"
@@ -793,7 +797,7 @@ def grpo_policy_loss(new_logprobs: _Tensor, old_logprobs: _Tensor, advantages: _
     if normalize not in ("sequence", "token", "constant"):
         raise ValueError("normalize must be 'sequence', 'token' or 'constant'")
     b, t = (int(v) for v in new_logprobs.shape)
-    adv = advantages.reshape([b, 1])
+    adv = advantages.reshape([b, 1]).to_dtype(new_logprobs.dtype)  # float32 rewards vs a float64 policy
     ratio = (new_logprobs - old_logprobs.detach()).exp()
     surrogate = ratio * adv
     clipped = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv

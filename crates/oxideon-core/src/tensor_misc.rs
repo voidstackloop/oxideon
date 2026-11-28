@@ -1,4 +1,4 @@
-//! Small tensor conveniences from PyTorch that were missing: global reductions (`max_all`, `min_all`, `std_all`,
+//! Small tensor conveniences from the reference library that were missing: global reductions (`max_all`, `min_all`, `std_all`,
 //! `argmax_all`, `argmin_all`), random constructors (`randint`, `randperm`, `rand_like`, `randn_like`), `tri`,
 //! `empty_like`, `new_zeros` / `new_ones` / `new_full`, `view_as` / `expand_as` / `reshape_as` / `type_as`,
 //! multi-axis `squeeze_axes` / `unsqueeze_axes`, and the matrix transpose `mt`.
@@ -9,17 +9,17 @@ use crate::rng;
 use crate::tensor::Tensor;
 
 impl Tensor {
-    /// Largest element of the whole tensor as a scalar tensor (`torch.max(x)`).
+    /// Largest element of the whole tensor as a scalar tensor.
     pub fn max_all(&self) -> Result<Tensor> {
         self.amax(&[], false)
     }
 
-    /// Smallest element of the whole tensor as a scalar tensor (`torch.min(x)`).
+    /// Smallest element of the whole tensor as a scalar tensor.
     pub fn min_all(&self) -> Result<Tensor> {
         self.amin(&[], false)
     }
 
-    /// Standard deviation of all elements (`torch.std(x)`).
+    /// Standard deviation of all elements.
     pub fn std_all(&self, unbiased: bool) -> Result<Tensor> {
         let n = self.numel();
         if n == 0 || (unbiased && n < 2) {
@@ -31,19 +31,19 @@ impl Tensor {
         ss.div_scalar((if unbiased { n - 1 } else { n }) as f64)?.sqrt()
     }
 
-    /// Flat index of the first maximum (`torch.argmax(x)`).
+    /// Flat index of the first maximum.
     pub fn argmax_all(&self) -> Result<usize> {
         let flat = self.reshape(&[self.numel()])?;
         Ok(flat.argmax_axis(0, false)?.item::<i64>()? as usize)
     }
 
-    /// Flat index of the first minimum (`torch.argmin(x)`).
+    /// Flat index of the first minimum.
     pub fn argmin_all(&self) -> Result<usize> {
         let flat = self.reshape(&[self.numel()])?;
         Ok(flat.argmin_axis(0, false)?.item::<i64>()? as usize)
     }
 
-    /// Integers uniformly drawn from `[low, high)` (`torch.randint`), dtype `I64`.
+    /// Integers uniformly drawn from `[low, high)`, dtype `I64`.
     pub fn randint(low: i64, high: i64, shape: &[usize]) -> Result<Tensor> {
         if low >= high {
             return Err(Error::Msg(format!("randint: need low < high, got [{low}, {high})")));
@@ -54,29 +54,29 @@ impl Tensor {
         Tensor::from_slice(&v, shape)
     }
 
-    /// A random permutation of `0..n` (`torch.randperm`), dtype `I64`.
+    /// A random permutation of `0..n`, dtype `I64`.
     pub fn randperm(n: usize) -> Result<Tensor> {
         let mut v: Vec<i64> = (0..n as i64).collect();
         rng::with_rng(|r| r.shuffle(&mut v));
         Tensor::from_slice(&v, &[n])
     }
 
-    /// Uniform `[0, 1)` samples shaped and typed like `self` (`torch.rand_like`).
+    /// Uniform `[0, 1)` samples shaped and typed like `self`.
     pub fn rand_like(&self) -> Result<Tensor> {
         Tensor::rand_uniform(self.shape(), 0.0, 1.0)?.to_dtype(self.dtype())?.to_device(&self.device())
     }
 
-    /// Standard normal samples shaped and typed like `self` (`torch.randn_like`).
+    /// Standard normal samples shaped and typed like `self`.
     pub fn randn_like(&self) -> Result<Tensor> {
         Tensor::randn(self.shape())?.to_dtype(self.dtype())?.to_device(&self.device())
     }
 
-    /// A zero-initialized tensor shaped like `self` (`torch.empty_like`; the values are defined, unlike PyTorch).
+    /// A zero-initialized tensor shaped like `self` (`empty_like`; the values are defined, unlike the reference library).
     pub fn empty_like(&self) -> Result<Tensor> {
         self.zeros_like()
     }
 
-    /// `rows x cols` matrix with ones on and below the `diagonal`-th diagonal (`torch.tril` of ones).
+    /// `rows x cols` matrix with ones on and below the `diagonal`-th diagonal.
     pub fn tri(rows: usize, cols: usize, diagonal: isize, dtype: DType) -> Result<Tensor> {
         let v: Vec<f64> = (0..rows * cols)
             .map(|ix| if (ix % cols) as isize - (ix / cols) as isize <= diagonal { 1.0 } else { 0.0 })
@@ -119,7 +119,7 @@ impl Tensor {
         self.to_dtype(other.dtype())
     }
 
-    /// Removes the listed size-1 axes (`torch.squeeze` with a tuple of dims).
+    /// Removes the listed size-1 axes (`squeeze` with a tuple of dims).
     pub fn squeeze_axes(&self, axes: &[isize]) -> Result<Tensor> {
         let nd = self.ndim();
         let mut drop: Vec<usize> = axes
@@ -138,7 +138,7 @@ impl Tensor {
         self.reshape(&shape)
     }
 
-    /// Inserts size-1 axes at the listed positions of the **output** (`torch.unsqueeze` for several dims).
+    /// Inserts size-1 axes at the listed positions of the **output** (`unsqueeze` for several dims).
     pub fn unsqueeze_axes(&self, axes: &[isize]) -> Result<Tensor> {
         let out_nd = self.ndim() + axes.len();
         let mut pos: Vec<usize> = axes
@@ -168,7 +168,7 @@ impl Tensor {
 }
 
 /// Adaptive average pooling of `[N, C, spatial...]` to `output_size` for any number of spatial dimensions
-/// (`torch.nn.functional.adaptive_avg_pool1d/2d/3d`); entries of `None` keep that dimension's size.
+/// entries of `None` keep that dimension's size.
 pub fn adaptive_avg_pool(x: &Tensor, output_size: &[Option<usize>]) -> Result<Tensor> {
     if x.ndim() < 3 || output_size.len() != x.ndim() - 2 {
         return Err(Error::Msg("adaptive_avg_pool: output_size needs one entry per spatial dimension".into()));

@@ -686,7 +686,7 @@ impl PyDeviceMesh {
     }
 }
 
-/// Standalone seedable pseudo-random number generator (`torch.Generator`).
+/// Standalone seedable pseudo-random number generator.
 #[pyclass(name = "Generator", module = "oxideon", from_py_object)]
 #[derive(Clone)]
 pub struct PyGenerator {
@@ -925,7 +925,7 @@ impl PySamplingConfig {
 }
 
 /// Python wrapper around [`SparseCoo`]: 2D sparse matrix in Coordinate format.
-/// NOTE: construction sums duplicate entries and drops exact zeros (torch
+/// NOTE: construction sums duplicate entries and drops exact zeros (the reference library
 /// `coalesce()` keeps explicit zeros instead — values are identical either way).
 #[pyclass(name = "SparseCoo", module = "oxideon", from_py_object)]
 #[derive(Clone)]
@@ -1416,7 +1416,7 @@ fn operand(other: &Bound<'_, PyAny>) -> Option<Operand> {
 }
 
 /// Extracts quantile levels: a scalar, or a 0-D/1-D tensor whose dtype
-/// matches the input (torch rejects anything else). Returns the levels and
+/// matches the input (the reference library rejects anything else). Returns the levels and
 /// whether `q` was scalar-like (no q dim in the output).
 fn quantile_levels(q: &Bound<'_, PyAny>, input: &Tensor) -> PyResult<(Vec<f64>, bool)> {
     match operand(q) {
@@ -1513,7 +1513,7 @@ impl PyTensor {
 
     /// Shared `quantile`/`nanquantile` binding: extracts `q`, runs the
     /// engine, then drops the length-1 q dim for scalar `q` (and reshapes
-    /// full reductions to ones when `keepdim`, which torch allows here).
+    /// full reductions to ones when `keepdim`, which the reference library allows here).
     fn quantile_impl(
         &self,
         py: Python<'_>,
@@ -2170,7 +2170,7 @@ impl PyTensor {
         Ok(arr)
     }
 
-    /// Alias for `.numpy()` for PyTorch / JAX ergonomics: `t.to_numpy()`.
+    /// Alias for `.numpy` for other frameworks ergonomics: `t.to_numpy`.
     pub fn to_numpy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.numpy(py)
     }
@@ -2279,7 +2279,7 @@ impl PyTensor {
     }
 
     /// Standard DLPack exchange protocol (`__dlpack__`) for zero-copy sharing with
-    /// PyTorch, CuPy, JAX, Apache Arrow, and Polars.
+    /// other tensor libraries, CuPy, Apache Arrow, and Polars.
     #[pyo3(signature = (stream=None, max_version=None, dl_device=None, copy=None))]
     pub fn __dlpack__<'py>(
         &self,
@@ -2384,7 +2384,7 @@ impl PyTensor {
         Ok(Self { inner })
     }
 
-    /// Converts tensor to a PyTorch tensor (`torch.Tensor`).
+    /// Converts the tensor to the external tensor library's tensor type.
     #[pyo3(signature = (device=None))]
     pub fn to_torch<'py>(
         &self,
@@ -2394,7 +2394,7 @@ impl PyTensor {
         crate::python_interop::to_torch_impl(py, self, device)
     }
 
-    /// Alias for `to_torch()`.
+    /// Alias for `to_external_tensor()`.
     #[pyo3(signature = (device=None))]
     pub fn torch<'py>(&self, py: Python<'py>, device: Option<&str>) -> PyResult<Bound<'py, PyAny>> {
         crate::python_interop::to_torch_impl(py, self, device)
@@ -2437,7 +2437,7 @@ impl PyTensor {
         crate::python_interop::from_numpy_impl(py, array, device)
     }
 
-    /// Creates an Oxideon tensor from a PyTorch tensor (`torch.Tensor`).
+    /// Creates an Oxideon tensor from an external tensor library's tensor.
     #[staticmethod]
     #[pyo3(signature = (tensor, device="cpu"))]
     pub fn from_torch<'py>(
@@ -3955,7 +3955,7 @@ impl PyTensor {
 
     // --- Autograd (GIL-Released) ---
 
-    /// `release=True` frees the graph as backward walks it (PyTorch's `retain_graph=False`); the default keeps it.
+    /// `release=True` frees the graph as backward walks it (the reference library's `retain_graph=False`); the default keeps it.
     #[pyo3(signature = (release=false))]
     pub fn backward(&self, py: Python<'_>, release: bool) -> PyResult<()> {
         py.detach(|| {
@@ -4040,7 +4040,7 @@ impl PyTensor {
         Self::run(py, || self.inner.abs())
     }
 
-    // Comparisons are element-wise and return a boolean tensor (as in PyTorch).
+    // Comparisons are element-wise and return a boolean tensor.
 
     pub fn __lt__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.cmp(py, other, Tensor::lt)
@@ -4066,7 +4066,7 @@ impl PyTensor {
         self.cmp(py, other, Tensor::ne_tensor)
     }
 
-    // Bitwise operators are element-wise on integer/bool tensors (as in PyTorch).
+    // Bitwise operators are element-wise on integer/bool tensors.
 
     pub fn __and__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.cmp(py, other, Tensor::bitwise_and)
@@ -6918,6 +6918,37 @@ impl PyGGUFCausalLM {
         Ok(PyTensor { inner: out })
     }
 
+    /// Final hidden states `[batch, tokens, d_model]` after the output norm (what the LM head reads): sentence
+    /// embeddings for embedding models such as Qwen3-Embedding (take the last real token, then L2-normalise).
+    pub fn hidden_states(&self, py: Python<'_>, input_ids: &PyTensor) -> PyResult<PyTensor> {
+        let out = py
+            .detach(|| self.inner.hidden_states(&input_ids.inner))
+            .map_err(to_py_err)?;
+        Ok(PyTensor { inner: out })
+    }
+
+    /// Sampled decoding (temperature, nucleus top-p): `(new_ids, logprobs)`, the log-probability of each new id under
+    /// the unfiltered temperature-1 distribution. `temperature <= 0` is greedy; stops after any id in `stop`.
+    #[pyo3(signature = (prompt_ids, max_new_tokens=64, temperature=0.7, top_p=0.9, seed=0, stop=None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_sampled(
+        &self,
+        py: Python<'_>,
+        prompt_ids: Vec<i64>,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        stop: Option<Vec<i64>>,
+    ) -> PyResult<(Vec<i64>, Vec<f32>)> {
+        let stop = stop.unwrap_or_default();
+        py.detach(|| {
+            self.inner
+                .generate_sampled(&prompt_ids, max_new_tokens, temperature, top_p, seed, &stop)
+        })
+        .map_err(to_py_err)
+    }
+
     /// Greedy decoding: returns `prompt_ids` followed by up to `max_new_tokens` generated ids.
     #[pyo3(signature = (prompt_ids, max_new_tokens=32, eos_token=None))]
     pub fn generate(
@@ -8247,14 +8278,24 @@ pub struct PyLIFNode {
 impl PyLIFNode {
     #[new]
     #[pyo3(signature = (tau=0.9, v_threshold=1.0, v_reset=0.0, reset_mode="hard"))]
-    pub fn new(tau: f64, v_threshold: f64, v_reset: f64, reset_mode: &str) -> Self {
+    pub fn new(tau: f64, v_threshold: f64, v_reset: f64, reset_mode: &str) -> PyResult<Self> {
+        if !(tau.is_finite() && v_threshold.is_finite() && v_reset.is_finite()) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "LIFNode: tau, v_threshold and v_reset must be finite, got {tau}, {v_threshold}, {v_reset}"
+            )));
+        }
         let rm = match reset_mode {
             "soft" => ResetMode::Soft,
-            _ => ResetMode::Hard,
+            "hard" => ResetMode::Hard,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "LIFNode: reset_mode must be 'hard' or 'soft', got '{other}'"
+                )))
+            }
         };
-        Self {
+        Ok(Self {
             inner: LIFNode::new(tau, v_threshold, v_reset, rm),
-        }
+        })
     }
 
     pub fn reset_state(&self) {
@@ -20563,7 +20604,7 @@ pub fn py_conv1d(
     input.conv1d(weight, bias, stride, padding, dilation, groups)
 }
 
-/// Insertion indices of `values` in 1D sorted `sorted_seq` (`torch.searchsorted`).
+/// Insertion indices of `values` in 1D sorted `sorted_seq`.
 #[pyfunction]
 #[pyo3(name = "searchsorted", signature = (sorted_sequence, values, right=false))]
 pub fn py_searchsorted(
@@ -22329,7 +22370,7 @@ use crate::science::iwasawa_theory::IwasawaMainConjectureEngine;
 py_engine! {
     PyIwasawaMainConjectureEngine("IwasawaMainConjectureEngine") wraps IwasawaMainConjectureEngine [Clone, Copy] {
         new(prime_p: u64, mu_inv: u64, lambda_inv: u64, nu_inv: i64) -> res;
-        method class_number_p_valuation(layer_n: u32) -> i64;
+        method_res class_number_p_valuation(layer_n: u32) -> i64;
     }
 }
 
@@ -23770,6 +23811,7 @@ py_engine! {
     PyRenyiDifferentialPrivacyAccountant("RenyiDifferentialPrivacyAccountant") wraps RenyiDifferentialPrivacyAccountant [Clone, Copy] {
         new(noise_multiplier_sigma: f64) -> res;
         method_res optimal_dp_epsilon(steps_t: usize, failure_delta: f64) -> (f64, f64);
+        method_res epsilon(sample_rate: f64, steps: usize, delta: f64) -> (f64, f64);
     }
 }
 
@@ -24080,7 +24122,7 @@ use crate::physics::kane_lubensky_topological_mechanics::KaneLubenskyIsostaticEn
 py_engine! {
     PyKaneLubenskyIsostaticEngine("KaneLubenskyIsostaticEngine") wraps KaneLubenskyIsostaticEngine [Clone, Copy] {
         new(dim_d: usize);
-        method maxwell_calladine_index(num_sites: usize, num_bonds: usize) -> (i64, bool);
+        method_res maxwell_calladine_index(num_sites: usize, num_bonds: usize) -> (i64, bool);
         assoc dimerized_compatibility_winding(c1: f64, c2: f64) -> i32;
     }
 }
@@ -24208,7 +24250,7 @@ use crate::science::drinfeld_shtukas_function_field::DrinfeldShtukaLanglandsEngi
 py_engine! {
     PyDrinfeldShtukaLanglandsEngine("DrinfeldShtukaLanglandsEngine") wraps DrinfeldShtukaLanglandsEngine [Clone, Copy] {
         new(rank_r: usize, field_q: u64) -> res;
-        method shtuka_moduli_dimension(num_legs_n: usize) -> (usize, usize);
+        method_res shtuka_moduli_dimension(num_legs_n: usize) -> (usize, usize);
     }
 }
 
@@ -27920,9 +27962,11 @@ pub fn register_python_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyConvTranspose3d>()?;
     m.add_class::<PyInstanceNorm1d>()?;
     m.add_class::<PyInstanceNorm3d>()?;
-    crate::python_millennium::register_millennium_classes(m)?;
+    crate::python_foundry::register_foundry_classes(m)?;
     crate::python_hardware::register_hardware_classes(m)?;
     crate::python_flops::register_flops_functions(m)?;
+    crate::python_toolkit::register_toolkit_functions(m)?;
+    crate::python_crypto::register_crypto(m)?;
     crate::python_vision::register_vision_classes(m)?;
     crate::python_interop::register_interop_functions(m)?;
     m.add_class::<PyEmbeddingBag>()?;
@@ -27976,6 +28020,22 @@ pub fn register_python_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_pitch_track, m)?)?;
     m.add_function(wrap_pyfunction!(py_harmonic_synth, m)?)?;
     m.add_function(wrap_pyfunction!(py_pulse_train, m)?)?;
+    m.add_function(wrap_pyfunction!(py_isotonic_regression, m)?)?;
+    m.add_function(wrap_pyfunction!(py_platt_fit, m)?)?;
+    m.add_function(wrap_pyfunction!(py_dijkstra, m)?)?;
+    m.add_function(wrap_pyfunction!(py_dtw_distance, m)?)?;
+    m.add_function(wrap_pyfunction!(py_bpe_train_word_merges, m)?)?;
+    m.add_function(wrap_pyfunction!(py_notears_linear, m)?)?;
+    m.add_function(wrap_pyfunction!(py_lfilter, m)?)?;
+    m.add_function(wrap_pyfunction!(py_block_match_sad, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ctc_forced_align, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ctc_loss_per_sample, m)?)?;
+    m.add_function(wrap_pyfunction!(py_set_grad_mode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_grad_mode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_kolmogorov_cdf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_lcs_len_ids, m)?)?;
+    m.add_function(wrap_pyfunction!(py_kmeans_fit, m)?)?;
+    m.add_function(wrap_pyfunction!(py_minhash_m61, m)?)?;
     m.add_function(wrap_pyfunction!(py_fused_attention, m)?)?;
     m.add_function(wrap_pyfunction!(py_refine_boundaries, m)?)?;
     m.add_function(wrap_pyfunction!(py_gcd_lcm, m)?)?;
@@ -28252,6 +28312,181 @@ pub fn py_pulse_train(py: Python<'_>, f0: Vec<f32>, rows: usize, frames: usize, 
     let y = py.detach(|| crate::voice::pulse_train(&f0, rows, frames, sample_rate, hop, limit, phase.as_deref())).map_err(to_py_err)?;
     let inner = Tensor::from_slice_on(&y, &[rows, frames * hop], &crate::backend::Device::Cpu).map_err(to_py_err)?;
     Ok(PyTensor { inner })
+}
+
+#[pyfunction]
+#[pyo3(name = "_isotonic_regression")]
+pub fn py_isotonic_regression(py: Python<'_>, x: Vec<f64>, y: Vec<f64>) -> PyResult<Vec<f64>> {
+    py.detach(|| crate::ml_extras::isotonic_regression(&x, &y)).map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "_dijkstra")]
+pub fn py_dijkstra(py: Python<'_>, n: usize, src: Vec<usize>, dst: Vec<usize>, weights: Vec<f64>, source: usize) -> PyResult<Vec<f64>> {
+    if src.len() != dst.len() || src.len() != weights.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err("_dijkstra: src, dst and weights must have equal lengths"));
+    }
+    let edges: Vec<(usize, usize, f64)> = src.into_iter().zip(dst).zip(weights).map(|((a, b), w)| (a, b, w)).collect();
+    py.detach(|| {
+        let g = crate::graph_algos::Graph::from_edges(n, true, &edges)?;
+        g.dijkstra(source).map(|(d, _)| d)
+    })
+    .map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "_dtw_distance", signature = (a, b, dim, radius=None))]
+pub fn py_dtw_distance(py: Python<'_>, a: Vec<f64>, b: Vec<f64>, dim: usize, radius: Option<usize>) -> PyResult<f64> {
+    py.detach(|| crate::signal::dtw_distance(&a, &b, dim, radius)).map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "_block_match_sad")]
+pub fn py_block_match_sad(
+    py: Python<'_>,
+    a: Vec<f64>,
+    b: Vec<f64>,
+    h: usize,
+    w: usize,
+    block: usize,
+    search: usize,
+) -> PyResult<Vec<(i64, i64)>> {
+    py.detach(|| crate::video::motion::block_match_sad(&a, &b, h, w, block, search)).map_err(to_py_err)
+}
+
+/// Lloyd's k-means with k-means++ seeding and `restarts` runs (lowest inertia wins) on a row-major [n, d] matrix.
+/// Returns (centres flattened [k * d], labels, inertia).
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(name = "_kmeans_fit")]
+pub fn py_kmeans_fit(
+    py: Python<'_>,
+    x: Vec<f64>,
+    n: usize,
+    d: usize,
+    k: usize,
+    max_iter: usize,
+    restarts: usize,
+    seed: u64,
+) -> PyResult<(Vec<f64>, Vec<usize>, f64)> {
+    if n * d != x.len() || d == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!("_kmeans_fit: {} values do not form a [{n}, {d}] matrix", x.len())));
+    }
+    py.detach(|| {
+        let rows: Vec<Vec<f64>> = x.chunks(d).map(|r| r.to_vec()).collect();
+        let fit = crate::classical::KMeans::fit(&rows, k, max_iter, restarts, seed)?;
+        Ok((fit.centers.concat(), fit.labels, fit.inertia))
+    })
+    .map_err(to_py_err)
+}
+
+/// MinHash signature of a whitespace-collapsed text over character shingles (see `curate.MinHashLSH`).
+#[pyfunction]
+#[pyo3(name = "_minhash_m61")]
+pub fn py_minhash_m61(py: Python<'_>, text: &str, ngram: usize, a: Vec<u64>, b: Vec<u64>) -> PyResult<Vec<u64>> {
+    let text = text.to_owned();
+    py.detach(|| crate::vectorize::minhash_char_shingles_m61(&text, ngram, &a, &b)).map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "_lcs_len_ids")]
+pub fn py_lcs_len_ids(py: Python<'_>, a: Vec<u64>, b: Vec<u64>) -> usize {
+    py.detach(|| crate::text_ir::lcs_len(&a, &b))
+}
+
+#[pyfunction]
+#[pyo3(name = "_kolmogorov_cdf")]
+pub fn py_kolmogorov_cdf(py: Python<'_>, n: usize, d: f64) -> f64 {
+    py.detach(|| crate::stats_tests::kolmogorov_cdf(n, d))
+}
+
+#[pyfunction]
+#[pyo3(name = "_ctc_forced_align")]
+pub fn py_ctc_forced_align(
+    py: Python<'_>,
+    log_probs: Vec<f64>,
+    t: usize,
+    c: usize,
+    targets: Vec<usize>,
+    blank: usize,
+) -> PyResult<Vec<usize>> {
+    py.detach(|| crate::nn::loss::ctc_forced_align(&log_probs, t, c, &targets, blank)).map_err(to_py_err)
+}
+
+/// Turns autograd graph recording on or off for native ops on the calling thread; returns the previous state.
+#[pyfunction]
+#[pyo3(name = "_set_grad_mode")]
+pub fn py_set_grad_mode(enabled: bool) -> bool {
+    crate::tensor::set_grad_mode(enabled)
+}
+
+/// Whether native ops on the calling thread record the autograd graph.
+#[pyfunction]
+#[pyo3(name = "_grad_mode")]
+pub fn py_grad_mode() -> bool {
+    crate::tensor::is_grad_enabled()
+}
+
+#[pyfunction]
+#[pyo3(name = "_ctc_loss_per_sample", signature = (log_probs, targets, input_lengths, target_lengths, blank=0, zero_infinity=false))]
+pub fn py_ctc_loss_per_sample(
+    py: Python<'_>,
+    log_probs: &PyTensor,
+    targets: &PyTensor,
+    input_lengths: Vec<usize>,
+    target_lengths: Vec<usize>,
+    blank: usize,
+    zero_infinity: bool,
+) -> PyResult<PyTensor> {
+    let out = py
+        .detach(|| {
+            crate::nn::loss::ctc_loss_per_sample(&log_probs.inner, &targets.inner, &input_lengths, &target_lengths, blank, zero_infinity)
+        })
+        .map_err(to_py_err)?;
+    Ok(PyTensor { inner: out })
+}
+
+#[pyfunction]
+#[pyo3(name = "_lfilter")]
+pub fn py_lfilter(py: Python<'_>, b: Vec<f64>, a: Vec<f64>, x: Vec<f64>) -> PyResult<Vec<f64>> {
+    py.detach(|| crate::dsp::lfilter(&b, &a, &x)).map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "_notears_linear")]
+#[allow(clippy::too_many_arguments)]
+pub fn py_notears_linear(
+    py: Python<'_>,
+    x: Vec<f64>,
+    n: usize,
+    d: usize,
+    lambda1: f64,
+    max_iter: usize,
+    h_tol: f64,
+    rho_max: f64,
+    w_threshold: f64,
+) -> PyResult<Vec<f64>> {
+    py.detach(|| crate::causal::notears_linear(&x, n, d, lambda1, max_iter, h_tol, rho_max, w_threshold))
+        .map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "_bpe_train_word_merges")]
+pub fn py_bpe_train_word_merges(
+    py: Python<'_>,
+    words: Vec<(Vec<String>, u64)>,
+    vocab: Vec<String>,
+    max_vocab_size: usize,
+    min_freq: u64,
+) -> Vec<(String, String)> {
+    py.detach(|| crate::tokenizer::train_word_merges(&words, &vocab, max_vocab_size, min_freq))
+}
+
+#[pyfunction]
+#[pyo3(name = "_platt_fit")]
+pub fn py_platt_fit(py: Python<'_>, scores: Vec<f64>, labels: Vec<usize>) -> PyResult<(f64, f64)> {
+    let p = py.detach(|| crate::ml_extras::PlattScaler::fit(&scores, &labels)).map_err(to_py_err)?;
+    Ok((p.a, p.b))
 }
 
 #[pyfunction]

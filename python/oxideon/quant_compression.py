@@ -63,34 +63,44 @@ class GPTQQuantizer:
         num_bits: int = 4,
         block_size: int = 128,
     ) -> np.ndarray:
-        """Quantizes weights column by column with inverse Hessian error compensation."""
+        """Quantizes weights column by column with inverse Hessian error compensation.
+
+        Follows GPTQ: the error of column c is spread over ALL later columns through row c of the upper Cholesky
+        factor U of ``h_inv`` (h_inv = U^T U), which equals the OBS update with the inverse Hessian re-conditioned
+        after every quantized column. ``block_size`` only sets how many columns share one batched update."""
         if num_bits < 2:
             raise ValueError(f"num_bits must be >= 2, got {num_bits}")
         if block_size < 1:
             raise ValueError(f"block_size must be >= 1, got {block_size}")
         if w.ndim != 2:
             raise ValueError(f"weight must be 2D [out, in], got shape {w.shape}")
-        w_q = w.copy()
         out_dim, in_dim = w.shape
+        h_inv = np.asarray(h_inv, dtype=np.float64)
+        if h_inv.shape != (in_dim, in_dim):
+            raise ValueError(f"h_inv shape {h_inv.shape} must be ({in_dim}, {in_dim})")
+        try:
+            u = np.linalg.cholesky(h_inv).T
+        except np.linalg.LinAlgError:
+            u = np.eye(in_dim)
+        w_q = np.array(w, dtype=np.float64)
         q_max = 2 ** (num_bits - 1) - 1
         q_min = -(2 ** (num_bits - 1))
 
-        for c in range(in_dim):
-            col = w_q[:, c]
-            diag = h_inv[c, c] + 1e-7
+        for b0 in range(0, in_dim, block_size):
+            b1 = min(b0 + block_size, in_dim)
+            errs = np.zeros((out_dim, b1 - b0))
+            for c in range(b0, b1):
+                col = w_q[:, c].copy()
+                scale = (np.max(np.abs(col)) + 1e-8) / q_max
+                col_q = np.clip(np.round(col / scale), q_min, q_max) * scale
+                w_q[:, c] = col_q
+                e = (col - col_q) / u[c, c]
+                errs[:, c - b0] = e
+                w_q[:, c + 1 : b1] -= np.outer(e, u[c, c + 1 : b1])
+            if b1 < in_dim:  # lazy batch update of every later column
+                w_q[:, b1:] -= errs @ u[b0:b1, b1:]
 
-            scale = (np.max(np.abs(col)) + 1e-8) / q_max
-            col_q = np.clip(np.round(col / scale), q_min, q_max) * scale
-
-            err = col - col_q
-            w_q[:, c] = col_q
-
-            end = min(c + block_size, in_dim)
-            if c + 1 < end:
-                update_slice = h_inv[c, c + 1 : end] / diag
-                w_q[:, c + 1 : end] -= np.outer(err, update_slice)
-
-        return w_q
+        return w_q.astype(w.dtype if np.issubdtype(w.dtype, np.floating) else np.float32)
 
     @staticmethod
     def quantize(
@@ -104,10 +114,12 @@ class GPTQQuantizer:
         in_dim = w.shape[1]
 
         if hessian is not None:
-            h = hessian.to_numpy() if isinstance(hessian, _Tensor) else np.array(hessian, dtype=np.float32)
+            h = hessian.to_numpy() if isinstance(hessian, _Tensor) else np.array(hessian)
+            h = np.asarray(h, dtype=np.float64)
             if h.shape != (in_dim, in_dim):
                 raise ValueError(f"hessian shape {h.shape} must match (in_dim, in_dim) ({in_dim}, {in_dim})")
-            h_damped = h + 0.01 * np.eye(in_dim, dtype=np.float32) * np.mean(np.diag(h))
+            damp = 0.01 * float(np.mean(np.diag(h)))
+            h_damped = h + max(damp, 1e-8) * np.eye(in_dim)
             try:
                 h_inv = np.linalg.inv(h_damped)
             except np.linalg.LinAlgError:

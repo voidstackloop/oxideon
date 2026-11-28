@@ -27,7 +27,7 @@ def laplacian_matrix(adjacency: Any, normalized: bool = True) -> _Tensor:
 
     if isinstance(adjacency, _Tensor) and adjacency.requires_grad:
         n = a.shape[0]
-        eye = _from_numpy(np.eye(n, dtype=np.float32))
+        eye = _from_numpy(np.eye(n)).to(adjacency.dtype)  # float32 broke float64 adjacency
         deg = adjacency.sum(dim=1, keepdim=True)
         if not normalized:
             return (deg * eye) - adjacency
@@ -54,7 +54,10 @@ def spectral_clustering(adjacency: Any, k: int = 2, seed: Optional[int] = None) 
     n = a.shape[0]
     if k < 1 or k > n:
         raise ValueError(f"k must be between 1 and num_nodes ({n}), got {k}")
-    l = laplacian_matrix(a, normalized=True).to_numpy()
+    # float64 Laplacian (the float32 one blurred nearly-degenerate small eigenvalues)
+    a64 = np.asarray(a, dtype=np.float64)
+    d_is = np.power(np.maximum(a64.sum(axis=1), 1e-12), -0.5)
+    l = np.eye(n) - d_is[:, None] * a64 * d_is[None, :]
     eigvals, eigvecs = np.linalg.eigh(l)
 
     # First k eigenvectors corresponding to smallest eigenvalues
@@ -63,6 +66,15 @@ def spectral_clustering(adjacency: Any, k: int = 2, seed: Optional[int] = None) 
     u = u / np.maximum(np.linalg.norm(u, axis=1, keepdims=True), 1e-12)
 
     rng = np.random.default_rng(seed)
+    try:
+        from .oxideon import _kmeans_fit
+    except ImportError:
+        _kmeans_fit = None
+    if _kmeans_fit is not None:
+        # native k-means++ / Lloyd to convergence with 10 restarts (the loop below is one run of 50 fixed steps)
+        _, labels, _ = _kmeans_fit(np.ascontiguousarray(u).reshape(-1).tolist(), n, k, k, 300, 10,
+                                   int(rng.integers(0, 2 ** 31 - 1)))
+        return np.asarray(labels, dtype=np.int64)
     centers = [u[rng.choice(len(u))]]
     for _ in range(1, k):
         dists = np.min(np.stack([np.sum((u - c) ** 2, axis=1) for c in centers], axis=1), axis=1)
@@ -87,24 +99,16 @@ def shortest_path_dijkstra(adjacency: Any, source: int) -> np.ndarray:
     if not (0 <= source < n):
         raise ValueError(f"source must be in range [0, {n-1}], got {source}")
 
-    dist = np.full(n, np.inf, dtype=np.float32)
-    dist[source] = 0.0
-    visited = np.zeros(n, dtype=bool)
+    if a.ndim != 2 or a.shape[0] != a.shape[1]:
+        raise ValueError(f"adjacency must be a square matrix, got shape {a.shape}")
+    if np.any(a < 0):
+        raise ValueError("shortest_path_dijkstra needs non-negative edge weights (a negative entry is not 'no edge')")
+    # entry a[u, v] > 0 is a directed edge u -> v; the heap-based search runs in Rust (graph_algos::Graph)
+    from .oxideon import _dijkstra
 
-    for _ in range(n):
-        unvisited_dists = np.where(visited, np.inf, dist)
-        u = int(np.argmin(unvisited_dists))
-        if np.isinf(dist[u]):
-            break
-        visited[u] = True
-
-        for v in range(n):
-            if a[u, v] > 0 and not visited[v]:
-                alt = dist[u] + a[u, v]
-                if alt < dist[v]:
-                    dist[v] = alt
-
-    return dist
+    u, v = np.nonzero(a > 0)
+    dist = _dijkstra(n, u.tolist(), v.tolist(), a[u, v].astype(np.float64).tolist(), int(source))
+    return np.asarray(dist, dtype=np.float32)
 
 
 def pagerank(
@@ -134,22 +138,19 @@ def pagerank(
         return rank.reshape([n])
 
     out_deg = np.sum(a, axis=1)
-    # Transition matrix M[j, i] = prob i -> j
-    m = np.zeros((n, n), dtype=np.float32)
-    for i in range(n):
-        if out_deg[i] > 0:
-            m[:, i] = a[i, :] / out_deg[i]
-        else:
-            m[:, i] = 1.0 / n
+    # Transition matrix M[j, i] = prob i -> j (dangling columns uniform), built in one shot (was a Python loop)
+    has_out = out_deg > 0
+    m = np.where(has_out[None, :], a.T / np.where(has_out, out_deg, 1.0)[None, :], 1.0 / n).astype(np.float32)
 
     rank = np.full(n, 1.0 / n, dtype=np.float32)
     teleport = (1.0 - damping) / n
 
     for _ in range(max_iter):
         new_rank = damping * (m @ rank) + teleport
-        if np.linalg.norm(new_rank - rank, ord=1) < tol:
+        converged = np.linalg.norm(new_rank - rank, ord=1) < tol
+        rank = new_rank  # keep the newest iterate, as the Tensor path does
+        if converged:
             break
-        rank = new_rank
 
     return _from_numpy(np.ascontiguousarray(rank, dtype=np.float32))
 

@@ -83,7 +83,7 @@ class RustTable:
         for text in texts.values():
             self._impl_blocks(text)
             self._macro_engines(text)
-            self._millennium(text)
+            self._foundry(text)
             self._pyfunctions(text)
             self._loss_macro(text)
 
@@ -156,7 +156,7 @@ class RustTable:
                     ret = f"PyResult<{ret}>" if kind.endswith("_res") else ret
                     self._record(cls, name, ([] if kind.startswith("assoc") else ["&self"]) + split_top(ps), ret, "")
 
-    def _millennium(self, text):
+    def _foundry(self, text):
         for m in re.finditer(r"^\s+(Py\w+)\((\w+), \"([^\"]+)\", (\w+)\);$", text, re.M):
             cls, fn = m.group(3), m.group(4)
             self._record(cls, "new", ["characteristic_scale: f64", "coupling_parameter: f64"], "Self", "#[new]")
@@ -374,7 +374,7 @@ def _py_ann_to_str(ann):
         mod = getattr(ann, "__module__", "")
         if mod == "builtins" and ann.__name__ in _PY_SAFE_TYPES:
             return ann.__name__
-        if ann.__name__ == "Tensor" and mod.split(".")[0] == "oxideon":
+        if ann.__name__ in ("Tensor", "NdArray") and mod.split(".")[0] == "oxideon":
             return "Tensor"
         return None
     if isinstance(ann, str):
@@ -537,6 +537,8 @@ def emit_class(name, cls, table, stats):
             continue
         if member.startswith("_") and member.endswith("_"):
             continue  # CPython Enum/internal sunder hooks vary across Python versions
+        if name == "Tensor" and member in METHODS:
+            continue  # earlier method spellings stay callable but are not part of the public surface
         raw = inspect.getattr_static(cls, member)
         ptypes, ret = types_of(member)
         if isinstance(raw, staticmethod):
@@ -811,7 +813,17 @@ def main():
         "from . import vectorization as vectorization",
         "from .tensor_utils import *  # noqa: F401, F403",
         "from . import tensor_utils as tensor_utils",
-        "from . import tensor_methods as tensor_methods  # adds PyTorch-style Tensor methods",
+        "from . import tensor_methods as tensor_methods  # adds the method forms of module functions",
+        "from .toolkit import *  # noqa: F401, F403",
+        "from . import toolkit as toolkit",
+        "from . import crypto as crypto",
+        "from . import control as control",
+        "from . import imaging as imaging",
+        "from . import reparam as reparam",
+        "from . import layers_more as layers_more  # also registers its layers in oxideon.nn",
+        "from .layers_more import *  # noqa: F401, F403",
+        "from .masked_array import MaskedArray",
+        "from .display import set_display, get_display, reset_display, display_style",
         "from . import diagnostics as diagnostics",
         "from . import cuda as cuda",
         "from . import mps as mps",
@@ -1168,6 +1180,7 @@ def main():
         if _e.startswith('    "') and _e.endswith('",'):
             _have.add(_e[5:-2])
     init_py[-2:-2] = ['    "' + s + '",' for s in submods if s not in _have]
+    init_py += ["from . import _naming as _naming_mod  # noqa: E402", "", "_naming_mod.apply(__name__)", ""]
     (PKG / "__init__.py").write_text("\n".join(init_py), encoding="utf-8", newline="\n")
 
     stats = {"typed": 0, "any": 0}
@@ -1185,15 +1198,16 @@ def main():
     ]
     for s in public:
         obj = getattr(ox, s)
+        rs = EARLIER.get(s, s)  # the Rust sources use the earlier spelling
         if inspect.isclass(obj):
-            stubs += emit_class(s, obj, table, stats)
+            stubs += emit_class(rs, obj, table, stats)
         elif callable(obj):
-            ptypes, ret = table.funcs.get(s, ({}, ""))
+            ptypes, ret = table.funcs.get(rs, ({}, ""))
             sig = getattr(obj, "__text_signature__", None)
             r = render_params(parse_textsig(sig), ptypes, table, None, False)
             ok = r is not None and sig is not None
             if ok:
-                rt = py_type(ret, table, None) if s in table.funcs else "Any"
+                rt = py_type(ret, table, None) if rs in table.funcs else "Any"
             else:
                 py = render_py_sig(obj, False)
                 if py is not None:
@@ -1205,11 +1219,32 @@ def main():
             stubs += [f"def {s}({r}) -> {rt}: ...", ""]
         else:
             stubs += [f"{s}: Any", ""]
-    text = "\n".join(stubs)
+    text = public_spelling(stubs)
     ast.parse(text)  # the stub must at least be valid Python
     (PKG / "__init__.pyi").write_text(text, encoding="utf-8", newline="\n")
     total = stats["typed"] + stats["any"]
     print(f"{len(public)} public symbols; {stats['typed']}/{total} signatures typed, {stats['any']} fall back to Any")
+
+
+from oxideon._naming import METHODS, NAMES  # noqa: E402
+
+EARLIER = {v: k for k, v in NAMES.items()}
+_RENAMED_CLASSES = re.compile(r"\b(" + "|".join(sorted((k for k in NAMES if k[:1].isupper()), key=len, reverse=True)) + r")\b")
+
+
+def public_spelling(lines):
+    """Spells renamed classes (in code, not docstrings) by their public names."""
+    out, in_doc = [], False
+    for ln in lines:
+        q = ln.count('"""')
+        if not in_doc:
+            code = ln.split('"""', 1)
+            code[0] = _RENAMED_CLASSES.sub(lambda m: NAMES[m.group(1)], code[0])
+            ln = '"""'.join(code)
+        if q % 2 == 1:
+            in_doc = not in_doc
+        out.append(ln)
+    return "\n".join(out)
 
 
 if __name__ == "__main__":

@@ -40,8 +40,9 @@ impl MikhalkinTropicalGeometryEngine {
                 "other_degree_e >= 1 and non-empty coeffs required".to_string(),
             ));
         }
-        let genus = (self.degree_d - 1) * self.degree_d.saturating_sub(2) / 2;
-        let bezout = self.degree_d * other_degree_e;
+        let ovf = || Error::Msg("result does not fit the return type (integer overflow)".to_string());
+        let genus = (self.degree_d - 1).checked_mul(self.degree_d.saturating_sub(2)).ok_or_else(ovf)? / 2;
+        let bezout = self.degree_d.checked_mul(other_degree_e).ok_or_else(ovf)?;
         let mut trop_val = f64::INFINITY;
         for (k, &c) in coeffs.iter().enumerate() {
             let term = c + (k as f64) * x;

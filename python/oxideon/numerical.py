@@ -1,17 +1,18 @@
 """Classical numerical methods: quadrature, interpolation, optimization, and physical constants.
 
 Implements:
-53. quad: Adaptive Simpson quadrature with Richardson error control
+53. quad: Adaptive Gauss-Kronrod (21-point) quadrature, infinite limits and endpoint singularities included
 54. gauss_legendre / fixed_quad: Golub-Welsch nodes/weights and fixed-order quadrature
 55. dblquad: Iterated adaptive quadrature over a 2-D region
 56. Interp1D: Piecewise 1-D interpolation (linear/nearest/previous/next)
 57. CubicSpline: C2 cubic spline with derivatives and exact integration
 58. minimize_scalar: Brent and golden-section scalar minimization
 59. curve_fit: Levenberg-Marquardt nonlinear least squares
-60. physical_constants: CODATA physical constants with scipy-compatible accessors
+60. physical_constants: CODATA physical constants with value/unit/precision accessors
 """
 
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple, Union
+import heapq
 import math
 import operator
 import warnings
@@ -87,6 +88,71 @@ def _check_finite_interval(a: Any, b: Any, name: str) -> Tuple[float, float]:
     return a_f, b_f
 
 
+# QUADPACK qk21: Kronrod nodes (descending, centre last), Kronrod weights, and the weights of the embedded 10-point
+# Gauss rule whose nodes are _GK21_X[1], _GK21_X[3], ..., _GK21_X[9].
+_GK21_X = (0.995657163025808080735527280689003, 0.973906528517171720077964012084452, 0.930157491355708226001207180059508,
+           0.865063366688984510732096688423493, 0.780817726586416897063717578345042, 0.679409568299024406234327365114874,
+           0.562757134668604683339000099272694, 0.433395394129247190799265943165784, 0.294392862701460198131126603103866,
+           0.148874338981631210884826001129720, 0.0)
+_GK21_WK = (0.011694638867371874278064396062192, 0.032558162307964727478818972459390, 0.054755896574351996031381300244580,
+            0.075039674810919952767043140916190, 0.093125454583697605535065465083366, 0.109387158802297641899210590325805,
+            0.123491976262065851077208043058880, 0.134709217311473325928054001771707, 0.142775938577060080797094273138717,
+            0.147739104901338491374841515972068, 0.149445554002916905664936468389821)
+_GK21_WG = (0.066671344308688137593568809893332, 0.149451349150580593145776339657697, 0.219086362515982043995534934228163,
+            0.269266719309996355091226921569469, 0.295524224714752870173892994651338)
+_EPS = 2.220446049250313e-16
+
+
+def _gk21(g: Callable[[float], float], a: float, b: float) -> Tuple[float, float]:
+    """One 21-point Gauss-Kronrod panel on [a, b] with QUADPACK's error estimate. Never evaluates the ends."""
+    c, h = 0.5 * (a + b), 0.5 * (b - a)
+    fc = _call_scalar_func(g, c, "quad")
+    resk, resg, resabs = _GK21_WK[10] * fc, 0.0, _GK21_WK[10] * abs(fc)
+    pairs = []
+    for j in range(10):
+        f1 = _call_scalar_func(g, c - h * _GK21_X[j], "quad")
+        f2 = _call_scalar_func(g, c + h * _GK21_X[j], "quad")
+        pairs.append((f1, f2))
+        resk += _GK21_WK[j] * (f1 + f2)
+        resabs += _GK21_WK[j] * (abs(f1) + abs(f2))
+        if j % 2 == 1:
+            resg += _GK21_WG[j // 2] * (f1 + f2)
+    reskh = 0.5 * resk
+    resasc = _GK21_WK[10] * abs(fc - reskh) + sum(_GK21_WK[j] * (abs(f1 - reskh) + abs(f2 - reskh)) for j, (f1, f2) in enumerate(pairs))
+    ah = abs(h)
+    err = abs((resk - resg) * h)
+    resasc *= ah
+    resabs *= ah
+    if resasc != 0.0 and err != 0.0:
+        err = resasc * min(1.0, (200.0 * err / resasc) ** 1.5)
+    if resabs > 2.2250738585072014e-308 / (50.0 * _EPS):
+        err = max(50.0 * _EPS * resabs, err)
+    return resk * h, err
+
+
+def _quad_gk(g: Callable[[float], float], a: float, b: float, epsabs: float, epsrel: float, limit: int) -> Tuple[float, float, bool]:
+    """Globally adaptive Gauss-Kronrod (QUADPACK QAG without extrapolation): always bisects the panel with the
+    largest error estimate until the total error meets max(epsabs, epsrel * |result|)."""
+    val, err = _gk21(g, a, b)
+    heap = [(-err, a, b, val)]
+    total, err_total = val, err
+    while err_total > max(epsabs, epsrel * abs(total)) and len(heap) < limit:
+        neg_e, a0, b0, v0 = heapq.heappop(heap)
+        m = 0.5 * (a0 + b0)
+        if not a0 < m < b0:  # the panel cannot be split further in floating point
+            heapq.heappush(heap, (neg_e, a0, b0, v0))
+            break
+        v1, e1 = _gk21(g, a0, m)
+        v2, e2 = _gk21(g, m, b0)
+        heapq.heappush(heap, (-e1, a0, m, v1))
+        heapq.heappush(heap, (-e2, m, b0, v2))
+        total += v1 + v2 - v0
+        err_total += e1 + e2 + neg_e
+    total = math.fsum(item[3] for item in heap)
+    err_total = math.fsum(-item[0] for item in heap)
+    return total, err_total, err_total > max(epsabs, epsrel * abs(total))
+
+
 def quad(
     f: Callable[[float], float],
     a: float,
@@ -94,23 +160,60 @@ def quad(
     epsabs: float = 1.49e-8,
     epsrel: float = 1.49e-8,
     limit: int = 200,
+    method: str = "gauss-kronrod",
 ) -> Tuple[float, float]:
-    """Adaptive Simpson quadrature of `f` over `[a, b]`.
+    """Adaptive quadrature of `f` over `[a, b]`; returns `(value, abserr)`.
 
-    Returns `(value, abserr)` like `scipy.integrate.quad`. Only finite
-    intervals are supported; reversed limits integrate with a negated sign.
-    Warns (RuntimeWarning) and returns the best estimate when `limit`
-    subdivisions are exhausted before the tolerance is met.
+    `method="gauss-kronrod"` (default): globally adaptive 21-point Gauss-Kronrod as in QUADPACK's QAG. It never
+    evaluates the interval ends, so integrable end-point singularities (1/sqrt(x), log(x) on [0, 1]) work, and
+    infinite limits are mapped to [0, 1] as in QAGI (x = a + (1 - t) / t). `method="simpson"`: the earlier adaptive
+    Simpson rule (finite intervals, ends evaluated). Reversed limits integrate with a negated sign. Warns
+    (RuntimeWarning) and returns the best estimate when `limit` subdivisions are exhausted before the tolerance is met.
     """
-    a_f, b_f = _check_finite_interval(a, b, "quad")
+    if method not in ("gauss-kronrod", "simpson"):
+        raise ValueError(f"quad: method must be 'gauss-kronrod' or 'simpson', got {method!r}")
+    if method == "simpson":
+        a_f, b_f = _check_finite_interval(a, b, "quad")
+    else:
+        try:
+            a_f, b_f = float(a), float(b)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"quad: interval ends must be real scalars, got {a!r}, {b!r}") from exc
+        if math.isnan(a_f) or math.isnan(b_f):
+            raise ValueError("quad: interval ends must not be NaN")
     _check_tolerances(epsabs, epsrel, "quad")
     limit = _check_limit(limit, "quad")
     if a_f == b_f:
         return 0.0, 0.0
     if a_f > b_f:
-        val, err = quad(f, b_f, a_f, epsabs=epsabs, epsrel=epsrel, limit=limit)
+        val, err = quad(f, b_f, a_f, epsabs=epsabs, epsrel=epsrel, limit=limit, method=method)
         return -val, err
+    if method == "simpson":
+        return _quad_simpson(f, a_f, b_f, epsabs, epsrel, limit)
 
+    if math.isinf(a_f) and math.isinf(b_f):
+        g = lambda t: (f((1.0 - t) / t) + f(-(1.0 - t) / t)) / (t * t)
+    elif math.isinf(b_f):
+        g = lambda t: f(a_f + (1.0 - t) / t) / (t * t)
+    elif math.isinf(a_f):
+        g = lambda t: f(b_f - (1.0 - t) / t) / (t * t)
+    else:
+        g = f
+    lo, hi = (0.0, 1.0) if (math.isinf(a_f) or math.isinf(b_f)) else (a_f, b_f)
+    total, err_total, short = _quad_gk(g, lo, hi, epsabs, epsrel, limit)
+    if short:
+        warnings.warn(
+            f"quad: maximum subdivisions (limit={limit}) reached; "
+            "result may not meet the requested tolerance",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return total, err_total
+
+
+def _quad_simpson(f: Callable[[float], float], a_f: float, b_f: float, epsabs: float, epsrel: float,
+                  limit: int) -> Tuple[float, float]:
+    """Adaptive Simpson rule with Richardson error control (`quad(..., method="simpson")`)."""
     fa = _call_scalar_func(f, a_f, "quad")
     fb = _call_scalar_func(f, b_f, "quad")
     m = 0.5 * (a_f + b_f)
@@ -147,7 +250,7 @@ def quad(
             f"quad: maximum subdivisions (limit={limit}) reached; "
             "result may not meet the requested tolerance",
             RuntimeWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
     return total, err_total
 
@@ -197,7 +300,7 @@ def dblquad(
 ) -> Tuple[float, float]:
     """Iterated integral of `f(y, x)` for x in [a, b], y in [gfun(x), hfun(x)].
 
-    Argument order matches `scipy.integrate.dblquad`. Returns `(value,
+    Evaluates the outer integral over `x` and inner integral over `y`. Returns `(value,
     abserr)` where the error estimate covers the outer integral; inner
     tolerances are inherited from `epsabs`/`epsrel`.
     """
@@ -234,13 +337,13 @@ class Interp1D:
     """Piecewise 1-D interpolation over strictly increasing nodes.
 
     `kind` is one of 'linear' ('slinear' alias), 'nearest', 'previous'
-    ('zero' alias), or 'next'. `y` may be shape (n,) or (n, m) with columns
+    ('zero' alias), 'next', or 'cubic' (the not-a-knot cubic spline, as scipy's interp1d; needs 4 nodes). `y` may be shape (n,) or (n, m) with columns
     interpolated independently. Out-of-domain queries raise unless
     `bounds_error=False`, in which case they return `fill_value`.
     """
 
     _KINDS = {"linear": "linear", "slinear": "linear", "nearest": "nearest",
-              "previous": "previous", "zero": "previous", "next": "next"}
+              "previous": "previous", "zero": "previous", "next": "next", "cubic": "cubic"}
 
     def __init__(
         self,
@@ -267,6 +370,10 @@ class Interp1D:
         self.y = yy if yy.ndim == 2 else yy[:, None]
         self.bounds_error = bool(bounds_error)
         self.fill_value = float(fill_value)
+        if self.kind == "cubic":
+            if n < 4:
+                raise ValueError(f"Interp1D: kind='cubic' needs at least 4 nodes, got {n}")
+            self._spline = CubicSpline(self.x, self.y, bc_type="not-a-knot")
 
     def __call__(self, x_new: Any) -> Any:
         is_tensor = isinstance(x_new, _Tensor)
@@ -308,6 +415,8 @@ class Interp1D:
         if self.kind == "next":
             idx = np.clip(np.searchsorted(self.x, flat, side="left"), 0, n - 1)
             return self.y[idx]
+        if self.kind == "cubic":
+            return self._spline(flat)
         idx = np.clip(np.searchsorted(self.x, flat, side="right") - 1, 0, n - 2)
         x0 = self.x[idx]
         x1 = self.x[idx + 1]
@@ -316,16 +425,19 @@ class Interp1D:
 
 
 class CubicSpline:
-    """C2 cubic spline through (x, y) with 'natural' or 'clamped' end conditions.
+    """C2 cubic spline through (x, y). End conditions (`bc_type`): 'natural' (zero second derivative, default),
+    'clamped' (zero slope), 'not-a-knot' (third derivative continuous at the second and second-to-last knots,
+    scipy's default; a line for 2 points, the parabola for 3) or 'periodic' (needs y[0] == y[-1]; first and second
+    derivatives match across the ends).
 
-    `y` may be shape (n,) or (n, m). Exact on cubic polynomials. `extrapolate`
-    mirrors scipy (end-polynomial evaluation outside the domain); with
+    `y` may be shape (n,) or (n, m). Exact on cubic polynomials. `extrapolate=True`
+    evaluates the end polynomials outside the domain; with
     `extrapolate=False` out-of-domain queries raise ValueError.
     """
 
     def __init__(self, x: Any, y: Any, bc_type: str = "natural", extrapolate: bool = True):
-        if bc_type not in ("natural", "clamped"):
-            raise ValueError(f"CubicSpline: bc_type must be 'natural' or 'clamped', got {bc_type!r}")
+        if bc_type not in ("natural", "clamped", "not-a-knot", "periodic"):
+            raise ValueError(f"CubicSpline: bc_type must be 'natural', 'clamped', 'not-a-knot' or 'periodic', got {bc_type!r}")
         xs = _as_numpy_1d(x, "CubicSpline x")
         yy = y.to_numpy() if isinstance(y, _Tensor) else np.asarray(y, dtype=np.float64)
         yy = np.asarray(yy, dtype=np.float64)
@@ -352,14 +464,23 @@ class CubicSpline:
         if bc_type == "natural":
             diag[0] = diag[-1] = 1.0
             rhs[0] = rhs[-1] = 0.0
-        else:  # clamped: zero end slopes
+            moments = CubicSpline._thomas(lower, diag, upper, rhs)
+        elif bc_type == "clamped":  # zero end slopes
             diag[0] = 2.0 * h[0]
             upper[0] = h[0]
             rhs[0] = 6.0 * ((target[1] - target[0]) / h[0])
             lower[-1] = h[-1]
             diag[-1] = 2.0 * h[-1]
             rhs[-1] = 6.0 * (-(target[-1] - target[-2]) / h[-1])
-        moments = CubicSpline._thomas(lower, diag, upper, rhs)
+            moments = CubicSpline._thomas(lower, diag, upper, rhs)
+        elif bc_type == "not-a-knot":
+            moments = CubicSpline._not_a_knot_moments(h, target, rhs)
+        else:
+            if not np.allclose(target[0], target[-1], rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(target).max()))):
+                raise ValueError("CubicSpline: bc_type='periodic' needs y[0] == y[-1]")
+            target = target.copy()
+            target[-1] = target[0]
+            moments = CubicSpline._periodic_moments(h, target)
         self._coeffs = np.empty((n - 1, 4, moments.shape[1]), dtype=np.float64)
         m0, m1 = moments[:-1], moments[1:]
         y0, y1 = target[:-1], target[1:]
@@ -368,6 +489,63 @@ class CubicSpline:
         self._coeffs[:, 1] = (y1 - y0) / hh - hh * (2.0 * m0 + m1) / 6.0
         self._coeffs[:, 2] = m0 / 2.0
         self._coeffs[:, 3] = (m1 - m0) / (6.0 * hh)
+
+    @staticmethod
+    def _not_a_knot_moments(h: np.ndarray, y: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+        """Second derivatives M with a continuous third derivative at x[1] and x[-2]: h1 M0 - (h0 + h1) M1 + h0 M2 = 0 (and the
+        mirror row), eliminated into the first and last interior equations so the system stays tridiagonal."""
+        n = h.shape[0] + 1
+        if n == 2:  # a straight line
+            return np.zeros((2, y.shape[1]))
+        if n == 3:  # the parabola through the three points: constant second derivative
+            dd = ((y[2] - y[1]) / h[1] - (y[1] - y[0]) / h[0]) / (h[0] + h[1])
+            return np.repeat(2.0 * dd[None, :], 3, axis=0)
+        k = n - 2  # unknowns M1 .. M_{n-2}
+        lo, di, up = h[1:k].copy(), 2.0 * (h[:-1] + h[1:]), h[1:k].copy()
+        a0, a1 = h[0], h[1]
+        di[0] = (a0 + a1) * (a0 + 2.0 * a1) / a1
+        up[0] = (a1 * a1 - a0 * a0) / a1
+        b0, b1 = h[-2], h[-1]
+        di[-1] = (b0 + b1) * (2.0 * b0 + b1) / b0
+        lo[-1] = (b0 * b0 - b1 * b1) / b0
+        inner = CubicSpline._thomas(lo, di, up, rhs[1:-1])
+        m = np.empty((n, y.shape[1]))
+        m[1:-1] = inner
+        m[0] = ((a0 + a1) * inner[0] - a0 * inner[1]) / a1
+        m[-1] = ((b0 + b1) * inner[-1] - b1 * inner[-2]) / b0
+        return m
+
+    @staticmethod
+    def _periodic_moments(h: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Second derivatives of the periodic spline: a cyclic tridiagonal system in M0 .. M_{n-2} (M_{n-1} = M0),
+        solved with Sherman-Morrison around the Thomas algorithm."""
+        n = h.shape[0] + 1
+        N = n - 1
+        hp = np.roll(h, 1)  # h_{i-1}, wrapping to the last interval for i = 0
+        slope = (y[1:] - y[:-1]) / h[:, None]
+        r = 6.0 * (slope - np.roll(slope, 1, axis=0))
+        b = 2.0 * (hp + h)
+        if N <= 3:  # tiny: dense solve
+            A = np.zeros((N, N))
+            for i in range(N):
+                A[i, i] += b[i]
+                A[i, (i - 1) % N] += hp[i]
+                A[i, (i + 1) % N] += h[i]
+            mm = np.linalg.solve(A, r)
+        else:
+            lower, upper = hp[1:].copy(), h[:-1].copy()
+            alpha, beta = h[-1], hp[0]  # A[N-1, 0] and A[0, N-1]
+            gamma = -b[0]
+            bb = b.copy()
+            bb[0] -= gamma
+            bb[-1] -= alpha * beta / gamma
+            x = CubicSpline._thomas(lower, bb, upper, r)
+            u = np.zeros((N, 1))
+            u[0, 0], u[-1, 0] = gamma, alpha
+            z = CubicSpline._thomas(lower, bb, upper, u)
+            fact = (x[0] + beta * x[-1] / gamma) / (1.0 + z[0, 0] + beta * z[-1, 0] / gamma)
+            mm = x - z * fact[None, :]
+        return np.vstack([mm, mm[:1]])
 
     @staticmethod
     def _thomas(lower: np.ndarray, diag: np.ndarray, upper: np.ndarray, rhs: np.ndarray) -> np.ndarray:
@@ -599,7 +777,7 @@ def curve_fit(
     tol: float = 1e-8,
     absolute_sigma: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Levenberg-Marquardt nonlinear least squares (scipy `curve_fit` calling convention).
+    """Levenberg-Marquardt nonlinear least squares.
 
     Fits `ydata = f(xdata, *params)` starting from `p0`. Returns `(popt,
     pcov)`; raises RuntimeError if the iteration budget is exhausted.
@@ -732,12 +910,12 @@ physical_constants: Dict[str, Constant] = {
 
 
 def value(key: str) -> float:
-    """Value of the named physical constant (KeyError if unknown, like scipy)."""
+    """Value of the named physical constant (raises KeyError if unknown)."""
     return physical_constants[key].value
 
 
 def unit(key: str) -> str:
-    """Unit string of the named physical constant (KeyError if unknown, like scipy)."""
+    """Unit string of the named physical constant (raises KeyError if unknown)."""
     return physical_constants[key].unit
 
 

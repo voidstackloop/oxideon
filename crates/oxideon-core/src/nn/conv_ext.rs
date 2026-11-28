@@ -1,6 +1,6 @@
 //! Convolution and pooling pieces the layer set lacked: grouped / depthwise [`conv1d_grouped`],
 //! [`max_pool2d_with_indices`] with its inverse [`max_unpool2d`], [`adaptive_max_pool`] for any number of spatial
-//! dimensions, and the [`Fold`] / [`Unfold`] modules (`torch.nn.Fold`, `torch.nn.Unfold`).
+//! dimensions, and the [`Fold`] / [`Unfold`] modules.
 
 use super::Module;
 use crate::error::{Error, Result};
@@ -25,7 +25,7 @@ pub fn conv1d_grouped(
 }
 
 /// Max pooling that also returns, for every output element, the flat index (`row * W + col`) of its maximum within
-/// the input plane (`torch.nn.functional.max_pool2d(return_indices=True)`). The values are differentiable.
+/// the input plane. The values are differentiable.
 pub fn max_pool2d_with_indices(
     x: &Tensor,
     kernel: (usize, usize),
@@ -71,7 +71,7 @@ pub fn max_pool2d_with_indices(
 }
 
 /// Puts the pooled `values` back at their `indices` in a zero tensor of `output_size = (H, W)`
-/// (`torch.nn.functional.max_unpool2d`).
+/// 
 pub fn max_unpool2d(values: &Tensor, indices: &Tensor, output_size: (usize, usize)) -> Result<Tensor> {
     if values.ndim() != 4 || values.shape() != indices.shape() {
         return Err(Error::Msg("max_unpool2d: values and indices must be [N, C, H', W'] of the same shape".into()));
@@ -89,7 +89,7 @@ pub fn max_unpool2d(values: &Tensor, indices: &Tensor, output_size: (usize, usiz
         .reshape(&[n, c, output_size.0, output_size.1])
 }
 
-/// Adaptive max pooling of `[N, C, spatial...]` to `output_size` (`None` keeps a dimension). Windows follow PyTorch:
+/// Adaptive max pooling of `[N, C, spatial...]` to `output_size` (`None` keeps a dimension). Windows follow the reference library:
 /// `[floor(i * in / out), ceil((i + 1) * in / out))`.
 pub fn adaptive_max_pool(x: &Tensor, output_size: &[Option<usize>]) -> Result<Tensor> {
     if x.ndim() < 3 || output_size.len() != x.ndim() - 2 {
@@ -143,7 +143,7 @@ impl Module for Fold {
     }
 }
 
-/// Output length of one pooled dimension (`torch.nn.functional.max_pool*d`), with `ceil_mode`'s rule that the last
+/// Output length of one pooled dimension, with `ceil_mode`'s rule that the last
 /// window must start inside the input or its left padding.
 fn pooled_len(len: usize, kernel: usize, stride: usize, pad: usize, dil: usize, ceil_mode: bool) -> Result<usize> {
     let span = (len + 2 * pad) as isize - (dil * (kernel - 1)) as isize - 1;
@@ -161,7 +161,7 @@ fn pooled_len(len: usize, kernel: usize, stride: usize, pad: usize, dil: usize, 
 }
 
 /// Finds, for every output position of every plane, the flat spatial index of its window's maximum (the first
-/// maximum; a NaN is taken over any number, as the PyTorch CPU kernel does), then gathers the values from `x`, so they
+/// maximum; a NaN is taken over any number, as the reference library CPU kernel does), then gathers the values from `x`, so they
 /// stay differentiable. `windows[o]` lists the in-bounds flat input indices of output position `o`.
 fn pool_by_windows(x: &Tensor, nd: usize, out_shape: &[usize], windows: Vec<Vec<usize>>) -> Result<(Tensor, Tensor)> {
     let shape = x.shape().to_vec();
@@ -221,7 +221,7 @@ fn unravel(mut o: usize, dims: &[usize]) -> Vec<usize> {
 
 /// Max pooling over the last `kernel.len()` (1 to 3) dimensions with stride, padding, dilation and `ceil_mode`,
 /// returning the values (differentiable) and the indices of the maxima in the flattened spatial input, like
-/// `torch.nn.functional.max_pool{1,2,3}d(..., return_indices=True)`.
+/// `max_pool{1,2,3}d(..., return_indices=True)`.
 pub fn max_pool_nd_with_indices(
     x: &Tensor,
     kernel: &[usize],
@@ -276,7 +276,7 @@ pub fn max_pool_nd_with_indices(
 }
 
 /// Adaptive max pooling over the last `output_size.len()` (1 to 3) dimensions with the indices of the maxima, like
-/// `torch.nn.functional.adaptive_max_pool{1,2,3}d(..., return_indices=True)`: output position `o` of a dimension of
+/// `adaptive_max_pool{1,2,3}d(..., return_indices=True)`: output position `o` of a dimension of
 /// length `L` covers `[floor(o L / out), ceil((o + 1) L / out))`.
 pub fn adaptive_max_pool_nd_with_indices(x: &Tensor, output_size: &[usize]) -> Result<(Tensor, Tensor)> {
     let nd = output_size.len();
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn unpool_assigns_when_windows_overlap() {
-        // the element 5 is the maximum of both overlapping windows; PyTorch writes it once (not 10)
+        // the element 5 is the maximum of both overlapping windows; the reference library writes it once (not 10)
         let x = Tensor::from_slice(&[1.0f64, 5.0, 2.0], &[1, 1, 1, 3]).unwrap();
         let (v, i) = max_pool2d_with_indices(&x, (1, 2), (1, 1), (0, 0)).unwrap();
         assert_eq!(vals(&max_unpool2d(&v, &i, (1, 3)).unwrap()), vec![0.0, 5.0, 0.0]);

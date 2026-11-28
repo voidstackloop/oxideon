@@ -1,6 +1,7 @@
 //! Experimentation and causal-inference helpers: multiple-testing corrections ([`bonferroni`], [`holm`],
 //! [`benjamini_hochberg`]), [`two_proportion_ztest`], power / sample-size calculations, inverse-propensity-weighted
-//! [`ipw_ate`], [`diff_in_diff`], and two-stage least squares ([`two_sls`]).
+//! [`ipw_ate`], [`diff_in_diff`], two-stage least squares ([`two_sls`]), and linear NOTEARS DAG learning
+//! ([`notears_linear`]).
 
 use crate::classical::Matrix;
 use crate::error::{Error, Result};
@@ -193,6 +194,209 @@ pub fn two_sls(y: &[f64], endog: &Matrix, exog: &Matrix, instruments: &Matrix) -
     ols(&stage2, y).ok_or_else(|| Error::Msg("two_sls: singular second stage".into()))
 }
 
+fn sq_matmul(a: &[f64], b: &[f64], d: usize) -> Vec<f64> {
+    let mut c = vec![0.0; d * d];
+    for i in 0..d {
+        for k in 0..d {
+            let aik = a[i * d + k];
+            if aik == 0.0 {
+                continue;
+            }
+            for j in 0..d {
+                c[i * d + j] += aik * b[k * d + j];
+            }
+        }
+    }
+    c
+}
+
+/// exp(A) for a matrix with non-negative entries (the NOTEARS `W o W`): every Taylor term is non-negative, so
+/// scaling to norm <= 1/2, a 20-term series and repeated squaring is accurate to rounding.
+fn expm_nonneg(a: &[f64], d: usize) -> Vec<f64> {
+    let norm = (0..d).map(|j| (0..d).map(|i| a[i * d + j].abs()).sum::<f64>()).fold(0.0, f64::max);
+    let s = if norm > 0.5 { (norm / 0.5).log2().ceil().min(1000.0) as i32 } else { 0 };
+    let scale = 0.5f64.powi(s);
+    let a_s: Vec<f64> = a.iter().map(|v| v * scale).collect();
+    let mut res = vec![0.0; d * d];
+    let mut term = vec![0.0; d * d];
+    for i in 0..d {
+        res[i * d + i] = 1.0;
+        term[i * d + i] = 1.0;
+    }
+    for k in 1..=20 {
+        term = sq_matmul(&term, &a_s, d);
+        let inv_k = 1.0 / k as f64;
+        for (r, t) in res.iter_mut().zip(term.iter_mut()) {
+            *t *= inv_k;
+            *r += *t;
+        }
+    }
+    for _ in 0..s {
+        res = sq_matmul(&res, &res, d);
+    }
+    res
+}
+
+/// Smooth part of the NOTEARS augmented Lagrangian and its gradient:
+/// `0.5 tr((I - W)^T S (I - W)) + rho/2 h^2 + alpha h` with `h = tr(exp(W o W)) - d`. Returns (value, grad, h).
+fn notears_smooth(w: &[f64], s: &[f64], d: usize, rho: f64, alpha: f64) -> (f64, Vec<f64>, f64) {
+    let mut r = vec![0.0; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            r[i * d + j] = if i == j { 1.0 } else { 0.0 } - w[i * d + j];
+        }
+    }
+    let sr = sq_matmul(s, &r, d);
+    let loss = 0.5 * r.iter().zip(&sr).map(|(a, b)| a * b).sum::<f64>();
+    let ww: Vec<f64> = w.iter().map(|v| v * v).collect();
+    let e = expm_nonneg(&ww, d);
+    let h = (0..d).map(|i| e[i * d + i]).sum::<f64>() - d as f64;
+    let coef = rho * h + alpha;
+    let mut grad = vec![0.0; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            if i != j {
+                grad[i * d + j] = -sr[i * d + j] + coef * 2.0 * e[j * d + i] * w[i * d + j];
+            }
+        }
+    }
+    (loss + 0.5 * rho * h * h + alpha * h, grad, h)
+}
+
+fn l1_offdiag(w: &[f64]) -> f64 {
+    w.iter().map(|v| v.abs()).sum()
+}
+
+/// Minimizes smooth + lambda1 * |W|_1 (diagonal fixed at 0) from `w0` with monotone FISTA and backtracking.
+// ponytail: first-order inner solver, O(d^3) per step; L-BFGS-B on the split W+ - W- (the reference) if large-d
+// runs need fewer iterations.
+fn notears_inner(w0: &[f64], s: &[f64], d: usize, rho: f64, alpha: f64, lambda1: f64) -> Vec<f64> {
+    let prox = |v: &[f64], thr: f64| -> Vec<f64> {
+        let mut out: Vec<f64> = v.iter().map(|x| x.signum() * (x.abs() - thr).max(0.0)).collect();
+        for i in 0..d {
+            out[i * d + i] = 0.0;
+        }
+        out
+    };
+    let mut w = w0.to_vec();
+    let (fw, _, _) = notears_smooth(&w, s, d, rho, alpha);
+    let mut obj_w = fw + lambda1 * l1_offdiag(&w);
+    let mut y = w.clone();
+    let mut t = 1.0f64;
+    let mut lip = 1.0f64;
+    for _ in 0..5000 {
+        let (fy, gy, _) = notears_smooth(&y, s, d, rho, alpha);
+        let (z, fz) = loop {
+            let step: Vec<f64> = y.iter().zip(&gy).map(|(a, g)| a - g / lip).collect();
+            let z = prox(&step, lambda1 / lip);
+            let (fz, _, _) = notears_smooth(&z, s, d, rho, alpha);
+            let mut lin = 0.0;
+            let mut sq = 0.0;
+            for k in 0..d * d {
+                let dz = z[k] - y[k];
+                lin += gy[k] * dz;
+                sq += dz * dz;
+            }
+            if fz.is_finite() && fz <= fy + lin + 0.5 * lip * sq + 1e-12 * fy.abs() {
+                break (z, fz);
+            }
+            lip *= 2.0;
+            if lip > 1e300 {
+                return w;
+            }
+        };
+        let grad_map = z.iter().zip(&y).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) * lip;
+        let obj_z = fz + lambda1 * l1_offdiag(&z);
+        let w_next = if obj_z <= obj_w { z.clone() } else { w.clone() };
+        let t_next = 0.5 * (1.0 + (1.0 + 4.0 * t * t).sqrt());
+        for k in 0..d * d {
+            y[k] = w_next[k] + (t / t_next) * (z[k] - w_next[k]) + ((t - 1.0) / t_next) * (w_next[k] - w[k]);
+        }
+        obj_w = obj_w.min(obj_z);
+        w = w_next;
+        t = t_next;
+        if grad_map <= 1e-7 {
+            break;
+        }
+    }
+    w
+}
+
+/// Linear NOTEARS (Zheng et al., NeurIPS 2018): learns a weighted DAG `W` (row-major `d x d`, `W[i][j]` is the edge
+/// i -> j) from `x` (row-major `n x d`) by minimizing `1/(2n) |X - XW|_F^2 + lambda1 |W|_1` subject to
+/// `tr(exp(W o W)) = d`, with the reference augmented-Lagrangian schedule; weights below `w_threshold` are zeroed.
+#[allow(clippy::too_many_arguments)]
+pub fn notears_linear(
+    x: &[f64],
+    n: usize,
+    d: usize,
+    lambda1: f64,
+    max_iter: usize,
+    h_tol: f64,
+    rho_max: f64,
+    w_threshold: f64,
+) -> Result<Vec<f64>> {
+    if n < 2 || d < 1 || x.len() != n * d {
+        return Err(Error::Msg(format!("notears_linear: need an n x d sample matrix with n >= 2, d >= 1 (got n = {n}, d = {d}, len = {})", x.len())));
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Msg("notears_linear: samples must be finite".into()));
+    }
+    if !(lambda1 >= 0.0 && lambda1.is_finite() && h_tol > 0.0 && rho_max > 1.0 && w_threshold >= 0.0) {
+        return Err(Error::Msg("notears_linear: need lambda1 >= 0, h_tol > 0, rho_max > 1, w_threshold >= 0".into()));
+    }
+    // centered sample covariance S = Xc^T Xc / n: the loss only ever needs it
+    let mut mean = vec![0.0; d];
+    for row in x.chunks_exact(d) {
+        for (m, v) in mean.iter_mut().zip(row) {
+            *m += v;
+        }
+    }
+    for m in &mut mean {
+        *m /= n as f64;
+    }
+    let mut s = vec![0.0; d * d];
+    for row in x.chunks_exact(d) {
+        for i in 0..d {
+            let ci = row[i] - mean[i];
+            for j in 0..d {
+                s[i * d + j] += ci * (row[j] - mean[j]);
+            }
+        }
+    }
+    for v in &mut s {
+        *v /= n as f64;
+    }
+
+    let mut w = vec![0.0; d * d];
+    let (mut rho, mut alpha, mut h) = (1.0f64, 0.0f64, f64::INFINITY);
+    for _ in 0..max_iter {
+        let mut w_new = w.clone();
+        let mut h_new = h;
+        while rho < rho_max {
+            w_new = notears_inner(&w, &s, d, rho, alpha, lambda1);
+            h_new = notears_smooth(&w_new, &s, d, 0.0, 0.0).2;
+            if h_new > 0.25 * h {
+                rho *= 10.0;
+            } else {
+                break;
+            }
+        }
+        w = w_new;
+        h = h_new;
+        alpha += rho * h;
+        if h <= h_tol || rho >= rho_max {
+            break;
+        }
+    }
+    for v in &mut w {
+        if v.abs() < w_threshold {
+            *v = 0.0;
+        }
+    }
+    Ok(w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +486,35 @@ mod tests {
         assert!((ols_beta - 1.5).abs() > 0.5, "OLS is biased: {ols_beta}");
         assert!((iv[1] - 1.5).abs() < 0.15, "2SLS {iv:?}");
         assert!(two_sls(&data.0, &data.1, &exog, &vec![vec![]; 5000]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod notears_tests {
+    use super::notears_linear;
+
+    #[test]
+    fn notears_recovers_a_chain_dag() {
+        // X0 ~ N(0,1), X1 = 1.5 X0 + e, X2 = -1.2 X1 + e (Box-Muller over a fixed LCG)
+        let (n, d) = (800usize, 3usize);
+        let mut state: u64 = 12345;
+        let mut unif = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        let mut normal = || (-2.0 * unif().ln()).sqrt() * (2.0 * std::f64::consts::PI * unif()).cos();
+        let mut x = vec![0.0; n * d];
+        for r in 0..n {
+            let x0 = normal();
+            let x1 = 1.5 * x0 + normal();
+            let x2 = -1.2 * x1 + normal();
+            x[r * d..r * d + d].copy_from_slice(&[x0, x1, x2]);
+        }
+        let w = notears_linear(&x, n, d, 0.05, 100, 1e-8, 1e16, 0.3).unwrap();
+        let support: Vec<bool> = w.iter().map(|v| *v != 0.0).collect();
+        let expect = [false, true, false, false, false, true, false, false, false];
+        assert_eq!(support, expect, "w = {w:?}");
+        assert!((w[1] - 1.5).abs() < 0.2 && (w[5] + 1.2).abs() < 0.2, "w = {w:?}");
+        assert!(notears_linear(&x[..3], 1, 3, 0.05, 10, 1e-8, 1e16, 0.3).is_err());
     }
 }

@@ -104,7 +104,7 @@ class EGNNCoordinateUpdate(Module):
         trans_w = self.phi_x(m_ij).reshape([n, n, 1])
 
         # Mask out self-loops (i == j)
-        off_diag_mask = _from_numpy((1.0 - np.eye(n, dtype=np.float32)).reshape(n, n, 1))
+        off_diag_mask = _from_numpy((1.0 - np.eye(n)).reshape(n, n, 1)).to(trans_w.dtype)
         trans_w_masked = trans_w * off_diag_mask
         coord_delta = (diff * trans_w_masked).sum(dim=1) * (1.0 / float(max(n - 1, 1)))
         coords_new = coords + coord_delta

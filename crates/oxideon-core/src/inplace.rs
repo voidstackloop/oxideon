@@ -1,8 +1,8 @@
-//! In-place tensor updates in the style of `torch.Tensor.add_` / `mul_` / `zero_` / `fill_` / `copy_` /
+//! In-place tensor updates in the style of `add_` / `mul_` / `zero_` / `fill_` / `copy_` /
 //! `clamp_` / `masked_fill_` / `uniform_` / `normal_`.
 //!
 //! The update replaces the tensor's values, so every other handle to the same tensor (clones, entries of
-//! `Module::parameters`) sees it. Like PyTorch, an in-place update is refused when it would corrupt autograd:
+//! `Module::parameters`) sees it. Like the reference library, an in-place update is refused when it would corrupt autograd:
 //! a leaf that requires gradients may only be modified under [`no_grad`](crate::tensor::no_grad), and a tensor that
 //! was produced by an operation (and so may be needed by a backward pass) cannot be modified while gradients are
 //! enabled. Views (non-contiguous tensors) are refused as well, because they would not update their base.
@@ -103,7 +103,7 @@ impl Tensor {
         self.write_inplace("normal_", &n)
     }
 
-    /// `self += alpha * other` (`torch.Tensor.add_(other, alpha=alpha)`), the building block of hand-written
+    /// `self += alpha * other`, the building block of hand-written
     /// optimizers.
     pub fn add_scaled_(&self, other: &Tensor, alpha: f64) -> Result<&Self> {
         self.write_inplace("add_scaled_", &self.detach().add(&other.detach().mul_scalar(alpha)?.to_dtype(self.dtype())?)?)

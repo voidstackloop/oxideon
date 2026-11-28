@@ -11,7 +11,7 @@ import math
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
-from .nn import Module, Linear, LayerNorm, GELU, Parameter, ModuleList, _check_repeats
+from .nn import Module, Linear, LayerNorm, GELU, Parameter, ModuleList, Dropout, _check_repeats
 
 
 def compute_laplacian_pe(adj: _Tensor, k: int = 8) -> _Tensor:
@@ -61,6 +61,12 @@ class GraphTransformerLayer(Module):
 
         if node_dim % num_heads != 0:
             raise ValueError(f"node_dim {node_dim} must be divisible by num_heads {num_heads}")
+        if not (0.0 <= float(dropout) < 1.0):
+            raise ValueError(f"dropout must be in [0, 1), got {dropout}")
+        # dropout was accepted and silently ignored; it now applies to the attention and feed-forward outputs
+        self.dropout = float(dropout)
+        self.attn_dropout = Dropout(p=self.dropout) if self.dropout > 0.0 else None
+        self.ffn_dropout = Dropout(p=self.dropout) if self.dropout > 0.0 else None
 
         self.q_proj = Linear(node_dim, node_dim)
         self.k_proj = Linear(node_dim, node_dim)
@@ -120,12 +126,16 @@ class GraphTransformerLayer(Module):
         attn_weights = scores.softmax(-1)  # [H, N, N]
         out = attn_weights.matmul(v).transpose(0, 1).reshape([num_nodes, self.node_dim])
         attn_out = self.out_proj(out)
+        if self.attn_dropout is not None:
+            attn_out = self.attn_dropout(attn_out)
 
         h_res = self.norm1(h + attn_out)
 
         ff_out = h_res
         for layer in self.ffn:
             ff_out = layer(ff_out)
+        if self.ffn_dropout is not None:
+            ff_out = self.ffn_dropout(ff_out)
 
         return self.norm2(h_res + ff_out)
 

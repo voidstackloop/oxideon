@@ -132,11 +132,11 @@ pub enum BinaryOp {
     Maximum,
     Minimum,
     Pow,
-    /// C-style remainder (sign of the dividend), `torch.fmod`.
+    /// C-style remainder (sign of the dividend), `fmod`.
     Fmod,
-    /// Python-style remainder (sign of the divisor), `torch.remainder`.
+    /// Python-style remainder (sign of the divisor), `remainder`.
     Remainder,
-    /// `floor(a / b)` evaluated exactly, `torch.floor_divide`.
+    /// `floor(a / b)` evaluated exactly, `floor_divide`.
     FloorDiv,
 }
 

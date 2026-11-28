@@ -6,6 +6,7 @@ Enables solving scientific forward and inverse differential equations via autogr
   - wave_equation_residual: Hyperbolic acoustic/wave equation residual (u_tt - c^2 * u_xx)
   - burgers_equation_residual: Non-linear viscous Burgers' fluid equation residual (u_t + u * u_x - nu * u_xx)
   - navier_stokes_2d_residual: Incompressible 2D Navier-Stokes momentum residuals
+  - navier_stokes_2d_continuity: Incompressibility (mass conservation) residual u_x + v_y
 """
 
 from typing import Tuple, Optional, Any, Callable
@@ -165,6 +166,12 @@ def navier_stokes_2d_residual(
     t_vyy = _to_t(v_yy)
     t_px = _to_t(p_x)
     t_py = _to_t(p_y)
+    terms = {"u": t_u, "v": t_v, "u_t": t_ut, "v_t": t_vt, "u_x": t_ux, "u_y": t_uy, "v_x": t_vx, "v_y": t_vy,
+             "u_xx": t_uxx, "u_yy": t_uyy, "v_xx": t_vxx, "v_yy": t_vyy, "p_x": t_px, "p_y": t_py}
+    shapes = {name: list(t.shape) for name, t in terms.items()}
+    if len({tuple(sh) for sh in shapes.values()}) != 1:
+        # a [N] term broadcast against [N, 1] terms gave an [N, N] residual and a meaningless loss
+        raise ValueError(f"Shape mismatch across Navier-Stokes inputs: {shapes}")
 
     inv_rho = 1.0 / float(rho)
     nu_f = float(nu)
@@ -175,7 +182,18 @@ def navier_stokes_2d_residual(
     return res_u, res_v
 
 
+def navier_stokes_2d_continuity(u_x: Any, v_y: Any) -> _Tensor:
+    """Incompressibility residual R = u_x + v_y (zero divergence); add mean(R^2) to the PINN loss next to the
+    momentum residuals, which alone do not enforce mass conservation."""
+    t_ux = u_x if isinstance(u_x, _Tensor) else _from_numpy(np.ascontiguousarray(u_x, dtype=np.float32))
+    t_vy = v_y if isinstance(v_y, _Tensor) else _from_numpy(np.ascontiguousarray(v_y, dtype=np.float32))
+    if list(t_ux.shape) != list(t_vy.shape):
+        raise ValueError(f"Shape mismatch: u_x {t_ux.shape} != v_y {t_vy.shape}")
+    return t_ux + t_vy
+
+
 __all__ = [
+    "navier_stokes_2d_continuity",
     "PINNLoss",
     "heat_equation_residual",
     "wave_equation_residual",

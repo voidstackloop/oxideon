@@ -26,12 +26,16 @@ class VectorQuantizer(Module):
         cb_init = np.random.uniform(-limit, limit, (num_embeddings, embedding_dim)).astype(np.float32)
         self.embedding = Parameter(_from_numpy(cb_init))
 
-    def forward(self, z: _Tensor) -> Tuple[_Tensor, np.ndarray, float]:
+    def forward(self, z: _Tensor) -> Tuple[_Tensor, np.ndarray, _Tensor]:
         """Args:
             z: Continuous latent tensor [batch, seq_len, embedding_dim]
 
         Returns:
-            Tuple of (quantized_tensor, discrete_indices, commitment_loss)
+            Tuple of (quantized_tensor, discrete_indices, vq_loss). ``vq_loss`` is the VQ-VAE objective
+            ``mean((sg(z) - e)^2) + commitment_cost * mean((z - sg(e))^2)`` as a scalar Tensor: the codebook term trains
+            the codebook and the commitment term pulls the encoder. It used to be a Python float (no gradient at all,
+            so adding it to a loss trained nothing), and the straight-through output also pushed the reconstruction
+            gradient into the codebook; the output is now the standard ``z + sg(e - z)``.
         """
         z_np = z.to_numpy()
         orig_shape = list(z_np.shape)
@@ -43,7 +47,7 @@ class VectorQuantizer(Module):
         if b * s == 0:
             out_tensor = _from_numpy(np.empty(orig_shape, dtype=np.float32))
             idx_shape = orig_shape[:-1] if len(orig_shape) > 1 else ()
-            return out_tensor, np.empty(idx_shape, dtype=np.int64), 0.0
+            return out_tensor, np.empty(idx_shape, dtype=np.int64), _from_numpy(np.zeros((), dtype=np.float32))
 
         flat_z = z_np.reshape(-1, d)  # [N, d]
         cb = self.embedding.to_numpy()  # [K, d]
@@ -55,16 +59,16 @@ class VectorQuantizer(Module):
         indices = np.argmin(dist, axis=1)
         n_tokens = len(indices)
 
-        # Differentiable codebook lookup via one-hot matmul + Straight-Through Estimator (STE)
-        one_hot = np.zeros((n_tokens, self.num_embeddings), dtype=np.float32)
-        one_hot[np.arange(n_tokens), indices] = 1.0
-        z_q_2d = _from_numpy(one_hot).matmul(self.embedding)  # [N, d], flows grad to self.embedding
+        # differentiable codebook lookup (index_select, not an [N, K] one-hot matmul)
+        z_q_2d = self.embedding.index_select(0, _from_numpy(indices.astype(np.int64)))  # [N, d]
+        z_flat = z.reshape([n_tokens, d])
+        diff_cb = z_q_2d - z_flat.detach()
+        diff_commit = z_flat - z_q_2d.detach()
+        loss = (diff_cb * diff_cb).mean() + (diff_commit * diff_commit).mean() * float(self.commitment_cost)
+
+        # straight-through estimator: value z_q, gradient passes to z unchanged
         z_q = z_q_2d.reshape(orig_shape)
-
-        # STE: value is z_q, gradient flows to both z and self.embedding
-        out_tensor = z + (z_q - z.detach())
-
-        loss = float(self.commitment_cost * np.mean((z_np - cb[indices].reshape(z_np.shape)) ** 2))
+        out_tensor = z + (z_q - z).detach()
         idx_out = indices.reshape(orig_shape[:-1]) if len(orig_shape) > 1 else indices
         return out_tensor, idx_out, loss
 
@@ -81,23 +85,25 @@ class AudioResidualVQ(Module):
             for _ in range(num_quantizers)
         ])
 
-    def forward(self, z: _Tensor) -> Tuple[_Tensor, List[np.ndarray], float]:
-        """Quantizes continuous latents by hierarchically encoding residual errors."""
+    def forward(self, z: _Tensor) -> Tuple[_Tensor, List[np.ndarray], _Tensor]:
+        """Quantizes continuous latents by hierarchically encoding residual errors (loss: summed stage VQ losses)."""
         z_curr = z
         quantized_sum: Optional[_Tensor] = None
         all_codes: List[np.ndarray] = []
-        total_loss = 0.0
+        total_loss: Optional[_Tensor] = None
 
         for vq in self.quantizers:
             q_stage, indices, stage_loss = vq(z_curr)
             quantized_sum = q_stage if quantized_sum is None else (quantized_sum + q_stage)
             all_codes.append(indices)
-            total_loss += stage_loss
+            total_loss = stage_loss if total_loss is None else total_loss + stage_loss
             # Next residual (detached quantized vector subtracted from z_curr)
             z_curr = z_curr - q_stage.detach()
 
         if quantized_sum is None:
             quantized_sum = z * 0.0
+        if total_loss is None:
+            total_loss = _from_numpy(np.zeros((), dtype=np.float32))
         return quantized_sum, all_codes, total_loss
 
 
@@ -117,10 +123,8 @@ class AudioEncoder1D(Module):
         b, l = x.shape[0], x.shape[-1]
         cropped_len = (l // self.downsample_rate) * self.downsample_rate
         if cropped_len < l:
-            # Differentiable crop via projection matrix
-            crop_mat = np.zeros((l, cropped_len), dtype=np.float32)
-            crop_mat[:cropped_len, :cropped_len] = np.eye(cropped_len, dtype=np.float32)
-            x_cropped = x.matmul(_from_numpy(crop_mat))
+            # differentiable crop; the old [L, L'] identity-matrix matmul was 1 GB for one second of 16 kHz audio
+            x_cropped = x.narrow(-1, 0, cropped_len)
         else:
             x_cropped = x
         framed = x_cropped.reshape([b, cropped_len // self.downsample_rate, self.in_channels * self.downsample_rate])

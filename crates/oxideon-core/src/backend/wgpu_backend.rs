@@ -819,7 +819,7 @@ impl WgpuStorage {
 
     /// Softmax or log-softmax over the last axis of an `F32` tensor, one workgroup per row, without leaving the device
     /// (the composed max / exp / sum / div path needs a host readback per call). Rows whose maximum is not finite follow the
-    /// IEEE result (NaN), as PyTorch. `None` for other dtypes and shapes the grid does not cover.
+    /// IEEE result (NaN), as the reference library. `None` for other dtypes and shapes the grid does not cover.
     pub fn softmax_last_axis(&self, layout: &Layout, log: bool) -> Result<Option<Self>> {
         let shape = layout.shape();
         let (Some(&n), true) = (shape.last(), self.dtype == DType::F32) else {
@@ -1106,7 +1106,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
         case 6u: { y = cos(x); }
         case 7u: { y = tanh(x); }
         case 8u: { y = 1.0 / (1.0 + exp(-x)); }
-        case 9u: { y = select(select(x, 0.0, x < 0.0), x, isnan_bits(x)); } // NaN passes through, like torch.relu
+        case 9u: { y = select(select(x, 0.0, x < 0.0), x, isnan_bits(x)); } // NaN passes through, like relu
         case 10u: { y = select(params.p0 * x, x, x > 0.0); }
         case 11u: { y = x / (1.0 + exp(-x)); }
         case 12u: { y = x * x; }
@@ -1125,7 +1125,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
         }
         case 23u: { y = floor(x); }
         case 24u: { y = ceil(x); }
-        // WGSL `round` rounds halves to even, which is what the CPU backend and PyTorch do
+        // WGSL `round` rounds halves to even, which is what the CPU backend and the reference library do
         case 25u: { y = round(x); }
         case 26u: { y = erf_approx(x); }
         case 27u: { y = select(0.0, 1.0, x == 0.0); }
@@ -1345,7 +1345,7 @@ fn isnan_bits(x: f32) -> bool {
 
 fn combine(a: f32, b: f32) -> f32 {
     switch params.op {
-        // a NaN operand makes the result NaN (torch.max / amax); plain max / min leave it unspecified
+        // a NaN operand makes the result NaN (max / amax); plain max / min leave it unspecified
         case 1u: { return select(max(a, b), a + b, isnan_bits(a) || isnan_bits(b)); }
         case 2u: { return select(min(a, b), a + b, isnan_bits(a) || isnan_bits(b)); }
         case 3u: { return a * b; }

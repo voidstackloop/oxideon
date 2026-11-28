@@ -36,7 +36,7 @@ def parse_events(path):
 
 
 def log_mel(x, spec_fn, fb):
-    mag = spec_fn(ox.from_numpy(x)).to_numpy()  # [freq, frames]
+    mag = spec_fn(ox.from_ndarray(x)).to_numpy()  # [freq, frames]
     return np.log(np.maximum(fb @ mag, 1e-5)).T.astype(np.float32)  # [frames, mels]
 
 

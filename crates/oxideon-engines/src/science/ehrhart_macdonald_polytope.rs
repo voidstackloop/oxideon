@@ -48,14 +48,13 @@ impl EhrhartMacdonaldPolytopeEngine {
         if dilation_t == 0 {
             return Err(Error::Msg("dilation_t must be >= 1".to_string()));
         }
-        let closed = (self.twice_area_2a * dilation_t * dilation_t
-            + self.boundary_points_b * dilation_t)
-            / 2
-            + 1;
-        let interior = (self.twice_area_2a * dilation_t * dilation_t
-            - self.boundary_points_b * dilation_t)
-            / 2
-            + 1;
+        // i128: 2A t^2 - b t is negative for small polygons at t = 1 (unit triangle 2A = 1, b = 3), and both
+        // terms overflow u64 for large t
+        let (a2, b, t) = (i128::from(self.twice_area_2a), i128::from(self.boundary_points_b), i128::from(dilation_t));
+        let at2 = a2.checked_mul(t).and_then(|v| v.checked_mul(t)).ok_or_else(|| Error::Msg("result does not fit the return type (integer overflow)".to_string()))?;
+        let bt = b.checked_mul(t).ok_or_else(|| Error::Msg("result does not fit the return type (integer overflow)".to_string()))?;
+        let closed = u64::try_from((at2 + bt) / 2 + 1).map_err(|_| Error::Msg("result does not fit the return type (integer overflow)".to_string()))?;
+        let interior = u64::try_from((at2 - bt) / 2 + 1).map_err(|_| Error::Msg("result does not fit the return type (integer overflow)".to_string()))?;
         Ok((closed, interior))
     }
 }

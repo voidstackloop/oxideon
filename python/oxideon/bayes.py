@@ -7,7 +7,7 @@ import math
 from typing import Optional, Tuple
 import numpy as np
 from .oxideon import Tensor, from_numpy as _from_numpy
-from .nn import Module, Parameter
+from .nn import Module, Parameter, _check_elements, _check_positive
 
 
 class BayesLinear(Module):
@@ -18,6 +18,11 @@ class BayesLinear(Module):
     """
     def __init__(self, in_features: int, out_features: int, prior_std: float = 1.0):
         super().__init__()
+        in_features = _check_positive("in_features", in_features)
+        out_features = _check_positive("out_features", out_features)
+        _check_elements("in_features * out_features", in_features * out_features)
+        if not (float(prior_std) > 0.0 and math.isfinite(float(prior_std))):
+            raise ValueError(f"prior_std must be finite and > 0, got {prior_std}")
         self.in_features = in_features
         self.out_features = out_features
         self.prior_std = float(prior_std)
@@ -75,6 +80,10 @@ class BayesLinear(Module):
 class ELBOLoss:
     """Differentiable Evidence Lower Bound (ELBO) loss combining empirical loss and beta-weighted KL divergence."""
     def __init__(self, beta: float = 1.0, criterion: str = "mse"):
+        if criterion not in ("mse", "bce"):
+            raise ValueError(f"criterion must be 'mse' or 'bce', got {criterion!r}")  # was only caught on first call
+        if not float(beta) >= 0.0:
+            raise ValueError(f"beta must be >= 0, got {beta}")
         self.beta = float(beta)
         self.criterion = criterion
 
@@ -106,10 +115,11 @@ class BayesPredictor:
 
     def predict(self, x: Tensor) -> Tuple[Tensor, Tensor]:
         """Runs M stochastic forward passes; returns mean prediction and epistemic variance."""
+        from .primitives import no_grad
         samples = []
-        for _ in range(self.num_samples):
-            pred = self.model(x).to_numpy()
-            samples.append(pred)
+        with no_grad():  # M forward passes for statistics only: no graph (each one used to be recorded)
+            for _ in range(self.num_samples):
+                samples.append(self.model(x).to_numpy())
 
         samples_arr = np.stack(samples, axis=0)
         mean_pred = np.mean(samples_arr, axis=0)

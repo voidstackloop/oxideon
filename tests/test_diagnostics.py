@@ -120,6 +120,10 @@ def test_precision_audit_finds_the_lossy_layer_and_restores_weights():
         def forward(self, x):
             return x.exp()
 
+    # seeded: the amplification check below depends on the weights (about 1.5% of random draws have the fc output
+    # feeding the largest exp rounded almost exactly), so an unseeded model failed whenever earlier tests left the
+    # global generator on such a draw
+    ox.manual_seed(0)
     m = Model()
     w = m.fc.weight.to_numpy().copy()
     r = dg.precision_audit(m, T(np.random.default_rng(1).standard_normal((4, 32))))

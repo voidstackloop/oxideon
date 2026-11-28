@@ -13,7 +13,36 @@ import math
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy, SparseCoo as _SparseCoo
-from .nn import Module, Parameter, _check_elements
+from .nn import Module, Parameter, _check_elements, _check_repeats
+
+
+def _segment_first_argmax(vals: np.ndarray, seg: np.ndarray, n_seg: int) -> np.ndarray:
+    """Row index (into `vals` [E, D]) of the first row reaching each segment's per-column max: shape [n_seg, D],
+    -1 where the segment has no rows (or only NaN)."""
+    e = vals.shape[0]
+    mx = np.full((n_seg,) + vals.shape[1:], -np.inf, dtype=np.float64)
+    if e:
+        np.maximum.at(mx, seg, vals)
+    first = np.full(mx.shape, e, dtype=np.int64)
+    if e:
+        cand = np.where(vals == mx[seg], np.arange(e).reshape((-1,) + (1,) * (vals.ndim - 1)), e)
+        np.minimum.at(first, seg, cand)
+    return np.where(first == e, -1, first)
+
+
+def _gather_rows_per_column(t: _Tensor, rows: np.ndarray) -> _Tensor:
+    """out[i, d] = t[rows[i, d], d] (0 where rows is -1), differentiable w.r.t. t [E, D]."""
+    e, d = t.shape[0], t.shape[1]
+    flat = np.where(rows < 0, 0, rows) * d + np.arange(d)[None, :]
+    out = t.reshape([e * d]).index_select(0, _from_numpy(np.ascontiguousarray(flat.ravel(), dtype=np.int64)))
+    out = out.reshape(list(rows.shape))
+    if (rows < 0).any():
+        out = out * _from_numpy((rows >= 0).astype(np.float32)).to(out.dtype)
+    return out
+
+
+def _coo_pairs(dst: np.ndarray, src: np.ndarray) -> List[Tuple[int, int]]:
+    return list(zip(dst.tolist(), src.tolist()))
 
 
 class GraphData:
@@ -308,8 +337,7 @@ class GCNConv(Module):
         deg_inv_sqrt = np.power(np.maximum(deg, 1e-12), -0.5)
 
         edge_weight = deg_inv_sqrt[src] * deg_inv_sqrt[dst]
-        pairs = [(int(dst[i]), int(src[i])) for i in range(num_edges)]
-        sp_adj = _SparseCoo(pairs, [float(v) for v in edge_weight], (num_nodes, num_nodes))
+        sp_adj = _SparseCoo(_coo_pairs(dst, src), edge_weight.astype(np.float64).tolist(), (num_nodes, num_nodes))
 
         out = sp_adj @ h
 
@@ -371,41 +399,39 @@ class GATConv(Module):
         src, dst = edge_index[0], edge_index[1]
         num_edges = len(src)
 
+        hh, f = self.heads, self.out_features
         # 1. Project node features
         h = x @ self.weight
-        h_np = h.to_numpy().reshape(num_nodes, self.heads, self.out_features)
+        h3 = h.reshape([num_nodes, hh, f])
 
-        # 2. Compute attention coefficients
-        att_np = self.att.to_numpy()
-        a_src = att_np[:, : self.out_features]
-        a_dst = att_np[:, self.out_features :]
+        # 2. Attention logits e_ij = LeakyReLU(a_src . h_j + a_dst . h_i), all Tensor ops. They used to be computed
+        # in numpy from h.to_numpy() and att.to_numpy(): `att` never received a gradient (the attention never
+        # trained) and no gradient flowed through the attention weights to x or `weight`.
+        a_src = self.att.narrow(1, 0, f).reshape([1, hh, f])
+        a_dst = self.att.narrow(1, f, f).reshape([1, hh, f])
+        alpha_src = (h3 * a_src).sum(-1)  # [N, H]
+        alpha_dst = (h3 * a_dst).sum(-1)
+        src_t = _from_numpy(np.ascontiguousarray(src, dtype=np.int64))
+        dst_t = _from_numpy(np.ascontiguousarray(dst, dtype=np.int64))
+        e = alpha_src.index_select(0, src_t) + alpha_dst.index_select(0, dst_t)  # [E, H]
+        e = e.relu() - (e * -1.0).relu() * float(self.negative_slope)
 
-        alpha_src = np.sum(h_np * a_src[None, :, :], axis=-1)
-        alpha_dst = np.sum(h_np * a_dst[None, :, :], axis=-1)
+        # 3. Softmax over each target's incoming edges; shifting by the (constant) per-target max keeps exp finite
+        # without the old clip to [-20, 20], which changed the weights once logits passed 20
+        e_np = e.detach().to_numpy().astype(np.float64)
+        seg_max = np.full((num_nodes, hh), -np.inf)
+        np.maximum.at(seg_max, dst, e_np)
+        ex = (e - _from_numpy(np.ascontiguousarray(seg_max[dst], dtype=np.float32)).to(e.dtype)).exp()
+        denom = _from_numpy(np.zeros((num_nodes, hh), dtype=np.float32)).to(ex.dtype).index_add(0, dst_t, ex)
+        alpha = ex / denom.index_select(0, dst_t)  # [E, H]
 
-        edge_alpha = alpha_src[src] + alpha_dst[dst]
-        edge_alpha = np.where(edge_alpha >= 0, edge_alpha, edge_alpha * self.negative_slope)
-
-        exp_alpha = np.exp(np.clip(edge_alpha, -20.0, 20.0))
-        sum_exp = np.zeros((num_nodes, self.heads), dtype=np.float32)
-        np.add.at(sum_exp, dst, exp_alpha)
-        norm_alpha = exp_alpha / np.maximum(sum_exp[dst], 1e-12)
-
-        # 3. Differentiable sparse message aggregation per head in O(E) complexity
-        head_outs = []
-        pairs = [(int(dst[i]), int(src[i])) for i in range(num_edges)]
-        for k in range(self.heads):
-            h_k = h.narrow(1, k * self.out_features, self.out_features)
-            sp_att = _SparseCoo(pairs, [float(v) for v in norm_alpha[:, k]], (num_nodes, num_nodes))
-            head_outs.append(sp_att @ h_k)
-
+        # 4. Weighted messages scattered to their targets
+        msg = h3.index_select(0, src_t) * alpha.reshape([num_edges, hh, 1])
+        agg = _from_numpy(np.zeros((num_nodes, hh, f), dtype=np.float32)).to(msg.dtype).index_add(0, dst_t, msg)
         if self.concat:
-            out = _Tensor.cat(head_outs, dim=-1) if len(head_outs) > 1 else head_outs[0]
+            out = agg.reshape([num_nodes, hh * f])
         else:
-            out = head_outs[0]
-            for ho in head_outs[1:]:
-                out = out + ho
-            out = out * (1.0 / float(self.heads))
+            out = agg.sum(1) * (1.0 / float(hh))
 
         if self.bias is not None:
             out = out + self.bias
@@ -458,22 +484,20 @@ class GraphSAGEConv(Module):
         num_edges = len(src)
 
         if self.aggr == "max":
-            x_np = x.to_numpy()
-            neigh_np = np.full_like(x_np, -np.inf)
-            if num_edges > 0:
-                np.maximum.at(neigh_np, dst, x_np[src])
-            neigh_np = np.where(np.isneginf(neigh_np), 0.0, neigh_np)
-            neigh = _from_numpy(np.ascontiguousarray(neigh_np, dtype=np.float32))
+            # per-feature max over incoming neighbours as a gather at the arg-max (0 for nodes without any): the
+            # old numpy maximum produced a constant, so no gradient reached the neighbours' features
+            x_np = x.detach().to_numpy()
+            rows = _segment_first_argmax(x_np[src], dst, num_nodes)  # edge index per (node, feature)
+            node_rows = np.where(rows < 0, -1, src[np.where(rows < 0, 0, rows)]) if num_edges else rows
+            neigh = _gather_rows_per_column(x, node_rows)
         else:
-            pairs = [(int(dst[i]), int(src[i])) for i in range(num_edges)]
             if self.aggr == "mean":
-                deg = np.zeros(num_nodes, dtype=np.float32)
+                deg = np.zeros(num_nodes, dtype=np.float64)
                 np.add.at(deg, dst, 1.0)
-                deg = np.maximum(deg, 1.0)
-                vals = [float(1.0 / deg[dst[i]]) for i in range(num_edges)]
+                vals = (1.0 / np.maximum(deg, 1.0))[dst].tolist()
             else:  # "add" or "sum"
                 vals = [1.0] * num_edges
-            sp_adj = _SparseCoo(pairs, vals, (num_nodes, num_nodes))
+            sp_adj = _SparseCoo(_coo_pairs(dst, src), vals, (num_nodes, num_nodes))
             neigh = sp_adj @ x
 
         combined_tensor = _Tensor.cat([x, neigh], dim=-1)
@@ -508,6 +532,8 @@ class ChebConv(Module):
             raise ValueError("in_features and out_features must be >= 1")
         if K < 1:
             raise ValueError("K must be >= 1")
+        K = _check_repeats("K", K)
+        _check_elements("K * in_features * out_features", K * in_features * out_features)
         self.in_features = in_features
         self.out_features = out_features
         self.K = K
@@ -549,8 +575,7 @@ class ChebConv(Module):
         deg_inv_sqrt = np.power(np.maximum(deg, 1e-12), -0.5)
 
         edge_weight = deg_inv_sqrt[src] * deg_inv_sqrt[dst]
-        pairs = [(int(dst[i]), int(src[i])) for i in range(num_edges)]
-        sp_adj_norm = _SparseCoo(pairs, [float(v) for v in edge_weight], (num_nodes, num_nodes))
+        sp_adj_norm = _SparseCoo(_coo_pairs(dst, src), edge_weight.astype(np.float64).tolist(), (num_nodes, num_nodes))
 
         # \tilde{L} X = (2 / lambda_max) * (X - A_norm X) - X
         #              = (2 / lambda_max - 1) X - (2 / lambda_max) (A_norm X)
@@ -593,31 +618,44 @@ def _to_np(t: Any) -> np.ndarray:
     return np.asarray(t, dtype=np.float32)
 
 
+def _scatter_setup(src: Any, index: Any, dim: int, dim_size: Optional[int]) -> Tuple[np.ndarray, int, int]:
+    idx_np = _to_np(index).astype(np.int64).ravel()
+    ndim = len(src.shape)
+    if not -ndim <= dim < ndim:
+        raise ValueError(f"dim {dim} out of range for a {ndim}-D source")
+    dim = dim % ndim
+    if idx_np.size != src.shape[dim]:
+        raise ValueError(f"index has {idx_np.size} entries, source has {src.shape[dim]} along dim {dim}")
+    if dim_size is None:
+        dim_size = int(np.max(idx_np)) + 1 if idx_np.size > 0 else 0
+    if idx_np.size and (idx_np.min() < 0 or idx_np.max() >= dim_size):
+        raise ValueError(f"index values must be in [0, {dim_size})")
+    return idx_np, dim, int(dim_size)
+
+
 def scatter_add(
     src: _Tensor,
     index: Any,
     dim: int = 0,
     dim_size: Optional[int] = None,
 ) -> _Tensor:
-    """Reduces all values from the src tensor into output at the indices specified in the index tensor along dim."""
-    idx_np = _to_np(index).astype(np.int64)
-    if dim_size is None:
-        dim_size = int(np.max(idx_np)) + 1 if idx_np.size > 0 else 0
+    """Sums slices of `src` along `dim` into `dim_size` slots chosen by `index` (one entry per slice).
 
-    if isinstance(src, _Tensor) and src.requires_grad and dim == 0 and len(src.shape) == 2:
-        num_items = src.shape[0]
-        pairs = [(int(idx_np[i]), i) for i in range(num_items)]
-        vals = [1.0] * num_items
-        sp = _SparseCoo(pairs, vals, (dim_size, num_items))
-        return sp @ src
-
+    Tensors go through the native `index_add` (differentiable, any `dim`). The old path handled autograd only for
+    2-D inputs with dim 0 (silently returning a constant otherwise) and its numpy path always scattered along
+    axis 0, whatever `dim` said."""
+    if isinstance(src, _Tensor):
+        idx_np, dim, dim_size = _scatter_setup(src, index, dim, dim_size)
+        shape = list(src.shape)
+        shape[dim] = dim_size
+        zeros = _from_numpy(np.zeros(shape, dtype=np.float32)).to(src.dtype)
+        return zeros.index_add(dim, _from_numpy(np.ascontiguousarray(idx_np)), src)
     s_np = _to_np(src).astype(np.float32)
-    out_shape = list(s_np.shape)
-    out_shape[dim] = dim_size
-    out_np = np.zeros(out_shape, dtype=np.float32)
-
-    np.add.at(out_np, idx_np, s_np)
-    return _from_numpy(np.ascontiguousarray(out_np, dtype=np.float32))
+    idx_np, dim, dim_size = _scatter_setup(s_np, index, dim, dim_size)
+    moved = np.moveaxis(s_np, dim, 0)
+    out_np = np.zeros((dim_size,) + moved.shape[1:], dtype=np.float32)
+    np.add.at(out_np, idx_np, moved)
+    return _from_numpy(np.ascontiguousarray(np.moveaxis(out_np, 0, dim), dtype=np.float32))
 
 
 def scatter_mean(
@@ -626,37 +664,14 @@ def scatter_mean(
     dim: int = 0,
     dim_size: Optional[int] = None,
 ) -> _Tensor:
-    """Computes the mean of all values from src reduced into output at specified indices."""
-    idx_np = _to_np(index).astype(np.int64)
-    if dim_size is None:
-        dim_size = int(np.max(idx_np)) + 1 if idx_np.size > 0 else 0
-
-    if isinstance(src, _Tensor) and src.requires_grad and dim == 0 and len(src.shape) == 2:
-        num_items = src.shape[0]
-        counts = np.zeros(dim_size, dtype=np.float32)
-        np.add.at(counts, idx_np, 1.0)
-        counts = np.maximum(counts, 1.0)
-        pairs = [(int(idx_np[i]), i) for i in range(num_items)]
-        vals = [float(1.0 / counts[idx_np[i]]) for i in range(num_items)]
-        sp = _SparseCoo(pairs, vals, (dim_size, num_items))
-        return sp @ src
-
-    s_np = _to_np(src).astype(np.float32)
-    out_shape = list(s_np.shape)
-    out_shape[dim] = dim_size
-    out_np = np.zeros(out_shape, dtype=np.float32)
-    counts = np.zeros(dim_size, dtype=np.float32)
-
-    np.add.at(out_np, idx_np, s_np)
-    np.add.at(counts, idx_np, 1.0)
-    counts = np.maximum(counts, 1.0)
-
-    for d in range(len(out_shape)):
-        if d != dim:
-            counts = np.expand_dims(counts, axis=-1)
-
-    out_np = out_np / counts
-    return _from_numpy(np.ascontiguousarray(out_np, dtype=np.float32))
+    """Mean of the slices of `src` scattered to each slot (0 for empty slots); see `scatter_add`."""
+    ndim = len(src.shape)
+    idx_np, d, size = _scatter_setup(src if isinstance(src, _Tensor) else _to_np(src), index, dim, dim_size)
+    counts = np.maximum(np.bincount(idx_np, minlength=size).astype(np.float32), 1.0)
+    cshape = [1] * ndim
+    cshape[d] = size
+    total = scatter_add(src, idx_np, d, size)
+    return total / _from_numpy(np.ascontiguousarray(counts.reshape(cshape))).to(total.dtype)
 
 
 def scatter_max(
@@ -665,28 +680,25 @@ def scatter_max(
     dim: int = 0,
     dim_size: Optional[int] = None,
 ) -> Tuple[_Tensor, _Tensor]:
-    """Computes the maximum of all values from src reduced into output at specified indices."""
-    s_np = _to_np(src).astype(np.float32)
-    idx_np = _to_np(index).astype(np.int64)
-
-    if dim_size is None:
-        dim_size = int(np.max(idx_np)) + 1 if idx_np.size > 0 else 0
-
-    out_shape = list(s_np.shape)
-    out_shape[dim] = dim_size
-    out_np = np.full(out_shape, -float("inf"), dtype=np.float32)
-    arg_np = np.zeros(out_shape, dtype=np.int64)
-
-    for i, idx in enumerate(idx_np):
-        mask = s_np[i] > out_np[idx]
-        out_np[idx] = np.where(mask, s_np[i], out_np[idx])
-        arg_np[idx] = np.where(mask, i, arg_np[idx])
-
-    out_np = np.where(out_np == -float("inf"), 0.0, out_np)
-    return (
-        _from_numpy(np.ascontiguousarray(out_np, dtype=np.float32)),
-        _from_numpy(np.ascontiguousarray(arg_np, dtype=np.int64)),
-    )
+    """Per-slot maximum of the slices of `src` along `dim` (0 for empty slots) and the arg-max slice index (the
+    first one on ties, 0 for empty slots). Differentiable w.r.t. a Tensor `src`: the gradient goes to the arg-max.
+    It used to loop in Python, ignore `dim` and return a constant."""
+    is_t = isinstance(src, _Tensor)
+    s_np = (src.detach().to_numpy() if is_t else _to_np(src)).astype(np.float32)
+    idx_np, dim, dim_size = _scatter_setup(s_np, index, dim, dim_size)
+    moved = np.moveaxis(s_np, dim, 0)
+    flat = moved.reshape(moved.shape[0], -1)
+    rows = _segment_first_argmax(flat, idx_np, dim_size)  # [dim_size, rest]
+    out_shape_moved = (dim_size,) + moved.shape[1:]
+    arg_np = np.moveaxis(np.where(rows < 0, 0, rows).reshape(out_shape_moved), 0, dim)
+    if is_t:
+        t = src if dim == 0 else src.transpose(0, dim)
+        out = _gather_rows_per_column(t.reshape([moved.shape[0], flat.shape[1]]), rows).reshape(list(out_shape_moved))
+        out = out if dim == 0 else out.transpose(0, dim)
+    else:
+        vals = np.where(rows < 0, 0.0, np.take_along_axis(flat, np.where(rows < 0, 0, rows), axis=0))
+        out = _from_numpy(np.ascontiguousarray(np.moveaxis(vals.reshape(out_shape_moved), 0, dim), dtype=np.float32))
+    return out, _from_numpy(np.ascontiguousarray(arg_np, dtype=np.int64))
 
 
 def global_add_pool(

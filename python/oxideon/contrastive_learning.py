@@ -36,8 +36,9 @@ class BarlowTwinsLoss:
         z2_norm = z2_centered / std2
 
         c = z1_norm.transpose(0, 1).matmul(z2_norm) * (1.0 / float(n))
-        eye = _from_numpy(np.eye(d, dtype=np.float32))
-        off_mask = _from_numpy((1.0 - np.eye(d, dtype=np.float32)))
+        # masks in the correlation's dtype (float32 ones broke float64 inputs)
+        eye = _from_numpy(np.eye(d)).to(c.dtype)
+        off_mask = _from_numpy(1.0 - np.eye(d)).to(c.dtype)
 
         diff_diag = (c - eye) * eye
         on_diag = (diff_diag * diff_diag).sum()
@@ -72,26 +73,33 @@ class SwAVLoss:
         self.epsilon = float(epsilon)
 
     def _sinkhorn(self, scores: np.ndarray) -> np.ndarray:
-        shifted = (scores - np.max(scores, axis=-1, keepdims=True)) / max(self.epsilon, 1e-6)
-        q = np.exp(np.clip(shifted, -60.0, 0.0)).T  # (K, B)
-        k_clusters, b_batch = q.shape
-        q /= np.sum(q) + 1e-12
+        """Reference SwAV Sinkhorn-Knopp, in the log domain. The old version shifted every sample by its own max
+        before the first row normalization; those per-sample factors do not cancel there, so with a finite number of
+        iterations the codes differed from the reference. The clip at exp(-60) also flattened low-score samples."""
+        def _lse(a: np.ndarray, axis=None) -> np.ndarray:
+            m = np.max(a, axis=axis, keepdims=True)
+            return m + np.log(np.sum(np.exp(a - m), axis=axis, keepdims=True))
 
+        scores = np.asarray(scores, dtype=np.float64)
+        if scores.ndim != 2 or scores.size == 0:
+            raise ValueError(f"scores must be a non-empty [batch, clusters] array, got shape {scores.shape}")
+        if not np.all(np.isfinite(scores)):
+            raise ValueError("scores must be finite")
+        log_q = scores.T / max(self.epsilon, 1e-6)  # (K, B)
+        k_clusters, b_batch = log_q.shape
+        log_q = log_q - _lse(log_q)
         for _ in range(self.sinkhorn_iters):
-            q /= np.sum(q, axis=1, keepdims=True) + 1e-9
-            q /= float(k_clusters)
-            q /= np.sum(q, axis=0, keepdims=True) + 1e-9
-            q /= float(b_batch)
-
-        return (q * float(b_batch)).T.astype(np.float32)  # (B, K)
+            log_q = log_q - _lse(log_q, axis=1) - np.log(k_clusters)
+            log_q = log_q - _lse(log_q, axis=0) - np.log(b_batch)
+        return np.exp(log_q + np.log(b_batch)).T.astype(np.float32)  # (B, K)
 
     def __call__(self, scores1: Tensor, scores2: Tensor) -> Tensor:
         s1_np = scores1.to_numpy()
         s2_np = scores2.to_numpy()
 
         # Stop-gradient optimal transport codes Q1 and Q2
-        q1 = _from_numpy(self._sinkhorn(s1_np))
-        q2 = _from_numpy(self._sinkhorn(s2_np))
+        q1 = _from_numpy(self._sinkhorn(s1_np)).to(scores1.dtype)
+        q2 = _from_numpy(self._sinkhorn(s2_np)).to(scores2.dtype)
 
         inv_temp = 1.0 / max(self.temperature, 1e-6)
         log_p1 = (scores1 * inv_temp).log_softmax(-1)

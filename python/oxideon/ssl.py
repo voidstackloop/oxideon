@@ -50,8 +50,8 @@ class PseudoLabelLoss(Module):
 
         valid_indices = np.where(mask)[0]
         if getattr(unlabeled_logits, "requires_grad", False):
-            selected_rows = [logits_in[int(idx)].unsqueeze(0) for idx in valid_indices]
-            masked_logits = cat(selected_rows, dim=0) if len(selected_rows) > 1 else selected_rows[0]
+            # one differentiable gather (was a Python loop of row slices plus cat)
+            masked_logits = logits_in.index_select(0, _from_numpy(valid_indices.astype(np.int64)))
         else:
             masked_logits = _from_numpy(np.ascontiguousarray(logits_in.to_numpy()[mask]))
 
@@ -110,12 +110,11 @@ class MeanTeacher:
 
     def apply_to(self, model: Module):
         """Applies EMA teacher parameters to the provided model."""
+        # in place and in the parameter's dtype (it replaced every Parameter with a float32 copy, detaching it from
+        # optimizers that held the old one and rounding float64 weights)
+        from .ensemble import _set_named_param
         for name, arr in self.teacher_params.items():
-            parts = name.split(".")
-            curr = model
-            for p in parts[:-1]:
-                curr = getattr(curr, p)
-            setattr(curr, parts[-1], Parameter(_from_numpy(np.ascontiguousarray(arr, dtype=np.float32))))
+            _set_named_param(model, name, arr)
 
 
 class SimCLRLoss(Module):
@@ -146,7 +145,7 @@ class SimCLRLoss(Module):
         representations = cat([zi_norm, zj_norm], dim=0)  # [2N, D]
         sim = representations.matmul(representations.t()) * (1.0 / max(self.temperature, 1e-4))
 
-        diag_mask = _from_numpy(np.eye(2 * n, dtype=np.float32) * 1e9)
+        diag_mask = _from_numpy(np.eye(2 * n) * 1e9).to(sim.dtype)  # float32 masks broke float64 inputs
         sim_masked = sim - diag_mask
 
         labels = np.concatenate([np.arange(n, 2 * n), np.arange(0, n)])

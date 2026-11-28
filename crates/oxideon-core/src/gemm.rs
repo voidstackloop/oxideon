@@ -73,15 +73,15 @@ fn strided_within(len: usize, off: usize, rs: isize, cs: isize, rows: usize, col
 pub enum PrecisionMode {
     /// Speed first: plain `f32` accumulation, in 256-deep slices of `k` that each add onto the previous ones (a cache-blocking depth, as
     /// the `gemm` crate uses inside). The error of a `k = 512` product is about 2.6 half-ulps (normalized by the sum of the absolute
-    /// terms), PyTorch-class. Also selects the cheaper five-term erfc for GELU on x86-64 AVX2 (about 1.5e-7 absolute error in the CDF;
+    /// terms), reference-class. Also selects the cheaper five-term erfc for GELU on x86-64 AVX2 (about 1.5e-7 absolute error in the CDF;
     /// the backward kernel and other architectures always use their accurate form).
     Fastest,
     /// The default: the `k` loop is cut into 48-deep `f32` chains whose results are summed afterwards (groups of 32 chains inside the
-    /// kernel, the group totals in `f64`). About 2.3x less worst-case and 1.7x less mean error than PyTorch's CPU matmul, at about the
+    /// kernel, the group totals in `f64`). About 2.3x less worst-case and 1.7x less mean error than the reference library's CPU matmul, at about the
     /// time of [`PrecisionMode::Fastest`] on most shapes (up to 1.3x on some).
     Balanced,
     /// Accuracy first: products and sums are carried out in `f64` and rounded to `f32` once. The error is that of the final rounding,
-    /// an order of magnitude below PyTorch's, at about 2-2.5x the time of [`PrecisionMode::Fastest`] on square products.
+    /// an order of magnitude below the reference library's, at about 2-2.5x the time of [`PrecisionMode::Fastest`] on square products.
     Highest,
 }
 
@@ -150,7 +150,7 @@ pub fn precision_mode() -> PrecisionMode {
 /// Sets the depth of the accumulation chains of [`PrecisionMode::Balanced`] (default 48; `0` never splits `k`).
 ///
 /// For a `k = 512` product the worst error (float32 half-ulps, normalized by the sum of the absolute terms) is about 6.0
-/// unsplit, 2.9 at 256, 1.6 at 128, 1.1 at 64 and 1.0 at 48; PyTorch's CPU matmul lands at about 2.3. Shorter chains cost throughput.
+/// unsplit, 2.9 at 256, 1.6 at 128, 1.1 at 64 and 1.0 at 48; the reference library's CPU matmul lands at about 2.3. Shorter chains cost throughput.
 pub fn set_k_chunk(depth: usize) {
     K_CHUNK.store(depth, std::sync::atomic::Ordering::Relaxed);
 }

@@ -1,4 +1,4 @@
-//! Linear algebra that `torch.linalg` has beyond the core set: batched application of the 2-D factorizations,
+//! Linear algebra that `linalg` has beyond the core set: batched application of the 2-D factorizations,
 //! `svdvals`, `eigvalsh`, `logdet`, `vector_norm`, `matrix_norm`, `vecdot`, `cholesky_inverse`, `lu_solve`,
 //! `tensorinv`, `tensorsolve`, `householder_product`, and the general (non-symmetric) eigenvalue problem
 //! `eigvals` / `eig`, which returns real and imaginary parts as separate tensors because the library has no complex
@@ -45,17 +45,17 @@ impl Tensor {
             .collect()
     }
 
-    /// Singular values in descending order, differentiable (`torch.linalg.svdvals`).
+    /// Singular values in descending order, differentiable.
     pub fn svdvals(&self) -> Result<Tensor> {
         Ok(self.svd()?.1)
     }
 
-    /// Eigenvalues of a symmetric matrix in ascending order (`torch.linalg.eigvalsh`).
+    /// Eigenvalues of a symmetric matrix in ascending order.
     pub fn eigvalsh(&self) -> Result<Tensor> {
         Ok(self.eigh()?.0)
     }
 
-    /// `ln det(A)` of the last two dimensions; `NaN` for a negative determinant (`torch.logdet`).
+    /// `ln det(A)` of the last two dimensions; `NaN` for a negative determinant.
     pub fn logdet(&self) -> Result<Tensor> {
         let (sign, logabs) = self.slogdet()?;
         let neg = sign.lt(&sign.zeros_like()?)?;
@@ -63,7 +63,7 @@ impl Tensor {
     }
 
     /// Vector norm of order `ord` over `dims` (all dims when empty): any finite `ord`, `0` (count of non-zeros),
-    /// and `+-inf` (`torch.linalg.vector_norm`).
+    /// and `+-inf`.
     pub fn vector_norm(&self, ord: f64, dims: &[isize], keepdim: bool) -> Result<Tensor> {
         if ord.is_infinite() {
             let a = self.abs()?;
@@ -82,7 +82,7 @@ impl Tensor {
     }
 
     /// Matrix norm over the last two dimensions: `"fro"`, `"nuc"`, `"1"`, `"-1"`, `"2"`, `"-2"`, `"inf"` or
-    /// `"-inf"` (`torch.linalg.matrix_norm`).
+    /// `"-inf"`.
     pub fn matrix_norm(&self, ord: &str, keepdim: bool) -> Result<Tensor> {
         if self.ndim() < 2 {
             return Err(Error::Msg("matrix_norm: expects at least 2 dimensions".into()));
@@ -106,12 +106,12 @@ impl Tensor {
         }
     }
 
-    /// Dot product along `dim` (`torch.linalg.vecdot`; real inputs).
+    /// Dot product along `dim` (`vecdot`; real inputs).
     pub fn vecdot(&self, other: &Tensor, dim: isize) -> Result<Tensor> {
         self.mul(other)?.sum_axis(dim, false)
     }
 
-    /// Inverse of `L L^T` (or `U^T U` with `upper`) from its Cholesky factor (`torch.cholesky_inverse`).
+    /// Inverse of `L L^T` (or `U^T U` with `upper`) from its Cholesky factor.
     pub fn cholesky_inverse(&self, upper: bool) -> Result<Tensor> {
         let t = self.transpose(-2, -1)?;
         if upper {
@@ -122,7 +122,7 @@ impl Tensor {
     }
 
     /// Solves `A X = B` from the unpacked factorization `A = P L U` returned by [`lu`](Self::lu)
-    /// (`torch.linalg.lu_solve`).
+    /// 
     pub fn lu_solve(p: &Tensor, l: &Tensor, u: &Tensor, b: &Tensor) -> Result<Tensor> {
         let pb = p.transpose(-2, -1)?.matmul(b)?;
         let y = l.triangular_solve(&pb, true, false)?;
@@ -130,7 +130,7 @@ impl Tensor {
     }
 
     /// Inverse of a tensor viewed as a matrix that maps the trailing dims to the leading `ind` dims
-    /// (`torch.linalg.tensorinv`).
+    /// 
     pub fn tensorinv(&self, ind: usize) -> Result<Tensor> {
         let (lead, trail) = self.shape().split_at(ind.min(self.ndim()));
         let (p, q): (usize, usize) = (lead.iter().product(), trail.iter().product());
@@ -142,7 +142,7 @@ impl Tensor {
         self.reshape(&[p, q])?.inv()?.reshape(&out_shape)
     }
 
-    /// Solves `tensordot(A, X, X.ndim) = B` for `X` (`torch.linalg.tensorsolve`).
+    /// Solves `tensordot(A, X, X.ndim) = B` for `X`.
     pub fn tensorsolve(&self, b: &Tensor) -> Result<Tensor> {
         let nb = b.ndim();
         if self.ndim() < nb || self.shape()[..nb] != *b.shape() {
@@ -159,7 +159,7 @@ impl Tensor {
     }
 
     /// First `n` columns of the product of Householder reflectors `H_i = I - tau_i v_i v_i^T`, where `v_i` is stored
-    /// in column `i` below an implicit unit diagonal (`torch.linalg.householder_product`).
+    /// in column `i` below an implicit unit diagonal.
     pub fn householder_product(&self, tau: &Tensor) -> Result<Tensor> {
         if self.ndim() != 2 || tau.ndim() != 1 || tau.shape()[0] > self.shape()[1] {
             return Err(Error::Msg("householder_product: expects a [m, n] matrix and at most n scalars tau".into()));

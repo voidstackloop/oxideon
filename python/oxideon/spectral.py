@@ -10,20 +10,22 @@ from typing import Tuple, List, Optional, Any
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
-from .nn import Module, Parameter
+from .nn import Module, Parameter, _check_repeats
 
 
 def chebyshev_polynomials(laplacian: Any, K: int = 3) -> List[_Tensor]:
     """Computes K Chebyshev polynomial basis matrices T_0..T_{K-1}."""
     if K < 1:
         raise ValueError("K must be >= 1")
+    K = _check_repeats("K", K)
     l = laplacian.to_numpy() if isinstance(laplacian, _Tensor) else np.asarray(laplacian, dtype=np.float32)
     if l.ndim != 2 or l.shape[0] != l.shape[1]:
         raise ValueError(f"laplacian must be a square 2D matrix, got shape {l.shape}")
     n = l.shape[0]
 
     # Scaled Laplacian: \tilde{L} = (2 / lambda_max) * L - I
-    eigvals = np.linalg.eigvalsh(l)
+    # eigvalsh reads one triangle only: a non-symmetric (random-walk) Laplacian needs the general solver
+    eigvals = np.linalg.eigvalsh(l) if np.allclose(l, l.T) else np.linalg.eigvals(l).real
     lambda_max = float(np.max(eigvals)) if len(eigvals) > 0 else 2.0
     l_tilde = (2.0 / max(lambda_max, 1e-4)) * l - np.eye(n, dtype=np.float32)
 
@@ -62,6 +64,7 @@ class ChebyshevConv(Module):
             raise ValueError(f"out_features must be >= 1, got {out_features}")
         if K < 1:
             raise ValueError(f"K must be >= 1, got {K}")
+        K = _check_repeats("K", K)
         self.in_features = in_features
         self.out_features = out_features
         self.K = K

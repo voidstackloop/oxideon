@@ -1,6 +1,7 @@
 //! Matrix-free iterative linear algebra on `&[f64]` vectors with a user-supplied matrix-vector product:
 //! [`cg`] (conjugate gradient, optional Jacobi preconditioner), [`gmres`] (restarted), [`bicgstab`],
-//! [`power_iteration`], [`lanczos_extreme`] (extreme eigenvalues of a symmetric operator), and a dense
+//! [`power_iteration`], [`lanczos_extreme`] (extreme eigenvalues of a symmetric operator), [`block_eigensolve`]
+//! (several extreme eigenpairs at once), and a dense
 //! [`randomized_svd`]. Works with [`SparseCoo`] through [`sparse_matvec`].
 
 use crate::classical::{jacobi_eigh, Matrix};
@@ -289,6 +290,123 @@ pub fn randomized_svd(a: &Matrix, rank: usize, oversample: usize, power_iters: u
     Ok((u, sing, vt))
 }
 
+/// Result of [`block_eigensolve`]: `values[i]` with eigenvector `vectors[i]` (length `n`), best first.
+#[derive(Debug, Clone)]
+pub struct EigenBlock {
+    pub values: Vec<f64>,
+    pub vectors: Matrix,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+/// Orthonormalizes `cols` in place (two Gram-Schmidt passes), dropping columns that become numerically
+/// dependent. `keep_first` columns are assumed orthonormal already and are only used to project the rest.
+fn orthonormalize(cols: &mut Vec<Vec<f64>>, keep_first: usize) {
+    let mut out: Vec<Vec<f64>> = cols.drain(..keep_first.min(cols.len())).collect();
+    for mut v in cols.drain(..) {
+        let n0 = norm(&v);
+        if n0 == 0.0 {
+            continue;
+        }
+        for _ in 0..2 {
+            for q in &out {
+                let c = dot(q, &v);
+                for (vi, qi) in v.iter_mut().zip(q) {
+                    *vi -= c * qi;
+                }
+            }
+        }
+        let nv = norm(&v);
+        if nv > 1e-10 * n0 {
+            v.iter_mut().for_each(|x| *x /= nv);
+            out.push(v);
+        }
+    }
+    *cols = out;
+}
+
+fn combine(basis: &[Vec<f64>], coef: &[f64], n: usize) -> Vec<f64> {
+    let mut y = vec![0.0; n];
+    for (b, &c) in basis.iter().zip(coef) {
+        for (yi, bi) in y.iter_mut().zip(b) {
+            *yi += c * bi;
+        }
+    }
+    y
+}
+
+/// The `k` largest (or smallest) eigenpairs of a symmetric operator of size `n`, by locally optimal block
+/// preconditioned conjugate gradient iteration (no preconditioner): each step does a Rayleigh-Ritz projection
+/// on the span of the current block, its residuals and the previous search directions. `matvec` applies the
+/// operator to one vector. Converges when every residual norm is below `tol * max(1, |value|)`.
+pub fn block_eigensolve<F: Fn(&[f64]) -> Vec<f64>>(matvec: F, n: usize, k: usize, largest: bool, tol: f64, max_iter: usize, seed: u64) -> Result<EigenBlock> {
+    if n == 0 || k == 0 || k > n {
+        return Err(Error::Msg("block_eigensolve: need n >= 1 and 1 <= k <= n".into()));
+    }
+    let mut rng = Rng::new(seed);
+    let mut x: Vec<Vec<f64>> = (0..k).map(|_| (0..n).map(|_| rng.next_f64() - 0.5).collect()).collect();
+    orthonormalize(&mut x, 0);
+    let mut p: Vec<Vec<f64>> = Vec::new();
+    let mut values = vec![0.0; k];
+    let pick = |vals: &[f64], m: usize| -> Vec<usize> {
+        // jacobi_eigh sorts descending
+        if largest { (0..m).collect() } else { (0..m).map(|i| vals.len() - 1 - i).collect() }
+    };
+    for it in 0..max_iter.max(1) {
+        // Rayleigh-Ritz on the current block
+        let ax: Vec<Vec<f64>> = x.iter().map(|v| matvec(v)).collect();
+        let kk = x.len();
+        let g: Matrix = (0..kk).map(|i| (0..kk).map(|j| 0.5 * (dot(&x[i], &ax[j]) + dot(&x[j], &ax[i]))).collect()).collect();
+        let (vals, vecs) = jacobi_eigh(&g);
+        let order = pick(&vals, kk.min(k));
+        let nx: Vec<Vec<f64>> = order.iter().map(|&o| combine(&x, &vecs[o], n)).collect();
+        let nax: Vec<Vec<f64>> = order.iter().map(|&o| combine(&ax, &vecs[o], n)).collect();
+        values = order.iter().map(|&o| vals[o]).collect();
+        x = nx;
+        let r: Vec<Vec<f64>> = x.iter().zip(&nax).zip(&values).map(|((xv, av), &l)| av.iter().zip(xv).map(|(a, b)| a - l * b).collect()).collect();
+        let done = r.iter().zip(&values).all(|(rv, &l)| norm(rv) <= tol * l.abs().max(1.0));
+        if done && x.len() == k {
+            return Ok(EigenBlock { values, vectors: x, iterations: it, converged: true });
+        }
+        // search space [X, R, P]
+        let mut s: Vec<Vec<f64>> = x.clone();
+        s.extend(r);
+        s.extend(p.iter().cloned());
+        orthonormalize(&mut s, 0);
+        let as_: Vec<Vec<f64>> = s.iter().map(|v| matvec(v)).collect();
+        let m = s.len();
+        let gs: Matrix = (0..m).map(|i| (0..m).map(|j| 0.5 * (dot(&s[i], &as_[j]) + dot(&s[j], &as_[i]))).collect()).collect();
+        let (svals, svecs) = jacobi_eigh(&gs);
+        let order = pick(&svals, k.min(m));
+        let new_x: Vec<Vec<f64>> = order.iter().map(|&o| combine(&s, &svecs[o], n)).collect();
+        // new search directions: the part of each new vector outside the old block
+        p = new_x.iter().map(|v| {
+            let mut d = v.clone();
+            for q in &x {
+                let c = dot(q, v);
+                for (di, qi) in d.iter_mut().zip(q) {
+                    *di -= c * qi;
+                }
+            }
+            d
+        }).collect();
+        x = new_x;
+        orthonormalize(&mut x, 0);
+        while x.len() < k {
+            x.push((0..n).map(|_| rng.next_f64() - 0.5).collect());
+            let keep = x.len() - 1;
+            orthonormalize(&mut x, keep);
+        }
+    }
+    let ax: Vec<Vec<f64>> = x.iter().map(|v| matvec(v)).collect();
+    let g: Matrix = (0..k).map(|i| (0..k).map(|j| 0.5 * (dot(&x[i], &ax[j]) + dot(&x[j], &ax[i]))).collect()).collect();
+    let (vals, vecs) = jacobi_eigh(&g);
+    let order = pick(&vals, k);
+    let vectors = order.iter().map(|&o| combine(&x, &vecs[o], n)).collect();
+    values = order.iter().map(|&o| vals[o]).collect();
+    Ok(EigenBlock { values, vectors, iterations: max_iter, converged: false })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +497,27 @@ mod tests {
         assert!(err / nrm < 1e-6, "relative error {}", err / nrm);
         assert!(s[0] >= s[1] && s[1] >= s[2]);
         assert!(randomized_svd(&a, 0, 5, 1, 0).is_err() && randomized_svd(&a, 31, 5, 1, 0).is_err());
+    }
+    #[test]
+    fn block_eigensolve_matches_dense_eigenvalues() {
+        // 1D Laplacian: eigenvalues 2 - 2 cos(pi j / (n + 1)), j = 1..n
+        let n = 60;
+        let lap = |x: &[f64]| -> Vec<f64> { (0..x.len()).map(|i| 2.0 * x[i] - if i > 0 { x[i - 1] } else { 0.0 } - if i + 1 < x.len() { x[i + 1] } else { 0.0 }).collect() };
+        let exact = |j: usize| 2.0 - 2.0 * (std::f64::consts::PI * j as f64 / (n as f64 + 1.0)).cos();
+        let top = block_eigensolve(lap, n, 3, true, 1e-8, 500, 7).unwrap();
+        assert!(top.converged, "not converged after {} iterations", top.iterations);
+        for (i, v) in top.values.iter().enumerate() {
+            assert!((v - exact(n - i)).abs() < 1e-7, "largest {i}: {v} vs {}", exact(n - i));
+        }
+        let low = block_eigensolve(lap, n, 2, false, 1e-8, 500, 3).unwrap();
+        assert!(low.converged);
+        for (i, v) in low.values.iter().enumerate() {
+            assert!((v - exact(i + 1)).abs() < 1e-7, "smallest {i}: {v} vs {}", exact(i + 1));
+        }
+        // eigenvector check: A v = lambda v
+        let av = lap(&low.vectors[0]);
+        let res: f64 = av.iter().zip(&low.vectors[0]).map(|(a, b)| (a - low.values[0] * b).powi(2)).sum::<f64>().sqrt();
+        assert!(res < 1e-6);
+        assert!(block_eigensolve(lap, n, 0, true, 1e-8, 10, 0).is_err() && block_eigensolve(lap, 3, 4, true, 1e-8, 10, 0).is_err());
     }
 }

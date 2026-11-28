@@ -1,6 +1,6 @@
 //! Device Types, Properties, and Hardware Capabilities.
 //!
-//! Provides PyTorch-style device selection and introspection, extended to support complex
+//! Provides conventional device selection and introspection, extended to support complex
 //! accelerator topologies (CUDA, Apple Silicon Metal/MPS, Vulkan, TPU v4/v5e mesh coordinates,
 //! Groq/Cerebras/Ascend custom NPUs, and zero-memory Meta devices).
 //!
@@ -460,7 +460,7 @@ impl Device {
         }
     }
 
-    /// Parses PyTorch-style device strings, e.g. `"cuda:0"`, `"mps"`, `"cpu"`, `"tpu:1:0"`, `"meta"`.
+    /// Parses conventional device strings, e.g. `"cuda:0"`, `"mps"`, `"cpu"`, `"tpu:1:0"`, `"meta"`.
     pub fn parse_spec(spec: &str) -> Result<Self> {
         let s = spec.trim().to_lowercase();
         if s.is_empty() || s == "cpu" || s == "cpu:0" {

@@ -41,9 +41,10 @@ impl GilbertLynchPacelcTheorem {
         {
             return Err(Error::Msg("Quorums R and W must be in 1..=N".to_string()));
         }
-        let overlap = (read_quorum_r + write_quorum_w) as i64 - (self.replication_n as i64);
+        let (r, w, n) = (read_quorum_r as i128, write_quorum_w as i128, self.replication_n as i128);
+        let overlap = i64::try_from(r + w - n).map_err(|_| Error::Msg("result does not fit the return type (integer overflow)".to_string()))?;
         let strong_rw = overlap > 0;
-        let strong_ww = 2 * write_quorum_w > self.replication_n;
+        let strong_ww = 2 * w > n;
         Ok((overlap, strong_rw, strong_ww))
     }
 }

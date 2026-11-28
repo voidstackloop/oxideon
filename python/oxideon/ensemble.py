@@ -34,8 +34,14 @@ def _set_named_param(model: Any, name: str, arr: np.ndarray) -> None:
     obj = model
     for p in parts[:-1]:
         obj = getattr(obj, p)
-    t = _from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
-    if isinstance(obj, Module):
+    existing = getattr(obj, parts[-1], None)
+    # keep a float64 parameter float64 (the average went through float32 and lost ~8 digits)
+    dt = np.float64 if isinstance(existing, _Tensor) and existing.to_numpy().dtype == np.float64 else np.float32
+    t = _from_numpy(np.ascontiguousarray(arr, dtype=dt))
+    if hasattr(existing, "assign") and list(getattr(existing, "shape", [])) == list(t.shape):
+        # in place, so optimizers holding this parameter keep updating the live tensor
+        existing.assign(t.to(existing.dtype) if hasattr(t, "to") else t)
+    elif isinstance(obj, Module):
         setattr(obj, parts[-1], Parameter(t))
     else:
         t.requires_grad_(True)
@@ -57,14 +63,7 @@ class VotingClassifier:
         """Returns ensemble averaged class probabilities."""
         if not isinstance(x, _Tensor):
             x = _from_numpy(np.ascontiguousarray(x, dtype=np.float32))
-        probs_list = []
-        for m in self.models:
-            eval_fn = getattr(m, "eval", None)
-            if callable(eval_fn):
-                eval_fn()
-            out = m(x)
-            p = softmax(out, dim=-1)
-            probs_list.append(p)
+        probs_list = [softmax(out, dim=-1) for out in self._outputs(x)]
 
         total_p = probs_list[0]
         for p in probs_list[1:]:
@@ -79,13 +78,7 @@ class VotingClassifier:
             p = self.predict_proba(x).to_numpy()
             return np.argmax(p, axis=-1)
         else:
-            preds = []
-            for m in self.models:
-                eval_fn = getattr(m, "eval", None)
-                if callable(eval_fn):
-                    eval_fn()
-                preds.append(np.argmax(m(x).to_numpy(), axis=-1))
-            preds = np.stack(preds, axis=0)
+            preds = np.stack([np.argmax(out.to_numpy(), axis=-1) for out in self._outputs(x)], axis=0)
             if preds.ndim == 1:
                 vals, counts = np.unique(preds, return_counts=True)
                 return np.int64(vals[np.argmax(counts)])
@@ -94,6 +87,24 @@ class VotingClassifier:
                 vals, counts = np.unique(col, return_counts=True)
                 out.append(vals[np.argmax(counts)])
             return np.array(out, dtype=np.int64)
+
+    def _outputs(self, x: _Tensor) -> List[_Tensor]:
+        """Each model's output in eval mode without recording a graph; a model that was training is put back in
+        training mode afterwards (predicting used to leave every member in eval mode)."""
+        from .primitives import no_grad
+        outs = []
+        with no_grad():
+            for m in self.models:
+                was_training = getattr(m, "training", None)
+                eval_fn = getattr(m, "eval", None)
+                if callable(eval_fn):
+                    eval_fn()
+                try:
+                    outs.append(m(x))
+                finally:
+                    if was_training and callable(getattr(m, "train", None)):
+                        m.train()
+        return outs
 
     def __call__(self, x: Any) -> _Tensor:
         return self.predict_proba(x)

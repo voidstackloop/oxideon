@@ -1,4 +1,4 @@
-//! Function transforms over several inputs (the `torch.func` surface beyond the single-input helpers of [`crate::functional`]):
+//! Function transforms over several inputs (the `func` surface beyond the single-input helpers of [`crate::functional`]):
 //! [`value_and_grad`], [`grad_argnums`], [`jacrev`] (reverse mode, any number of inputs), [`jacfwd`] (forward mode),
 //! [`per_sample_grads`] and [`functional_call`].
 
@@ -103,7 +103,7 @@ where
 }
 
 /// Per-example gradients: `loss_of(i)` builds the scalar loss of example `i`; the result holds, for every parameter, a tensor
-/// `[batch, ...param shape]` of the gradients of the individual losses (what `vmap(grad(...))` returns in `torch.func`).
+/// `[batch, ...param shape]` of the gradients of the individual losses (what `vmap(grad(...))` returns in `func`).
 pub fn per_sample_grads<F>(params: &[Tensor], batch: usize, loss_of: F) -> Result<Vec<Tensor>>
 where
     F: Fn(usize) -> Result<Tensor>,
@@ -128,7 +128,7 @@ where
     per_param.into_iter().map(|g| Tensor::stack(&g, 0)).collect()
 }
 
-/// Runs `module` with the parameters named in `params` temporarily replaced by the given values (`torch.func.functional_call`
+/// Runs `module` with the parameters named in `params` temporarily replaced by the given values (`functional_call`
 /// for evaluation: ensembles, model averaging, what-if weights). Unlisted parameters keep their values; the originals are
 /// restored afterwards, also when the forward pass fails. Gradients of the result flow to the module's own parameter
 /// tensors, not to the supplied values.

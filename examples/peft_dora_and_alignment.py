@@ -36,7 +36,7 @@ def main():
 
     # Forward pass through DoRA
     batch_size = 16
-    x = ox.Tensor.randn([batch_size, in_dim])
+    x = ox.NdArray.randn([batch_size, in_dim])
     out_dora = dora(x)
     print(f"  DoRA forward output shape: {out_dora.shape}")
 
@@ -66,9 +66,9 @@ def main():
     orpo = ox.ORPOLoss(lambda_coeff=0.1)
 
     # Simulated batch of chosen vs rejected completion log-probabilities
-    chosen_logps = ox.Tensor.from_slice([-0.25, -0.15, -0.30, -0.10], [4])
-    rejected_logps = ox.Tensor.from_slice([-1.80, -2.10, -1.45, -2.50], [4])
-    sft_loss = ox.Tensor.from_slice([0.45], [1])
+    chosen_logps = ox.NdArray.from_slice([-0.25, -0.15, -0.30, -0.10], [4])
+    rejected_logps = ox.NdArray.from_slice([-1.80, -2.10, -1.45, -2.50], [4])
+    sft_loss = ox.NdArray.from_slice([0.45], [1])
 
     loss_orpo, metrics_orpo = orpo(chosen_logps, rejected_logps, sft_loss=sft_loss)
     print(f"  ORPO Combined Loss:     {loss_orpo.item():.4f}")
@@ -81,9 +81,9 @@ def main():
     print("\n[Step 4] Kahneman-Tversky Optimization (KTOLoss) on Unpaired Feedback...")
     kto = ox.KTOLoss(beta=0.1, desirable_weight=1.0, undesirable_weight=1.33)
 
-    policy_logps = ox.Tensor.from_slice([-0.20, -1.50, -0.35, -2.10], [4])
-    ref_logps = ox.Tensor.from_slice([-0.50, -0.80, -0.60, -1.00], [4])
-    labels = ox.Tensor.from_slice([1.0, 0.0, 1.0, 0.0], [4])  # 1 = desirable (upvoted), 0 = undesirable (downvoted)
+    policy_logps = ox.NdArray.from_slice([-0.20, -1.50, -0.35, -2.10], [4])
+    ref_logps = ox.NdArray.from_slice([-0.50, -0.80, -0.60, -1.00], [4])
+    labels = ox.NdArray.from_slice([1.0, 0.0, 1.0, 0.0], [4])  # 1 = desirable (upvoted), 0 = undesirable (downvoted)
 
     loss_kto, metrics_kto = kto(policy_logps, ref_logps, labels)
     print(f"  KTO Prospect Loss:      {loss_kto.item():.4f}")

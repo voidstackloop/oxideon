@@ -41,12 +41,12 @@ def main():
     rows = pq.read_table(path, columns=["id", "audio"]).to_pylist()[: a.clips]
     spec = ox.audio.Spectrogram(n_fft=N_FFT, hop_length=HOP, power=1.0)
     fb = ox.audio.mel_filter_bank(n_mels=N_MELS, n_fft=N_FFT, sample_rate=SR).astype(np.float32)
-    logmel = lambda w: np.log(np.maximum(fb @ spec(ox.from_numpy(np.ascontiguousarray(w))).to_numpy(), 1e-5)).T
+    logmel = lambda w: np.log(np.maximum(fb @ spec(ox.from_ndarray(np.ascontiguousarray(w))).to_numpy(), 1e-5)).T
     clips = []
     for r in rows:
         w = decode(r["audio"]["bytes"])
         mel = logmel(w).astype(np.float32)
-        f0, conf = (t.to_numpy() for t in ox.audio.pitch_track(ox.from_numpy(w), SR, HOP, 60.0, 450.0))
+        f0, conf = (t.to_numpy() for t in ox.audio.pitch_track(ox.from_ndarray(w), SR, HOP, 60.0, 450.0))
         n = min(len(f0), len(mel))
         clips.append((r["id"], w, mel[:n], f0[:n], conf[:n]))
     print("clips:", [(c[0][-2:], round(len(c[1]) / SR, 1), f"voiced {np.mean(c[4] > 0.8):.2f}", f"f0 med {np.median(c[3][c[4] > 0.8]):.0f}") for c in clips])
@@ -69,7 +69,7 @@ def main():
 
     def griffin(mel, f0, conf):
         mag = np.maximum(np.linalg.pinv(fb) @ np.exp(mel).T, 0).astype(np.float32)
-        return ox.audio.griffin_lim(ox.from_numpy(np.ascontiguousarray(mag)), n_fft=N_FFT, hop_length=HOP, n_iter=a.gl_iters, seed=0).to_numpy()
+        return ox.audio.griffin_lim(ox.from_ndarray(np.ascontiguousarray(mag)), n_fft=N_FFT, hop_length=HOP, n_iter=a.gl_iters, seed=0).to_numpy()
 
     print(f"Griffin-Lim ({a.gl_iters} it) from true mel:  log-mel L1 = {score(griffin):.3f}")
     best = None

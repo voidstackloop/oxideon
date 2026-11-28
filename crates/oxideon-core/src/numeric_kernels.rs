@@ -1,6 +1,6 @@
 //! Element-wise numeric kernels behind `oxideon.tensor_utils` and `oxideon.special` (`gcd`, `lcm`, `frexp`, `ldexp`,
 //! `nextafter`, `signbit`, `isposinf` / `isneginf`), the multidimensional histogram `histogramdd`, and the classical
-//! orthogonal polynomials with a per-element degree (`torch.special.*_polynomial_*`). Binary kernels take operands of
+//! orthogonal polynomials with a per-element degree. Binary kernels take operands of
 //! one shape (the Python side broadcasts first).
 
 use crate::dtype::DType;
@@ -254,7 +254,7 @@ pub fn histogramdd(
 
 /// Evaluates an orthogonal polynomial of per-element degree `n` (broadcast to `x`'s shape by the caller) by its
 /// three-term recurrence: `"chebyshev_t" | "chebyshev_u" | "chebyshev_v" | "chebyshev_w" | "hermite_h" |
-/// "hermite_he" | "laguerre_l" | "legendre_p"`. Negative degrees give 0, as in PyTorch.
+/// "hermite_he" | "laguerre_l" | "legendre_p"`. Negative degrees give 0.
 pub fn orthogonal_polynomial(kind: &str, x: &Tensor, n: &Tensor) -> Result<Tensor> {
     same_shape(x, n, "orthogonal_polynomial")?;
     let xs = x.to_vec::<f64>()?;

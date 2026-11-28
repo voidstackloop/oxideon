@@ -1,4 +1,4 @@
-//! `torch.special`-style functions with autograd: `erfc`, `erfinv`, `lgamma`, `digamma`, `polygamma`, `zeta`,
+//! `special`-style functions with autograd: `erfc`, `erfinv`, `lgamma`, `digamma`, `polygamma`, `zeta`,
 //! `igamma` / `igammac`, the normal distribution helpers (`ndtr`, `log_ndtr`, `ndtri`), `entr`, `xlog1py`, modified
 //! and ordinary Bessel functions.
 //!
@@ -493,7 +493,7 @@ impl Tensor {
         })
     }
 
-    /// Inverse error function (`torch.erfinv`).
+    /// Inverse error function.
     pub fn erfinv(&self) -> Result<Tensor> {
         unary(self, "erfinv", erfinv_f64, |g, _, y| {
             // d/dy erfinv = sqrt(pi) / 2 * exp(erfinv(y)^2)
@@ -501,17 +501,17 @@ impl Tensor {
         })
     }
 
-    /// `ln |Gamma(x)|` (`torch.lgamma`).
+    /// `ln |Gamma(x)|`.
     pub fn lgamma(&self) -> Result<Tensor> {
         unary(self, "lgamma", libm::lgamma, |g, x, _| g.mul(&x.digamma()?))
     }
 
-    /// Logarithmic derivative of the gamma function (`torch.digamma`).
+    /// Logarithmic derivative of the gamma function.
     pub fn digamma(&self) -> Result<Tensor> {
         unary(self, "digamma", digamma_f64, |g, x, _| g.mul(&x.polygamma(1)?))
     }
 
-    /// `n`-th derivative of the digamma function (`torch.polygamma(n, x)`).
+    /// `n`-th derivative of the digamma function.
     pub fn polygamma(&self, n: u32) -> Result<Tensor> {
         if n == 0 {
             return self.digamma();
@@ -524,7 +524,7 @@ impl Tensor {
         )
     }
 
-    /// Multivariate log-gamma with dimension `p` (`torch.mvlgamma`).
+    /// Multivariate log-gamma with dimension `p`.
     pub fn mvlgamma(&self, p: usize) -> Result<Tensor> {
         if p == 0 {
             return Err(Error::Msg("mvlgamma: p must be at least 1".into()));
@@ -537,7 +537,7 @@ impl Tensor {
         acc.add_scalar(c)
     }
 
-    /// Hurwitz zeta function `zeta(self, q)` (`torch.special.zeta`); gradients flow to `q` only.
+    /// Hurwitz zeta function `zeta(self, q)`; gradients flow to `q` only.
     pub fn zeta(&self, q: &Tensor) -> Result<Tensor> {
         binary(
             self,
@@ -549,7 +549,7 @@ impl Tensor {
         )
     }
 
-    /// Standard normal cdf (`torch.special.ndtr`).
+    /// Standard normal cdf.
     pub fn ndtr(&self) -> Result<Tensor> {
         unary(
             self,
@@ -562,7 +562,7 @@ impl Tensor {
         )
     }
 
-    /// Log of the standard normal cdf, stable far into the left tail (`torch.special.log_ndtr`).
+    /// Log of the standard normal cdf, stable far into the left tail.
     pub fn log_ndtr(&self) -> Result<Tensor> {
         unary(self, "log_ndtr", log_ndtr_f64, |g, x, y| {
             // d/dx ln Phi = phi / Phi = exp(ln phi - ln Phi)
@@ -571,7 +571,7 @@ impl Tensor {
         })
     }
 
-    /// Standard normal quantile function (`torch.special.ndtri`).
+    /// Standard normal quantile function.
     pub fn ndtri(&self) -> Result<Tensor> {
         unary(self, "ndtri", ndtri_f64, |g, _, y| {
             // d/dp ndtri = 1 / phi(ndtri(p))
@@ -580,7 +580,7 @@ impl Tensor {
         })
     }
 
-    /// Elementwise entropy `-x ln x` (`0` at `0`, `-inf` for negative inputs; `torch.special.entr`).
+    /// Elementwise entropy `-x ln x` (`0` at `0`, `-inf` for negative inputs; `entr`).
     pub fn entr(&self) -> Result<Tensor> {
         unary(
             self,
@@ -600,7 +600,7 @@ impl Tensor {
         )
     }
 
-    /// `self * log1p(other)` with `0 * log1p(-1) = 0` (`torch.special.xlog1py`).
+    /// `self * log1p(other)` with `0 * log1p(-1) = 0`.
     pub fn xlog1py(&self, other: &Tensor) -> Result<Tensor> {
         let prod = self.mul(&other.log1p()?)?;
         let zero = self.eq_tensor(&self.zeros_like()?)?;
@@ -609,7 +609,7 @@ impl Tensor {
         Tensor::where_cond(&keep, &prod.zeros_like()?, &prod)
     }
 
-    /// Regularized lower incomplete gamma function `P(a, x)` (`torch.special.gammainc`); gradients flow to `x` only.
+    /// Regularized lower incomplete gamma function `P(a, x)`; gradients flow to `x` only.
     pub fn igamma(&self, x: &Tensor) -> Result<Tensor> {
         if self.requires_grad() {
             return Err(Error::Msg(
@@ -632,7 +632,7 @@ impl Tensor {
         )
     }
 
-    /// Regularized upper incomplete gamma function `Q(a, x)` (`torch.special.gammaincc`).
+    /// Regularized upper incomplete gamma function `Q(a, x)`.
     pub fn igammac(&self, x: &Tensor) -> Result<Tensor> {
         if self.requires_grad() {
             return Err(Error::Msg(
@@ -655,19 +655,19 @@ impl Tensor {
         )
     }
 
-    /// Modified Bessel function of the first kind, order 0 (`torch.special.i0`).
+    /// Modified Bessel function of the first kind, order 0.
     pub fn i0(&self) -> Result<Tensor> {
         unary(self, "i0", |x| bessel_i_scaled(0, x) * x.abs().exp(), |g, x, _| g.mul(&x.i1()?))
     }
 
-    /// Exponentially scaled `i0(x) * exp(-|x|)` (`torch.special.i0e`).
+    /// Exponentially scaled `i0(x) * exp(-|x|)`.
     pub fn i0e(&self) -> Result<Tensor> {
         unary(self, "i0e", |x| bessel_i_scaled(0, x), |g, x, y| {
             g.mul(&x.i1e()?.sub(&x.sign()?.mul(y)?)?)
         })
     }
 
-    /// Modified Bessel function of the first kind, order 1 (`torch.special.i1`).
+    /// Modified Bessel function of the first kind, order 1.
     pub fn i1(&self) -> Result<Tensor> {
         unary(self, "i1", |x| bessel_i_scaled(1, x) * x.abs().exp(), |g, x, y| {
             // i1' = i0 - i1 / x, with the limit 1/2 at 0
@@ -679,7 +679,7 @@ impl Tensor {
         })
     }
 
-    /// Exponentially scaled `i1(x) * exp(-|x|)` (`torch.special.i1e`).
+    /// Exponentially scaled `i1(x) * exp(-|x|)`.
     pub fn i1e(&self) -> Result<Tensor> {
         unary(self, "i1e", |x| bessel_i_scaled(1, x), |g, x, y| {
             let safe = x.abs()?.lt(&x.full_like(1e-12)?)?;
@@ -690,12 +690,12 @@ impl Tensor {
         })
     }
 
-    /// Bessel function of the first kind, order 0 (`torch.special.bessel_j0`).
+    /// Bessel function of the first kind, order 0.
     pub fn bessel_j0(&self) -> Result<Tensor> {
         unary(self, "bessel_j0", libm::j0, |g, x, _| g.mul(&x.bessel_j1()?.neg()?))
     }
 
-    /// Bessel function of the first kind, order 1 (`torch.special.bessel_j1`).
+    /// Bessel function of the first kind, order 1.
     pub fn bessel_j1(&self) -> Result<Tensor> {
         unary(self, "bessel_j1", libm::j1, |g, x, y| {
             let safe = x.abs()?.lt(&x.full_like(1e-12)?)?;
@@ -705,19 +705,19 @@ impl Tensor {
         })
     }
 
-    /// Bessel function of the second kind, order 0 (`torch.special.bessel_y0`).
+    /// Bessel function of the second kind, order 0.
     pub fn bessel_y0(&self) -> Result<Tensor> {
         unary(self, "bessel_y0", libm::y0, |g, x, _| g.mul(&x.bessel_y1()?.neg()?))
     }
 
-    /// Bessel function of the second kind, order 1 (`torch.special.bessel_y1`).
+    /// Bessel function of the second kind, order 1.
     pub fn bessel_y1(&self) -> Result<Tensor> {
         unary(self, "bessel_y1", libm::y1, |g, x, y| {
             g.mul(&x.bessel_y0()?.sub(&y.div(x)?)?)
         })
     }
 
-    /// `sin(x) / x` with value 1 at 0 (`torch.special.spherical_bessel_j0`).
+    /// `sin(x) / x` with value 1 at 0.
     pub fn spherical_bessel_j0(&self) -> Result<Tensor> {
         self.mul_scalar(1.0 / PI)?.sinc()
     }

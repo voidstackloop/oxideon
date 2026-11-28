@@ -17,7 +17,7 @@ import time
 import numpy as np
 
 import oxideon as ox
-from oxideon import Tensor, from_numpy
+from oxideon import NdArray, from_ndarray
 from oxideon.multimodal_vlm import (
     VLMProjection,
     PerceiverResampler,
@@ -37,7 +37,7 @@ def banner(title: str) -> None:
 
 
 def main():
-    ox.manual_seed(42)
+    ox.seed_everything(42)
     np.random.seed(42)
 
     banner("Oxideon Multimodal Vision-Language (VLM) & Fusion Architecture")

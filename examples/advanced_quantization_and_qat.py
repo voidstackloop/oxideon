@@ -30,7 +30,7 @@ def main():
     # Generate realistic weight matrix [512, 512] sampled from standard normal distribution
     rows, cols = 512, 512
     raw_weights_np = (np.random.randn(rows, cols) * 0.25).astype(np.float32)
-    weights_tensor = ox.from_numpy(raw_weights_np)
+    weights_tensor = ox.from_ndarray(raw_weights_np)
     weight_size_bytes_fp32 = raw_weights_np.nbytes
 
     print(f"\n[Step 1] Baseline Weight Tensor: [{rows} x {cols}] elements")
@@ -97,8 +97,8 @@ def main():
     print(f"  Initialized QATLinear layer: [{in_dim} -> {out_dim}], num_bits=8")
 
     # Generate synthetic regression batch
-    x_batch = ox.from_numpy(np.random.randn(16, in_dim).astype(np.float32))
-    target_batch = ox.from_numpy(np.random.randn(16, out_dim).astype(np.float32))
+    x_batch = ox.from_ndarray(np.random.randn(16, in_dim).astype(np.float32))
+    target_batch = ox.from_ndarray(np.random.randn(16, out_dim).astype(np.float32))
 
     # Forward pass simulating quantized weights and activations
     pred = qat_layer(x_batch)

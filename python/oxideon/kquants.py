@@ -53,7 +53,9 @@ def _block_quantize(weight_np: np.ndarray, bits: int, block_size: int = 32) -> T
         return np.zeros((0, block_size), dtype=np.uint8), np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32), 0
     pad_len = (block_size - (n % block_size)) % block_size
     if pad_len > 0:
-        w_flat = np.pad(w_flat, (0, pad_len))
+        # edge padding: zero padding pulled the tail block's min / max toward 0 and coarsened its grid (data in
+        # [10, 11] got a [0, 11] range); the padded entries are dropped on dequantization anyway
+        w_flat = np.pad(w_flat, (0, pad_len), mode="edge")
 
     blocks = w_flat.reshape(-1, block_size)
     b_min = np.min(blocks, axis=1, keepdims=True)

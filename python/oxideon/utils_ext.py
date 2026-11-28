@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from .oxideon import Tensor as _Tensor
+from ._naming import internal_name as _internal_name
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +135,7 @@ sysinfo.__all__ = ["RuntimeInfo", "collect_runtime_info", "format_runtime_info"]
 # ---------------------------------------------------------------------------
 
 def _estimate_module_flops(module: Any, inputs: Tuple[Any, ...], output: Any) -> int:
-    cls_name = type(module).__name__
+    cls_name = _internal_name(type(module))
     inp = inputs[0] if inputs and isinstance(inputs[0], _Tensor) else None
     out = output[0] if isinstance(output, tuple) and output and isinstance(output[0], _Tensor) else (
         output if isinstance(output, _Tensor) else None
@@ -198,7 +199,7 @@ class FlopProfiler:
         for name, mod in named:
             full_name = f"{root_prefix}.{name}".strip(".") if root_prefix else (name or type(mod).__name__)
             has_children = bool(getattr(mod, "_modules", None))
-            if has_children and type(mod).__name__ != "MultiHeadAttention":
+            if has_children and _internal_name(type(mod)) != "MultiHeadAttention":
                 continue
 
             if hasattr(mod, "register_forward_hook"):

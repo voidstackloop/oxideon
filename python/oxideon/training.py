@@ -33,6 +33,21 @@ def _step_takes_metric(step) -> bool:
     return len(required_positional) >= 1
 
 
+def _is_class_target(outputs: Any, targets: Any) -> bool:
+    """True when `targets` look like class labels for `outputs`: an integer / bool dtype, 0/1 values, or whole-number
+    indices below the number of output columns. Regression targets give False, so no accuracy is reported for them
+    (thresholding a regression output into "accuracy" gave a meaningless number)."""
+    t = targets.to_numpy() if hasattr(targets, "to_numpy") else np.asarray(targets)
+    if t.dtype.kind in "iub":
+        return True
+    if t.dtype.kind != "f" or t.size == 0 or not np.all(np.isfinite(t)) or not np.all(t == np.round(t)):
+        return False
+    if np.all((t == 0) | (t == 1)):
+        return True
+    shape = list(outputs.shape) if hasattr(outputs, "shape") else []
+    return len(shape) >= 2 and shape[-1] > 1 and t.min() >= 0 and t.max() < shape[-1] and t.size * shape[-1] == int(np.prod(shape))
+
+
 class TrainingArguments:
     """Configuration dataclass for Trainer hyperparameters."""
 
@@ -113,6 +128,7 @@ class Trainer:
         """
         is_dbg = self.debug if debug is None else debug
         is_dbg = is_dbg or _is_debug()
+        self.stop_training = False  # a previous fit's early stop must not end this one before it starts
 
         if is_dbg:
             self.logger.debug(f"[Trainer Setup] Starting fit for {epochs} epochs (debug=True)")
@@ -148,6 +164,7 @@ class Trainer:
             loss_tracker = _MetricTracker("train_loss")
             correct_samples = 0
             total_samples = 0
+            saw_targets = False
 
             for batch_idx, batch in enumerate(train_loader):
                 self._dispatch("on_batch_begin", batch_idx, self)
@@ -163,6 +180,7 @@ class Trainer:
                     tgt_shape = targets.shape if hasattr(targets, "shape") and targets is not None else None
                     self.logger.debug(f"[Batch 0 Audit] inputs={in_shape}, targets={tgt_shape}")
 
+                saw_targets = saw_targets or targets is not None
                 self.optimizer.zero_grad()
                 outputs = self.model(inputs)
 
@@ -198,7 +216,7 @@ class Trainer:
                 loss_tracker.update(loss_val, n=b_size)
 
                 batch_acc = None
-                if targets is not None:
+                if targets is not None and _is_class_target(outputs, targets):
                     batch_acc = _accuracy(outputs, targets)
                     # Float accumulation: per-batch int(round()) drifts the
                     # epoch accuracy (up to ~0.5 sample per batch).
@@ -223,7 +241,8 @@ class Trainer:
                 self._dispatch("on_batch_end", batch_idx, loss_val, self)
 
             epoch_train_loss = loss_tracker.avg
-            epoch_train_acc = (correct_samples / total_samples) if total_samples > 0 else 0.0
+            # NaN when the targets are not class labels (regression); 0.0 as before when there are no targets at all
+            epoch_train_acc = (correct_samples / total_samples) if total_samples > 0 else (float("nan") if saw_targets else 0.0)
 
             history["train_loss"].append(epoch_train_loss)
             history["train_acc"].append(epoch_train_acc)
@@ -270,9 +289,9 @@ class Trainer:
                     epoch=epoch,
                     total_epochs=epochs,
                     train_loss=epoch_train_loss,
-                    train_acc=epoch_train_acc,
+                    train_acc=None if epoch_train_acc != epoch_train_acc else epoch_train_acc,
                     val_loss=epoch_val_loss,
-                    val_acc=epoch_val_acc,
+                    val_acc=None if epoch_val_acc is None or epoch_val_acc != epoch_val_acc else epoch_val_acc,
                     elapsed_sec=elapsed,
                     samples_per_sec=throughput,
                 )
@@ -281,13 +300,20 @@ class Trainer:
         return history
 
     def evaluate(self, dataloader: Any) -> Dict[str, float]:
-        """Evaluates the model on a dataset or DataLoader without gradient tracking."""
+        """Evaluates the model on a dataset or DataLoader without gradient tracking. 'accuracy' is NaN when the
+        targets are not class labels."""
+        from .primitives import no_grad
+        with no_grad():
+            return self._evaluate(dataloader)
+
+    def _evaluate(self, dataloader: Any) -> Dict[str, float]:
         if hasattr(self.model, "eval"):
             self.model.eval()
 
         loss_tracker = _MetricTracker("eval_loss")
         correct_samples = 0
         total_samples = 0
+        saw_targets = False
 
         for batch in dataloader:
             if isinstance(batch, (list, tuple)) and len(batch) >= 2:
@@ -302,14 +328,15 @@ class Trainer:
             b_size = inputs.shape[0] if hasattr(inputs, "shape") else 1
             loss_tracker.update(loss_val, n=b_size)
 
-            if targets is not None:
+            saw_targets = saw_targets or targets is not None
+            if targets is not None and _is_class_target(outputs, targets):
                 acc = _accuracy(outputs, targets)
                 correct_samples += acc * b_size
                 total_samples += b_size
 
         return {
             "loss": loss_tracker.avg,
-            "accuracy": (correct_samples / total_samples) if total_samples > 0 else 0.0,
+            "accuracy": (correct_samples / total_samples) if total_samples > 0 else (float("nan") if saw_targets else 0.0),
         }
 
     def save_checkpoint(self, filepath: str) -> None:
@@ -332,7 +359,12 @@ class Trainer:
                 self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
 
     def predict(self, dataloader_or_inputs: Any) -> _Tensor:
-        """Runs model inference on inputs or a dataloader, returning stacked predictions."""
+        """Runs model inference on inputs or a dataloader (no autograd graph), returning stacked predictions."""
+        from .primitives import no_grad
+        with no_grad():
+            return self._predict(dataloader_or_inputs)
+
+    def _predict(self, dataloader_or_inputs: Any) -> _Tensor:
         if hasattr(self.model, "eval"):
             self.model.eval()
 

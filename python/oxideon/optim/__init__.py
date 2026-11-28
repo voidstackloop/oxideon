@@ -35,6 +35,7 @@ from .optimizer import (
     Adafactor,
     Rprop,
     SparseAdam,
+    Ftrl,
 )
 from . import swa_utils
 from . import lr_scheduler
@@ -55,6 +56,8 @@ from .lr_scheduler import (
     LambdaLR,
     MultiplicativeLR,
     SequentialLR,
+    PiecewiseConstantLR,
+    InverseTimeDecayLR,
 )
 
 Prodigy = ProdigyOptimizer
@@ -84,6 +87,7 @@ __all__ = [
     "Lamb",
     "Adafactor",
     "Rprop",
+    "Ftrl",
     "swa_utils",
     "Muon",
     "Prodigy",
@@ -98,6 +102,8 @@ __all__ = [
     "ScheduleFreeAdamW",
     # Schedulers
     "lr_scheduler",
+    "PiecewiseConstantLR",
+    "InverseTimeDecayLR",
     "StepLR",
     "MultiStepLR",
     "ConstantLR",

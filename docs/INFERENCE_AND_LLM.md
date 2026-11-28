@@ -45,12 +45,12 @@ block_table = cache.allocate(num_tokens=40)
 print(f"Allocated blocks: {block_table}, Free blocks left: {cache.free_blocks_count}")
 
 # Append single-token Key and Value vectors during autoregressive generation
-new_key = ox.Tensor.randn([8, 64])
-new_value = ox.Tensor.randn([8, 64])
+new_key = ox.NdArray.randn([8, 64])
+new_value = ox.NdArray.randn([8, 64])
 block_table = cache.append(block_table, current_len=40, key=new_key, value=new_value)
 
 # Compute multi-head attention directly over non-contiguous physical pages
-query_token = ox.Tensor.randn([8, 64])
+query_token = ox.NdArray.randn([8, 64])
 attn_output = cache.paged_attention(query_token, block_table, seq_len=41)
 print("Paged Attention Output Shape:", attn_output.shape) # [8, 64]
 
@@ -73,8 +73,8 @@ std_cache = ox.StandardKVCache(
     sliding_window=512,
 )
 
-keys_chunk = ox.Tensor.randn([4, 64, 8, 64])
-vals_chunk = ox.Tensor.randn([4, 64, 8, 64])
+keys_chunk = ox.NdArray.randn([4, 64, 8, 64])
+vals_chunk = ox.NdArray.randn([4, 64, 8, 64])
 
 # Updates cache and automatically evicts oldest tokens when exceeding sliding window
 k_out, v_out = std_cache.update(keys_chunk, vals_chunk)
@@ -132,9 +132,9 @@ import oxideon as ox
 
 # Tensor shapes: [batch, heads, seq_len, head_dim]
 B, H, S, D = 2, 8, 1024, 64
-query = ox.Tensor.randn([B, H, S, D])
-key   = ox.Tensor.randn([B, H, S, D])
-value = ox.Tensor.randn([B, H, S, D])
+query = ox.NdArray.randn([B, H, S, D])
+key   = ox.NdArray.randn([B, H, S, D])
+value = ox.NdArray.randn([B, H, S, D])
 
 # 1. Functional interface with block tiling and causal masking
 attn_out = ox.flash_attention_forward(
@@ -154,7 +154,7 @@ tiled_attn = ox.TiledAttention(
     causal=True,
 )
 
-x = ox.Tensor.randn([2, 512, 512]) # [B, S, embed_dim]
+x = ox.NdArray.randn([2, 512, 512]) # [B, S, embed_dim]
 out = tiled_attn(x, x, x)
 ```
 
@@ -176,7 +176,7 @@ Oxideon supports sub-4-bit weight compression, GGUF/llama.cpp-compatible K-quant
 ```python
 import oxideon as ox
 
-weights = ox.Tensor.randn([512, 512])
+weights = ox.NdArray.randn([512, 512])
 
 # Quantize to 2-bit packed K-quant (Q2_K)
 q2_block = ox.quantize_k_quant(weights, quant_type="q2_k", block_size=32)
@@ -196,7 +196,7 @@ import oxideon as ox
 
 bit_linear = ox.BitLinear(in_features=256, out_features=128, bias=True)
 
-x = ox.Tensor.randn([8, 256])
+x = ox.NdArray.randn([8, 256])
 output = bit_linear(x) # [8, 128]
 ```
 
@@ -219,7 +219,7 @@ if not os.path.exists("model.gguf"):
     print("model.gguf not found; download a GGUF checkpoint to run this snippet")
 else:
     model = ox.GGUFCausalLM.from_file("model.gguf")
-    logits = model.forward(ox.Tensor.from_i64([1, 15043], [1, 2]))  # [1, 2, vocab]
+    logits = model.forward(ox.NdArray.from_i64([1, 15043], [1, 2]))  # [1, 2, vocab]
     tok = ox.GGUFTokenizer.from_file("model.gguf")  # vocabulary + scores stored in the file
     ids = model.generate(tok.encode("Hello"), max_new_tokens=16, eos_token=tok.eos_id)
     print(tok.decode(ids))
@@ -313,7 +313,7 @@ dora_layer = ox.DoRALinear(
     lora_alpha=16.0,  # Scaling factor
 )
 
-x = ox.Tensor.randn([4, 512])
+x = ox.NdArray.randn([4, 512])
 out = dora_layer(x)
 
 # Analytically merge adapted weights into base weight matrix for 0-latency inference
@@ -355,7 +355,7 @@ import numpy as np
 import oxideon as ox
 
 cache = ox.StreamingSinkCache(1, 1024, 8, 64, n_sink=4)
-k = ox.Tensor.randn([1, 512, 8, 64]); v = ox.Tensor.randn([1, 512, 8, 64])
+k = ox.NdArray.randn([1, 512, 8, 64]); v = ox.NdArray.randn([1, 512, 8, 64])
 k_full, v_full = cache.update(k, v)  # [1, 512, 8, 64]
 
 h2o = ox.ScoredEvictionCache(1, 1024, 8, 64, recent_window=64, policy="h2o")
@@ -372,7 +372,7 @@ NaN is refused; infinities and out-of-range outliers saturate.
 ```python
 import oxideon as ox
 
-w = ox.Tensor.randn([1024, 1024])
+w = ox.NdArray.randn([1024, 1024])
 codes, scales = ox.quantize_mxfp4(w)
 w_hat = ox.dequantize_mxfp4(codes, scales)
 err = (w - w_hat).abs().mean().item()
@@ -391,7 +391,7 @@ Two reference attention blocks alongside MQA/GQA (numpy-backed, causal):
 ```python
 import oxideon as ox
 
-x = ox.Tensor.randn([2, 128, 128])
+x = ox.NdArray.randn([2, 128, 128])
 mla = ox.MLAAttention(128, 4, q_lora_rank=16, kv_lora_rank=16)
 nsa = ox.NativeSparseAttention(128, 4, block_size=32, top_blocks=2, window_size=64)
 print(mla(x).shape, nsa(x).shape)  # [2, 128, 128] each
@@ -444,7 +444,7 @@ Oxideon provides production-grade simulated low-bit quantization formats with St
 import oxideon as ox
 from oxideon.quantization_advanced import quantize_fp8_e4m3, dequantize_fp8_e4m3
 
-weights = ox.Tensor.randn([1024, 1024])
+weights = ox.NdArray.randn([1024, 1024])
 
 # Simulate FP8 E4M3 quantization with dynamic tensor scaling
 q_weights, scale = quantize_fp8_e4m3(weights)
@@ -489,7 +489,7 @@ from oxideon.state_space import MambaBlock
 mamba = MambaBlock(d_model=64, d_state=16, d_conv=4, expand=2)
 
 # Forward pass over long sequence (B=2, L=512, D=64)
-x = ox.from_numpy(np.random.randn(2, 512, 64).astype(np.float32))
+x = ox.from_ndarray(np.random.randn(2, 512, 64).astype(np.float32))
 y = mamba(x)
 
 print(f"Mamba output shape: {y.to_numpy().shape}")  # [2, 512, 64]
@@ -516,7 +516,7 @@ print(f"Mask density: {mask.mean():.4f} (sparse vs dense 1.000)")
 
 # Multi-head attention layer with BigBird sparse pattern
 sparse_mha = SparseMultiheadAttention(embed_dim=128, num_heads=4, window_radius=4)
-x = ox.from_numpy(np.random.randn(2, 1024, 128).astype(np.float32))
+x = ox.from_ndarray(np.random.randn(2, 1024, 128).astype(np.float32))
 out = sparse_mha(x)
 print(f"Sparse attention output shape: {out.to_numpy().shape}")  # [2, 1024, 128]
 ```

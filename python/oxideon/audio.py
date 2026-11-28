@@ -363,8 +363,8 @@ class FrequencyMasking(Module):
         mask = np.ones_like(arr, dtype=np.float32)
         mask[..., f0 : f0 + f, :] = 0.0
         if isinstance(spec, _Tensor) and spec.requires_grad:
-            return spec * _from_numpy(np.ascontiguousarray(mask, dtype=np.float32))
-        return _from_numpy(np.ascontiguousarray(arr * mask, dtype=np.float32))
+            return spec * _from_numpy(np.ascontiguousarray(mask, dtype=arr.dtype))  # mask in the spectrogram's dtype
+        return _from_numpy(np.ascontiguousarray(arr * mask, dtype=np.float64 if arr.dtype == np.float64 else np.float32))
 
 
 class TimeMasking(Module):
@@ -384,8 +384,8 @@ class TimeMasking(Module):
         mask = np.ones_like(arr, dtype=np.float32)
         mask[..., :, t0 : t0 + t] = 0.0
         if isinstance(spec, _Tensor) and spec.requires_grad:
-            return spec * _from_numpy(np.ascontiguousarray(mask, dtype=np.float32))
-        return _from_numpy(np.ascontiguousarray(arr * mask, dtype=np.float32))
+            return spec * _from_numpy(np.ascontiguousarray(mask, dtype=arr.dtype))  # mask in the spectrogram's dtype
+        return _from_numpy(np.ascontiguousarray(arr * mask, dtype=np.float64 if arr.dtype == np.float64 else np.float32))
 
 
 class GriffinLim(Module):

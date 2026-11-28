@@ -59,8 +59,8 @@ def main():
 
     # Populate KV cache for prompt tokens
     for i in range(prefill_len):
-        k_tok = ox.Tensor.randn([num_heads, head_dim])
-        v_tok = ox.Tensor.randn([num_heads, head_dim])
+        k_tok = ox.NdArray.randn([num_heads, head_dim])
+        v_tok = ox.NdArray.randn([num_heads, head_dim])
         block_table = kv_cache.append(block_table, current_len=i, key=k_tok, value=v_tok)
 
     k_seq_t, v_seq_t = kv_cache.read_sequence(block_table, seq_len=prefill_len)
@@ -77,9 +77,9 @@ def main():
 
     t0 = time.perf_counter()
     attn_out = ox.flash_attention_forward(
-        ox.Tensor.from_numpy(q),
-        ox.Tensor.from_numpy(k),
-        ox.Tensor.from_numpy(v),
+        ox.NdArray.from_numpy(q),
+        ox.NdArray.from_numpy(k),
+        ox.NdArray.from_numpy(v),
         causal=True,
         block_size_r=16,
         block_size_c=16,

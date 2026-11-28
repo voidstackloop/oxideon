@@ -67,7 +67,13 @@ class RadixPrefixCache:
         self._total_blocks = 0
 
     def match_prefix(self, token_ids: List[int]) -> Tuple[List[int], List[int]]:
-        """Finds the longest cached prefix for the given prompt tokens."""
+        """Finds the longest cached prefix for the given prompt tokens.
+
+        Returns (tokens, blocks) with every returned token backed by a returned block: a node's blocks start at
+        floor(node_start / block_size), and the block straddling a split belongs to the child, so a match that stops
+        at a mid-block node boundary (or inside a node) is cut back to the last block it actually has. It used to
+        return e.g. 6 matched tokens with one 4-token block, so a caller skipping prefill for the matched tokens had
+        no KV for tokens 4-5; a match ending inside a node also counted blocks relative to the node start."""
         curr = self.root
         matched_tokens: List[int] = []
         matched_blocks: List[int] = []
@@ -96,15 +102,16 @@ class RadixPrefixCache:
                 idx += match_len
                 curr = child
             else:
-                usable_blocks = match_len // self.block_size
-                if usable_blocks > 0 and usable_blocks <= len(child.block_ids):
-                    usable_tokens = usable_blocks * self.block_size
-                    matched_tokens.extend(node_toks[:usable_tokens])
-                    matched_blocks.extend(child.block_ids[:usable_blocks])
+                # whole blocks covered by the absolute match end, minus the ones already collected
+                full_blocks = (idx + match_len) // self.block_size
+                take = max(0, min(full_blocks - len(matched_blocks), len(child.block_ids)))
+                matched_tokens.extend(node_toks[:match_len])
+                matched_blocks.extend(child.block_ids[:take])
                 idx += match_len
                 break
 
-        return matched_tokens, matched_blocks
+        n_tok = min(len(matched_tokens), len(matched_blocks) * self.block_size)
+        return matched_tokens[:n_tok], matched_blocks
 
     def _adjust_ref_count(self, token_ids: List[int], delta: int) -> None:
         curr = self.root
@@ -172,16 +179,20 @@ class RadixPrefixCache:
                 common_len += 1
 
             if common_len < len(node_toks):
+                # the node's blocks start at floor(idx / block_size), so the split keeps the blocks that end by the
+                # split point in ABSOLUTE positions (common_len // block_size was right only for a block-aligned idx;
+                # an unaligned node handed its fully covered block to the child, and evicting the child dropped it)
+                n_split = (idx + common_len) // self.block_size - idx // self.block_size
                 split_node = RadixNode(
                     token_ids=node_toks[:common_len],
-                    block_ids=child.block_ids[: (common_len // self.block_size)],
+                    block_ids=child.block_ids[:n_split],
                     parent=curr,
                 )
                 split_node.ref_count = child.ref_count
                 curr.children[first_tok] = split_node
 
                 child.token_ids = node_toks[common_len:]
-                child.block_ids = child.block_ids[(common_len // self.block_size) :]
+                child.block_ids = child.block_ids[n_split:]
                 child.parent = split_node
                 split_node.children[child.token_ids[0]] = child
 

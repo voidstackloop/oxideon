@@ -102,13 +102,30 @@ class MAMLPolicyAdapter:
         log_prob_grads: Dict[str, np.ndarray],
         inner_lr: float = 0.05,
     ) -> Dict[str, np.ndarray]:
-        """One-step gradient ascent on policy objective: theta' = theta + alpha * grad."""
+        """One-step gradient ascent on the policy objective: theta' = theta + alpha * grad.
+
+        Pass per-sample log-probability gradients (leading dimension N = len(advantages), the rest shaped like the
+        weight) to get the REINFORCE estimator grad = mean_i(A_i * grad log pi_i). An already-aggregated gradient
+        (shaped like the weight) is scaled by mean(A), which is only right when all advantages are equal, and is zero
+        for normalized advantages."""
         adapted = {}
-        adv_mean = float(np.mean(advantages)) if len(advantages) > 0 else 0.0
+        adv = np.asarray(advantages, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(adv)):
+            raise ValueError("advantages must be finite")
+        adv_mean = float(np.mean(adv)) if adv.size > 0 else 0.0
         for k in weights:
             if k in log_prob_grads:
-                g = log_prob_grads[k] * adv_mean
-                adapted[k] = weights[k] + inner_lr * g
+                w_k = np.asarray(weights[k])
+                g_k = np.asarray(log_prob_grads[k])
+                if adv.size > 0 and g_k.ndim == w_k.ndim + 1 and g_k.shape[0] == adv.size and g_k.shape[1:] == w_k.shape:
+                    g = np.tensordot(adv, g_k, axes=1) / adv.size
+                elif g_k.shape == w_k.shape:
+                    g = g_k * adv_mean
+                else:
+                    raise ValueError(
+                        f"log_prob_grads['{k}'] has shape {g_k.shape}; expected {w_k.shape} or "
+                        f"({adv.size},) + {w_k.shape} for per-sample gradients")
+                adapted[k] = (w_k + inner_lr * g).astype(w_k.dtype, copy=False)
             else:
                 adapted[k] = weights[k].copy()
         return adapted

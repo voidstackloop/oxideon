@@ -22,6 +22,38 @@ from .oxideon import (
 )
 
 
+# Globals a weights-only checkpoint may reference: containers, numpy array rebuilding and Tensor rebuilding. Anything
+# else (os.system, eval, arbitrary classes) is refused, so load(weights_only=True) cannot run code from the file.
+_SAFE_GLOBALS = frozenset({
+    ("collections", "OrderedDict"),
+    ("builtins", "dict"), ("builtins", "list"), ("builtins", "tuple"), ("builtins", "set"),
+    ("builtins", "frozenset"), ("builtins", "int"), ("builtins", "float"), ("builtins", "complex"),
+    ("builtins", "str"), ("builtins", "bytes"), ("builtins", "bytearray"), ("builtins", "bool"),
+    ("numpy", "dtype"), ("numpy", "ndarray"),
+    ("numpy._core.numeric", "_frombuffer"), ("numpy.core.numeric", "_frombuffer"),
+    ("numpy._core.multiarray", "_reconstruct"), ("numpy.core.multiarray", "_reconstruct"),
+    ("numpy._core.multiarray", "scalar"), ("numpy.core.multiarray", "scalar"),
+    ("oxideon.serialization", "_reconstruct_tensor"), ("oxideon", "_reconstruct_tensor"),
+})
+
+
+class _WeightsOnlyUnpickler(pickle.Unpickler):
+    def find_class(self, module: str, name: str) -> Any:
+        if (module, name) not in _SAFE_GLOBALS:
+            raise pickle.UnpicklingError(
+                f"weights_only load refused global '{module}.{name}'; pass weights_only=False only for trusted files"
+            )
+        return super().find_class(module, name)
+
+
+def _atomic_write_path(final_path: str) -> str:
+    """A temp file next to `final_path`; write it fully, then os.replace() so a crash never leaves a torn file."""
+    directory = os.path.dirname(final_path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=os.path.splitext(final_path)[1], dir=directory)
+    os.close(fd)
+    return tmp
+
+
 def _reconstruct_tensor(arr, requires_grad: bool = False):
     """Reconstruct an Oxideon Tensor from pickled NumPy data."""
     t = from_numpy(arr)
@@ -50,8 +82,7 @@ def save_file(
     if hasattr(tensors, "state_dict") and callable(tensors.state_dict):
         obj_name = type(tensors).__name__
         tensors = tensors.state_dict()
-        if metadata is None:
-            metadata = {}
+        metadata = {} if metadata is None else dict(metadata)  # never mutate the caller's dict
         metadata.setdefault("oxideon_class", obj_name)
         metadata.setdefault("format", "safetensors")
 
@@ -77,7 +108,13 @@ def save_file(
                 os.remove(tmp_path)
         return
 
-    _save_safetensors_raw(path_str, tensors, clean_metadata)
+    tmp_path = _atomic_write_path(path_str)
+    try:
+        _save_safetensors_raw(tmp_path, tensors, clean_metadata)
+        os.replace(tmp_path, path_str)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
 def load_file(
@@ -234,8 +271,14 @@ def save(
             f"save: '{path.name}' would be written with pickle, which load() only reads from "
             f"{', '.join(sorted(PICKLE_EXTENSIONS))} files; use one of those extensions (or .safetensors for tensors)")
 
-    with open(path_str, "wb") as f:
-        pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp_path = _atomic_write_path(path_str)
+    try:
+        with open(tmp_path, "wb") as f:
+            pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, path_str)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
 #: File extensions that may contain pickled checkpoints (see :func:`save`).
@@ -263,13 +306,14 @@ def load(
     except Exception as exc:
         if Path(path_str).suffix.lower() not in PICKLE_EXTENSIONS:
             raise
-        if weights_only:
-            raise ValueError(
-                f"Refusing to unpickle '{path_str}' with weights_only=True; "
-                "pass weights_only=False only for files you trust."
-            ) from exc
         with open(path_str, "rb") as f:
-            obj = pickle.load(f)
+            if weights_only:
+                try:
+                    obj = _WeightsOnlyUnpickler(f).load()
+                except pickle.UnpicklingError as err:
+                    raise ValueError(f"Refusing to unpickle '{path_str}' with weights_only=True: {err}") from exc
+            else:
+                obj = pickle.load(f)
         if model is not None:
             if isinstance(obj, dict) and "state_dict" in obj:
                 model.load_state_dict(obj["state_dict"], strict=strict)
@@ -424,8 +468,14 @@ def save_sharded(
         "weight_map": weight_map,
     }
     index_path = out_dir / f"{base_name}.safetensors.index.json"
-    with open(index_path, "w", encoding="utf-8") as f:
-        json.dump(index_payload, f, indent=2)
+    tmp_index = _atomic_write_path(str(index_path))
+    try:
+        with open(tmp_index, "w", encoding="utf-8") as f:
+            json.dump(index_payload, f, indent=2)
+        os.replace(tmp_index, index_path)
+    finally:
+        if os.path.exists(tmp_index):
+            os.remove(tmp_index)
     return str(index_path)
 
 

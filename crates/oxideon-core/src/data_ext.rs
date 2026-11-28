@@ -1,4 +1,4 @@
-//! Dataset composition and sampling in the style of `torch.utils.data`: [`Subset`], [`ConcatDataset`],
+//! Dataset composition and sampling in the style of `data`: [`Subset`], [`ConcatDataset`],
 //! [`MapDataset`], [`random_split`], the samplers ([`SequentialSampler`], [`RandomSampler`],
 //! [`WeightedRandomSampler`], [`SubsetRandomSampler`]) and a [`SamplerLoader`] that batches whatever a sampler
 //! yields. All of them build on the `Dataset` trait of `crate::data`.
@@ -117,7 +117,7 @@ pub fn random_split(len: usize, lengths: &[usize]) -> Result<Vec<Vec<usize>>> {
 }
 
 /// Like [`random_split`] with fractions: each part gets `floor(len * fraction)` items and the remainder is spread
-/// round-robin from the first part, matching PyTorch.
+/// round-robin from the first part.
 pub fn random_split_fractions(len: usize, fractions: &[f64]) -> Result<Vec<Vec<usize>>> {
     if (fractions.iter().sum::<f64>() - 1.0).abs() > 1e-9 || fractions.iter().any(|&f| f < 0.0) {
         return Err(Error::Msg("random_split_fractions: fractions must be non-negative and sum to 1".into()));

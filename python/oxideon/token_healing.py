@@ -15,13 +15,23 @@ from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
 from .functional import softmax
 
 
+def _out_dtype(arr: np.ndarray):
+    """float64 logits stay float64; everything else is returned as float32."""
+    return np.float64 if arr.dtype == np.float64 else np.float32
+
+
+def _as_float(logits: Any) -> np.ndarray:
+    arr = np.array(logits)  # always a copy
+    return arr if arr.dtype in (np.float32, np.float64) else arr.astype(np.float32)
+
+
 def repetition_penalty(
     logits: Any, past_tokens: List[int], penalty: float = 1.2
 ) -> _Tensor:
     """Applies multiplicative repetition penalty to logits of previously generated tokens."""
     if float(penalty) <= 0.0:
         raise ValueError(f"penalty must be > 0, got {penalty}")
-    arr = logits.to_numpy().copy() if isinstance(logits, _Tensor) else np.asarray(logits, dtype=np.float32).copy()
+    arr = logits.to_numpy().copy() if isinstance(logits, _Tensor) else _as_float(logits)
     if arr.size == 0:
         raise ValueError("logits cannot be empty")
     is_1d = arr.ndim == 1
@@ -37,7 +47,7 @@ def repetition_penalty(
 
     if is_1d:
         arr = arr[0]
-    return _from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
+    return _from_numpy(np.ascontiguousarray(arr, dtype=_out_dtype(arr)))
 
 
 def top_k_top_p_filtering(
@@ -48,7 +58,7 @@ def top_k_top_p_filtering(
         raise ValueError(f"top_k must be >= 0, got {top_k}")
     if not (0.0 < float(top_p) <= 1.0):
         raise ValueError(f"top_p must be in (0, 1], got {top_p}")
-    arr = logits.to_numpy().copy() if isinstance(logits, _Tensor) else np.asarray(logits, dtype=np.float32).copy()
+    arr = logits.to_numpy().copy() if isinstance(logits, _Tensor) else _as_float(logits)
     if arr.size == 0:
         raise ValueError("logits cannot be empty")
     is_1d = arr.ndim == 1
@@ -80,7 +90,7 @@ def top_k_top_p_filtering(
 
     if is_1d:
         arr = arr[0]
-    return _from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
+    return _from_numpy(np.ascontiguousarray(arr, dtype=_out_dtype(arr)))
 
 
 def greedy_search_step(
@@ -115,9 +125,10 @@ class TokenBoundaryHealer:
         if not prompt or prompt.endswith((" ", "\n", "\t", ".", ",", "?", "!")):
             return prompt, None
 
-        parts = prompt.rsplit(" ", 1)
-        if len(parts) == 2:
-            return parts[0] + " ", parts[1]
+        # split at the last whitespace of any kind: "line\nwor" used to return the whole prompt as the prefix
+        cut = max(prompt.rfind(ch) for ch in (" ", "\n", "\t"))
+        if cut >= 0:
+            return prompt[: cut + 1], prompt[cut + 1 :]
         return "", prompt
 
     def matching_vocab_tokens(self, prefix: Optional[str]) -> List[Tuple[str, int]]:

@@ -32,6 +32,6 @@ impl SeibergWittenMonopoleEngine {
         if genus_g < 1 || self_intersection < 0 {
             return false;
         }
-        (2 * genus_g - 2) >= self_intersection + c1_pairing.abs()
+        2 * i128::from(genus_g) - 2 >= i128::from(self_intersection) + i128::from(c1_pairing).abs()
     }
 }

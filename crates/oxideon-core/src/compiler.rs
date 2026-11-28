@@ -1060,7 +1060,7 @@ fn remap_op(op: &IrOp, mut f: impl FnMut(ValueId) -> ValueId) -> IrOp {
     }
 }
 
-/// Dynamically traces a Rust closure `f` on `example_inputs` (`torch.fx.symbolic_trace`)
+/// Dynamically traces a Rust closure `f` on `example_inputs`
 /// by recording the autograd DAG and lowering it into a symbolic [`IrGraph`].
 pub fn trace_to_ir<F>(f: F, example_inputs: &[Tensor]) -> Result<IrGraph>
 where
@@ -1166,7 +1166,7 @@ where
 
 /// Traces `f` on `example_inputs` and runs all compiler optimization passes
 /// (Algebraic Simplification, CSE, Operator Fusion, DCE, and Linear-Scan Memory Planning),
-/// returning an ahead-of-time [`CompiledGraph`] (`torch.compile`).
+/// returning an ahead-of-time [`CompiledGraph`].
 pub fn jit_compile<F>(f: F, example_inputs: &[Tensor]) -> Result<CompiledGraph>
 where
     F: FnOnce(&[Tensor]) -> Result<Tensor>,

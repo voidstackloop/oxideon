@@ -4,7 +4,7 @@
 
 # Oxideon
 
-**A fast, Hackable Deep Learning & Tensor Library in Rust — with a PyTorch-friendly Python API.**
+**A fast, Hackable Deep Learning & Tensor Library in Rust — with a familiar Python API.**
 
 <a href="https://voidstackloop.github.io/oxideon/"><img src="https://img.shields.io/badge/▶_RUN_IN_YOUR_BROWSER-Live_WebAssembly_Demo-10b981?style=for-the-badge&logo=webassembly&logoColor=white" alt="Run Oxideon in your browser"></a>
 <a href="https://colab.research.google.com/github/voidstackloop/oxideon/blob/main/examples/oxideon_quickstart.ipynb"><img src="https://img.shields.io/badge/OPEN_IN_GOOGLE_COLAB-Interactive_Showcase_Notebook-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open In Google Colab"></a>
@@ -19,7 +19,7 @@
 [![Clippy](https://img.shields.io/badge/clippy-0%20warnings-brightgreen.svg)]()
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-[Browser Demo](https://voidstackloop.github.io/oxideon/) · [Why Oxideon?](#why-oxideon) · [Getting Started](#getting-started) · [Quick Tour](#quick-tour) · [PyTorch Cheat Sheet](#pytorch-cheat-sheet) · [Interop](#ecosystem-interop) · [Architecture](#how-its-organized) · [Docs](docs/)
+[Browser Demo](https://voidstackloop.github.io/oxideon/) · [Why Oxideon?](#why-oxideon) · [Getting Started](#getting-started) · [Quick Tour](#quick-tour) · [Interop](#ecosystem-interop) · [Architecture](#how-its-organized) · [Docs](docs/)
 
 </div>
 
@@ -27,13 +27,13 @@
 
 ## Why Oxideon?
 
-Most deep learning stacks force a trade-off: either you use Python on top of a massive C++ runtime that's hard to inspect or embed, or you write everything in Rust and give up the ergonomics of NumPy and PyTorch.
+Most deep learning stacks force a trade-off: either you use Python on top of a massive C++ runtime that's hard to inspect or embed, or you write everything in Rust and give up the ergonomics of NumPy and the reference library.
 
 **Oxideon** tries to give you both:
 - **A clean Rust core (`oxideon-core`)** with multi-dtype tensors (`f32`, `f64`, `f16`, `bf16`, `fp8`, `c64`, `c128`, `i64`, `bool`), zero-copy strided views, higher-order autograd, blocked GEMM, and a caching buffer pool.
 - **Native GPU & JIT execution** via `wgpu` (Vulkan / DX12 / Metal) and dynamic NVIDIA CUDA Driver PTX loading (`nvcuda`), plus an SSA graph compiler with operator fusion and WGSL/PTX codegen.
-- **Familiar Python bindings (`PyO3` `abi3`)** — one wheel works across Python 3.9–3.13, releases the GIL during heavy compute, and talks zero-copy with NumPy and PyTorch via DLPack.
-- **Batteries included for modern ML** — `nn.Module`, `AdamW`/schedule-free/2nd-order optimizers, SafeTensors & ONNX import/export, GGUF & 1.58-bit/4-bit quantization, PagedAttention & speculative decoding, DoRA/LoRA+, DPO/ORPO, and TCP/in-process distributed training (DDP + FSDP).
+- **Familiar Python bindings (`PyO3` `abi3`)** — one wheel works across Python 3.9–3.13, releases the GIL during heavy compute, and talks zero-copy with NumPy and other DLPack libraries.
+- **Batteries included for modern ML** — `nn.Unit`, `AdamW`/schedule-free/2nd-order optimizers, SafeTensors & ONNX import/export, GGUF & 1.58-bit/4-bit quantization, PagedAttention & speculative decoding, DoRA/LoRA+, DPO/ORPO, and TCP/in-process distributed training (DDP + FSDP).
 
 ---
 
@@ -108,7 +108,7 @@ Oxideon tensors use signed `isize` strides, so transposes, flips, and stepped sl
 ```python
 import oxideon as ox
 
-x = ox.Tensor.arange(0.0, 24.0, 1.0).reshape([2, 3, 4])
+x = ox.NdArray.arange(0.0, 24.0, 1.0).reshape([2, 3, 4])
 v = x.transpose(0, 2)
 assert v.shares_storage(x)
 
@@ -123,7 +123,7 @@ Need 1st, 2nd, or 3rd derivatives, Jacobians, or Hessians? Just set `create_grap
 ```python
 import oxideon as ox
 
-x = ox.Tensor.from_slice([3.0], [1], requires_grad=True)
+x = ox.NdArray.from_slice([3.0], [1], requires_grad=True)
 y = x.powf(4.0)
 
 dy  = ox.grad([y], [x], create_graph=True)[0]   # 4x^3  = 108.0
@@ -133,14 +133,14 @@ d3y = ox.grad([d2y], [x])[0]                    # 24x   = 72.0
 
 ### 3. Neural Networks (`ox.nn`) & Training
 
-If you've ever written a PyTorch training loop, you already know how to write one in Oxideon:
+A training loop is a few lines:
 
 ```python
 import oxideon as ox
 import oxideon.nn as nn
 import oxideon.optim as optim
 
-class MLP(nn.Module):
+class MLP(nn.Unit):
     def __init__(self, d_in: int, d_hidden: int, d_out: int):
         super().__init__()
         self.fc1 = nn.Linear(d_in, d_hidden)
@@ -198,30 +198,15 @@ full_w = sharded.gather(pg)
 
 ---
 
-## PyTorch Cheat Sheet
-
-| PyTorch (`torch`) | Oxideon (`ox`) |
-|---|---|
-| `torch.randn(3, 4)` | `ox.randn([3, 4])` |
-| `torch.arange(0, 10)` | `ox.Tensor.arange(0.0, 10.0, 1.0)` |
-| `x.transpose(0, 1)` / `x.t()` | `x.transpose(0, 1)` / `x.t()` |
-| `y.backward()` | `y.backward()` |
-| `torch.autograd.grad(y, x, create_graph=True)` | `ox.grad([y], [x], create_graph=True)` |
-| `torch.nn.Module` / `Linear` | `ox.nn.Module` / `ox.nn.Linear` |
-| `torch.optim.AdamW` | `ox.optim.AdamW` |
-| `torch.cuda.is_available()` | `ox.cuda.is_available()` |
-| `safetensors.save_file` | `ox.save_file` / `ox.load_file` |
-
----
 
 ## Ecosystem Interop
 
 Oxideon plays nicely with the libraries you already use:
 
-- **NumPy**: `ox.from_numpy(arr)`, `t.numpy()`, `np.asarray(t)` (`__array__` protocol)
-- **PyTorch**: `ox.from_torch(t)`, `t.to_torch()`, zero-copy CPU DLPack (`__dlpack__`), and bidirectional `state_dict` helpers
+- **NumPy**: `ox.from_ndarray(arr)`, `t.numpy()`, `np.asarray(t)` (`__array__` protocol)
+- **Other tensor libraries**: `ox.from_external_tensor(t)`, `t.to_external_tensor()`, `ox.from_external_array(a)`, zero-copy CPU DLPack (`__dlpack__`), and bidirectional state-dict helpers (`ox.export_external_state_dict`, `ox.load_external_state_dict`)
 - **SafeTensors & ONNX**: zero-copy SafeTensors I/O and ONNX export (both sequential models and compiled SSA graphs)
-- **Data & Science**: Pandas, Polars, Apache Arrow, SciPy sparse matrices (`CSRMatrix`), Pillow (`from_pil` / `to_pil`), NetworkX, SymPy, and JAX
+- **Data & Science**: Pandas, Polars, Apache Arrow, SciPy sparse matrices (`CSRMatrix`), Pillow (`from_pil` / `to_pil`), NetworkX and SymPy
 
 ---
 
@@ -241,20 +226,20 @@ oxideon/
 
 ---
 
-## Accuracy and Speed vs PyTorch
+## Accuracy and Speed vs a reference implementation
 
-Measured against PyTorch 2.15 (CPU) on the same machine: float32 on the CPU (13th-gen Core i7, 10 cores, AVX2/FMA, a thermally limited laptop), Oxideon in its default `Balanced` precision mode. Every number below is reproducible with the commands at the end of this section.
+Measured against the reference library 2.15 (CPU) on the same machine: float32 on the CPU (13th-gen Core i7, 10 cores, AVX2/FMA, a thermally limited laptop), Oxideon in its default `Balanced` precision mode. Every number below is reproducible with the commands at the end of this section.
 
 ### Numerical error
 
-The error of each result is measured against a float64 reference on identical inputs, in units of 2^-24 (half an ulp at 1.0): relative to the true value for element-wise functions, and relative to the sum of the absolute terms for sums, matrix products and convolutions (so cancellation cannot hide an error). "x better" is PyTorch's error divided by Oxideon's, so above 1 Oxideon is more accurate.
+The error of each result is measured against a float64 reference on identical inputs, in units of 2^-24 (half an ulp at 1.0): relative to the true value for element-wise functions, and relative to the sum of the absolute terms for sums, matrix products and convolutions (so cancellation cannot hide an error). "x better" is the reference library's error divided by Oxideon's, so above 1 Oxideon is more accurate.
 
 **40 operations: Oxideon is more accurate in 21 (12 of them by 2x or more), equal within 5% in 19, and less accurate in 0.**
 
 <details>
 <summary>All 40 operations (worst and mean error)</summary>
 
-| operation | worst: Oxideon | PyTorch | x better | mean: Oxideon | PyTorch | x better |
+| operation | worst: Oxideon | the reference library | x better | mean: Oxideon | the reference library | x better |
 |---|---:|---:|---:|---:|---:|---:|
 | `sum_1M` | 0.0001 | 0.0004 | tie | 0.0001 | 0.0004 | tie |
 | `sum_16M_offset` | 0.423 | 1.76 | 4.17x | 0.423 | 1.76 | 4.17x |
@@ -301,15 +286,15 @@ The `gelu` row is dominated by the relative error deep in the negative tail, whe
 
 </details>
 
-Matrix products and convolutions trade accuracy for speed through one switch, `oxideon.set_precision_mode("fastest" | "balanced" | "highest")` (or `OXIDEON_PRECISION`): `Fastest` is PyTorch-class in accuracy and time, `Balanced` (default) is 1.5-2.4x more accurate, `Highest` 6-19x. Details: [docs/NUMERICAL_ACCURACY.md](docs/NUMERICAL_ACCURACY.md).
+Matrix products and convolutions trade accuracy for speed through one switch, `oxideon.set_precision_mode("fastest" | "balanced" | "highest")` (or `OXIDEON_PRECISION`): `Fastest` is reference-class in accuracy and time, `Balanced` (default) is 1.5-2.4x more accurate, `Highest` 6-19x. Details: [docs/NUMERICAL_ACCURACY.md](docs/NUMERICAL_ACCURACY.md).
 
 ### Speed
 
-Microseconds, best of several runs, each benchmark in its own process (so power throttling of a long run does not distort later rows) and the best of two such passes. `time ratio` is Oxideon's time divided by PyTorch's (below 1 is faster). The error columns repeat the numerical error of the same operation ("x better": PyTorch's error divided by Oxideon's; below 1 means PyTorch is more accurate).
+Microseconds, best of several runs, each benchmark in its own process (so power throttling of a long run does not distort later rows) and the best of two such passes. `time ratio` is Oxideon's time divided by the reference library's (below 1 is faster). The error columns repeat the numerical error of the same operation ("x better": the reference library's error divided by Oxideon's; below 1 means the reference library is more accurate).
 
-Matrix products, convolutions and `gelu` depend on the precision mode, so they are shown once per mode: `fastest` is PyTorch-class in speed and accuracy (on matrix products slightly less accurate, 0.8-0.9x), `balanced` (the default) keeps PyTorch-class speed and is 1.5-4.6x more accurate, `highest` accumulates in float64 for 6-19x lower error at 2-8x the time. Every other operation is the same in all three modes.
+Matrix products, convolutions and `gelu` depend on the precision mode, so they are shown once per mode: `fastest` is reference-class in speed and accuracy (on matrix products slightly less accurate, 0.8-0.9x), `balanced` (the default) keeps reference-class speed and is 1.5-4.6x more accurate, `highest` accumulates in float64 for 6-19x lower error at 2-8x the time. Every other operation is the same in all three modes.
 
-| operation | precision mode | Oxideon us | PyTorch us | time ratio | error worst (x better) | error mean (x better) |
+| operation | precision mode | Oxideon us | the reference library us | time ratio | error worst (x better) | error mean (x better) |
 |---|---|---:|---:|---:|---:|---:|
 | gelu 1M | fastest | 101.5 | 108.6 | 0.93 | 18.04x | 143.73x |
 |  | balanced (default) | 135.0 | 108.6 | 1.24 | 22.32x | 905.37x |
@@ -333,7 +318,7 @@ Matrix products, convolutions and `gelu` depend on the precision mode, so they a
 |  | balanced (default) | 943.9 | 866.2 | 1.09 | - | - |
 |  | highest | 2093.9 | 866.2 | 2.42 | - | - |
 
-| operation (same in every mode) | Oxideon us | PyTorch us | time ratio | error worst (x better) | error mean (x better) |
+| operation (same in every mode) | Oxideon us | the reference library us | time ratio | error worst (x better) | error mean (x better) |
 |---|---:|---:|---:|---:|---:|
 | add 1M | 40.1 | 48.1 | 0.83 | exact | exact |
 | mul 1M | 42.0 | 47.2 | 0.89 | exact | exact |
@@ -357,7 +342,7 @@ Matrix products, convolutions and `gelu` depend on the precision mode, so they a
 | small matmul 8x8 | 0.9 | 4.8 | 0.19 | - | - |
 | autograd elementwise chain | 648.8 | 819.3 | 0.79 | - | - |
 
-Where Oxideon is slower than PyTorch (default mode, more than 10% over): gelu 1M (1.24x), conv2d 8x16x64x64 k3 (1.17x), add broadcast row 1M (1.23x), exp 1M (1.66x), relu 1M (1.16x), sum axis0 1M (1.21x), sum axis1 1M (1.22x).
+Where Oxideon is slower than the reference library (default mode, more than 10% over): gelu 1M (1.24x), conv2d 8x16x64x64 k3 (1.17x), add broadcast row 1M (1.23x), exp 1M (1.66x), relu 1M (1.16x), sum axis0 1M (1.21x), sum axis1 1M (1.22x).
 
 Operations whose result is a single correctly rounded IEEE operation (add, mul, relu, copies ...) are `exact` in both libraries. Run-to-run noise is about 10-15%.
 
@@ -366,8 +351,8 @@ Operations whose result is a single correctly rounded IEEE operation (add, mul, 
 ```bash
 cargo build --release --example core_ops_bench --example accuracy_dump
 python benchmarks/core_ops_bench_compare.py        # speed and error, side by side
-python benchmarks/accuracy_vs_pytorch.py           # all error cases
-OXIDEON_PRECISION=highest python benchmarks/accuracy_vs_pytorch.py matmul_512 conv2d_64ch
+python benchmarks/accuracy_vs_reference.py           # all error cases
+OXIDEON_PRECISION=highest python benchmarks/accuracy_vs_reference.py matmul_512 conv2d_64ch
 ```
 
 ---
@@ -387,7 +372,7 @@ pytest tests/ -q
 
 Environment notes (mostly Windows):
 
-- **Embedded Python.** With `--features python`, the tests that start an interpreter (`complete_dl`, `complete_millennium`) need to
+- **Embedded Python.** With `--features python`, the tests that start an interpreter (`complete_dl`, `complete_foundry`) need to
   find the standard library; set `PYTHONHOME` to your Python installation, or they abort with `No module named 'encodings'`.
 - **UTF-8 output.** The Python examples print characters such as `✓`. When their output is redirected on a console whose code page
   cannot show them, run Python with `-X utf8` (or set `PYTHONUTF8=1`).
@@ -400,7 +385,9 @@ Environment notes (mostly Windows):
 
 ## Note on Cryptography Modules
 
-The `crypto` / `quantum` modules included in the scientific engines are **educational and complexity-estimation utilities only**. Do not use them to protect sensitive production data.
+For real data, use `oxideon.crypto`. It covers ML-KEM key exchange, Feldman verifiable secret sharing, Groth16 zero-knowledge proofs of model inference and TFHE homomorphic encryption, all on vetted crates, plus a Rényi-DP accountant and DP-SGD in `oxideon.privacy`. See [docs/CRYPTO.md](docs/CRYPTO.md).
+
+The other `crypto` / `quantum` engine modules are **educational and complexity-estimation utilities only**. Do not use them to protect sensitive production data.
 
 ---
 

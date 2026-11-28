@@ -1,9 +1,9 @@
-//! More probability distributions in the style of `torch.distributions`: `Bernoulli`, `Binomial`, `Poisson`,
+//! More probability distributions in the style of `distributions`: `Bernoulli`, `Binomial`, `Poisson`,
 //! `Geometric`, `Uniform`, `Exponential`, `Gamma`, `Chi2`, `Beta`, `Dirichlet`, `Cauchy`, `StudentT`, `LogNormal`,
 //! `HalfNormal`, `Gumbel`, `MultivariateNormal`, and the [`Independent`] wrapper, all behind a common
 //! [`Distribution`] trait (also implemented for the existing `Normal` and `Laplace`).
 //!
-//! Continuous families expose `rsample` with pathwise gradients wherever PyTorch does; gamma-based families use the
+//! Continuous families expose `rsample` with pathwise gradients wherever the reference library does; gamma-based families use the
 //! implicit reparameterization gradient. Closed-form `kl_divergence` is provided for same-family pairs.
 
 

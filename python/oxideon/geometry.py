@@ -111,25 +111,15 @@ def chamfer_distance(p1: Tensor, p2: Tensor) -> Tensor:
     if len(p1_np) == 0 or len(p2_np) == 0:
         raise ValueError("Point clouds must contain at least 1 point")
 
-    N = len(p1_np)
-    M = len(p2_np)
-    p1_sq = np.sum(p1_np ** 2, axis=1, keepdims=True)
-    p2_sq = np.sum(p2_np ** 2, axis=1, keepdims=True).T
-    dist_sq_np = np.maximum(0.0, p1_sq + p2_sq - 2.0 * np.dot(p1_np, p2_np.T))
+    # nearest neighbours in row blocks (no dense [N, M] matrix), then gathers so autograd flows to both clouds
+    idx_1to2 = _nn_indices(p1_np.astype(np.float64), p2_np.astype(np.float64))
+    idx_2to1 = _nn_indices(p2_np.astype(np.float64), p1_np.astype(np.float64))
 
-    # Nearest neighbors via permutation/selection matrices for exact autograd
-    idx_1to2 = np.argmin(dist_sq_np, axis=1)  # (N,) in 0..M-1
-    idx_2to1 = np.argmin(dist_sq_np, axis=0)  # (M,) in 0..N-1
-
-    sel_1to2 = np.zeros((N, M), dtype=np.float32)
-    sel_1to2[np.arange(N), idx_1to2] = 1.0
-    p2_matched = _from_numpy(sel_1to2).matmul(p2)  # (N, D)
+    p2_matched = p2.index_select(0, _from_numpy(idx_1to2.astype(np.int64)))  # (N, D)
     diff1 = p1 - p2_matched
     term1 = (diff1 * diff1).sum(dim=1).mean()
 
-    sel_2to1 = np.zeros((M, N), dtype=np.float32)
-    sel_2to1[np.arange(M), idx_2to1] = 1.0
-    p1_matched = _from_numpy(sel_2to1).matmul(p1)  # (M, D)
+    p1_matched = p1.index_select(0, _from_numpy(idx_2to1.astype(np.int64)))  # (M, D)
     diff2 = p2 - p1_matched
     term2 = (diff2 * diff2).sum(dim=1).mean()
 
@@ -201,14 +191,24 @@ def _apply_transform(pts: np.ndarray, mat: np.ndarray) -> np.ndarray:
     return pts @ mat[:3, :3].T + mat[:3, 3][None, :]
 
 
-def _nn_indices(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
-    d2 = np.maximum(
+def _sq_dists(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    return np.maximum(
         0.0,
-        np.sum(src**2, axis=1, keepdims=True)
-        + np.sum(dst**2, axis=1, keepdims=True).T
-        - 2.0 * src @ dst.T,
+        np.sum(src**2, axis=1, keepdims=True) + np.sum(dst**2, axis=1, keepdims=True).T - 2.0 * src @ dst.T,
     )
-    return np.argmin(d2, axis=1)
+
+
+def _row_blocks(n_rows: int, n_cols: int):
+    step = max(1, (1 << 22) // max(n_cols, 1))  # ~32 MB of float64 per block
+    for start in range(0, n_rows, step):
+        yield slice(start, start + step)
+
+
+def _nn_indices(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    out = np.empty(len(src), dtype=np.int64)
+    for rows in _row_blocks(len(src), len(dst)):
+        out[rows] = np.argmin(_sq_dists(src[rows], dst), axis=1)
+    return out
 
 
 def icp(
@@ -264,7 +264,10 @@ def voxel_downsample(points: Any, voxel_size: float) -> Tensor:
         raise ValueError("voxel_size must be finite and positive")
     idx = np.floor(p / float(voxel_size)).astype(np.int64)
     _, inv = np.unique(idx, axis=0, return_inverse=True)
-    centroids = np.stack([p[inv == k].mean(axis=0) for k in range(int(inv.max()) + 1)])
+    inv = inv.reshape(-1)
+    # one pass with bincount (a mask per voxel was O(voxels * N))
+    counts = np.bincount(inv)
+    centroids = np.stack([np.bincount(inv, weights=p[:, j]) for j in range(p.shape[1])], axis=1) / counts[:, None]
     return _from_numpy(np.ascontiguousarray(centroids.astype(np.float32)))
 
 
@@ -318,10 +321,6 @@ def hausdorff_distance(p1: Any, p2: Any) -> float:
     """Symmetric Hausdorff distance (max of directed max-min distances)."""
     a = _check_cloud(_to_np(p1), "p1")
     b = _check_cloud(_to_np(p2), "p2")
-    d = np.sqrt(np.maximum(
-        0.0,
-        np.sum(a**2, axis=1, keepdims=True)
-        + np.sum(b**2, axis=1, keepdims=True).T
-        - 2.0 * a @ b.T,
-    ))
-    return float(max(d.min(axis=1).max(), d.min(axis=0).max()))
+    ab = max(float(_sq_dists(a[r], b).min(axis=1).max()) for r in _row_blocks(len(a), len(b)))
+    ba = max(float(_sq_dists(b[r], a).min(axis=1).max()) for r in _row_blocks(len(b), len(a)))
+    return float(np.sqrt(max(ab, ba)))

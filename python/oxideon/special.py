@@ -19,8 +19,10 @@ def _to_np(x: Any) -> np.ndarray:
     return np.asarray(x, dtype=np.float32)
 
 
-def _wrap(arr: np.ndarray, orig_t: Optional[_Tensor] = None) -> _Tensor:
-    dtype = orig_t.to_numpy().dtype if orig_t is not None else np.float32
+def _wrap(arr: np.ndarray, orig_t: Any = None) -> _Tensor:
+    # the input may be a Tensor, an ndarray or a list: take a float dtype from it, else float32
+    src = orig_t.to_numpy() if isinstance(orig_t, _Tensor) else np.asarray(orig_t) if orig_t is not None else None
+    dtype = src.dtype if src is not None and src.dtype in (np.float32, np.float64) else np.float32
     return _from_numpy(_contig(arr, dtype=dtype))
 
 
@@ -440,10 +442,15 @@ def rel_entr(input: _Tensor, other: _Tensor) -> _Tensor:
     return _wrap(res, input)
 
 
-def round(input: _Tensor) -> _Tensor:
-    """Rounds elements of input to the nearest integer."""
+def round(input: _Tensor, decimals: int = 0) -> _Tensor:
+    """Rounds elements to the nearest integer (half to even), or to `decimals` places as the reference library
+    (round(x * 10**decimals) / 10**decimals)."""
+    if isinstance(input, _Tensor):
+        from .primitives import round as _round
+        return _round(input, decimals=decimals)
     arr = _to_np(input)
-    res = np.round(arr)
+    scale = 10.0 ** int(decimals)
+    res = np.round(arr * scale) / scale if decimals else np.round(arr)
     return _wrap(res, input)
 
 
@@ -1097,3 +1104,26 @@ __all__ += [
     "hermite_polynomial_he", "shifted_chebyshev_polynomial_t", "shifted_chebyshev_polynomial_u",
     "shifted_chebyshev_polynomial_v", "shifted_chebyshev_polynomial_w", "modified_bessel_i0", "modified_bessel_i1",
 ]
+
+
+def _accept_arrays(fn):
+    """Lets a list / ndarray stand in for the leading Tensor argument: it is converted (float64 kept, else float32)
+    so the function takes the same Rust Tensor path instead of failing on `ndarray.<method>()`."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if args and isinstance(args[0], (np.ndarray, list, tuple)):
+            a = np.asarray(args[0])
+            a = a if a.dtype in (np.float32, np.float64) else a.astype(np.float32)
+            args = (_from_numpy(_contig(a, dtype=a.dtype)),) + args[1:]
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+for _name in __all__:
+    _f = globals().get(_name)
+    if callable(_f) and not isinstance(_f, type):
+        globals()[_name] = _accept_arrays(_f)
+del _name, _f

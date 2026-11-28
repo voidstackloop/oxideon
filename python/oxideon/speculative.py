@@ -106,42 +106,66 @@ class SpeculativeDraftDecoder:
 
         self.stats.draft_tokens_proposed += len(draft_tokens)
 
-        # 2. Parallel target evaluation
+        # 2. Target evaluation: ONE call on prompt + draft when target_fn returns per-position logits
+        # [seq_len, vocab] (row j predicts token j + 1). The loop below used to call target_fn once per draft token
+        # while counting a single pass, so `speedup` was overstated and there was no speedup at all. A target that
+        # returns only last-position logits falls back to one call per position, each counted.
         accepted_tokens: List[int] = []
-        self.stats.target_forward_passes += 1
+        rows = self._target_rows(cur_tokens, draft_tokens)
+
+        def target_probs(i: int) -> np.ndarray:
+            if rows is not None:
+                return self._softmax(rows[len(cur_tokens) - 1 + i], self.temperature)
+            if i == len(draft_tokens) and getattr(self, "_probe_last", None) is not None:
+                return self._softmax(self._probe_last, self.temperature)
+            self.stats.target_forward_passes += 1
+            return self._softmax(self._extract_last_logits(self.target_fn(cur_tokens + accepted_tokens)), self.temperature)
 
         all_accepted = True
         for i, d_tok in enumerate(draft_tokens):
-            seq = cur_tokens + accepted_tokens
-            t_logits = self._extract_last_logits(self.target_fn(seq))
-            t_p = self._softmax(t_logits, self.temperature)
+            t_p = target_probs(i)
 
             q_prob = draft_probs[i][d_tok]
             p_prob = t_p[d_tok]
 
-            ratio = p_prob / (q_prob + 1e-12)
             u = float(self._rng.uniform(0.0, 1.0))
 
-            if u <= ratio:
+            # accept with probability min(1, p / q), written without division: p / (q + 1e-12) < 1 when p == q
+            # could reject, leaving an all-zero residual that _sample turned into token 0
+            if u * q_prob <= p_prob:
                 accepted_tokens.append(d_tok)
                 self.stats.draft_tokens_accepted += 1
             else:
                 residual = np.maximum(0.0, t_p - draft_probs[i])
-                resampled = self._sample(residual)
+                resampled = self._sample(residual if residual.sum() > 1e-12 else t_p)
                 accepted_tokens.append(resampled)
                 all_accepted = False
                 break
 
         # 3. If all gamma accepted, sample an extra token from target model
         if all_accepted:
-            seq = cur_tokens + accepted_tokens
-            t_logits = self._extract_last_logits(self.target_fn(seq))
-            t_p = self._softmax(t_logits, self.temperature)
-            extra_tok = self._sample(t_p)
+            extra_tok = self._sample(target_probs(len(draft_tokens)))
             accepted_tokens.append(extra_tok)
 
         self.stats.total_generated += len(accepted_tokens)
         return accepted_tokens
+
+    def _target_rows(self, cur_tokens: List[int], draft_tokens: List[int]) -> Optional[np.ndarray]:
+        """Per-position target logits for prompt + draft from a single call, or None when target_fn gives only the
+        last position (or too few rows)."""
+        self._probe_last = None
+        if not cur_tokens:
+            return None
+        out = self.target_fn(cur_tokens + draft_tokens)
+        arr = out.to_numpy() if hasattr(out, "to_numpy") else np.asarray(out)
+        if arr.ndim >= 2:
+            arr = arr.reshape(-1, arr.shape[-1])
+            if arr.shape[0] >= len(cur_tokens) + len(draft_tokens):
+                self.stats.target_forward_passes += 1
+                return arr[-(len(cur_tokens) + len(draft_tokens)):]
+        self.stats.target_forward_passes += 1  # the probing call counts too; its logits are the extra token's
+        self._probe_last = self._extract_last_logits(arr)  # distribution when every draft token is accepted
+        return None
 
     def generate(self, prompt: List[int], max_new_tokens: int) -> List[int]:
         """Generates up to max_new_tokens using speculative decoding."""

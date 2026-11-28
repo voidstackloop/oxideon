@@ -203,3 +203,97 @@ fn apply_single_merge(ids: &[usize], pair: (usize, usize), new_id: usize) -> Vec
     }
     out
 }
+
+/// Learns character-level BPE merges over a word-frequency table (the Python `BPETokenizer.train` loop).
+///
+/// `words` holds each distinct word as its symbol list with its corpus count, in first-occurrence order.
+/// `vocab` is the current vocabulary; merges stop once it reaches `max_vocab_size` (a merge whose result is
+/// already in the vocabulary adds no entry). Each round takes the pair with the highest count, ties going to
+/// the pair seen first when scanning words in order and positions left to right, and requires
+/// `count >= min_freq`. Returns the merges in order.
+// ponytail: recounts every pair each round, O(merges * total symbols); incremental pair counts if this is
+// ever the bottleneck (the tie order must then be tracked explicitly).
+pub fn train_word_merges(
+    words: &[(Vec<String>, u64)],
+    vocab: &[String],
+    max_vocab_size: usize,
+    min_freq: u64,
+) -> Vec<(String, String)> {
+    let mut sym_ids: HashMap<String, u32> = HashMap::new();
+    let mut syms: Vec<String> = Vec::new();
+    let intern = |s: &str, sym_ids: &mut HashMap<String, u32>, syms: &mut Vec<String>| -> u32 {
+        if let Some(&id) = sym_ids.get(s) {
+            return id;
+        }
+        let id = syms.len() as u32;
+        syms.push(s.to_string());
+        sym_ids.insert(s.to_string(), id);
+        id
+    };
+    let mut splits: Vec<(Vec<u32>, u64)> = words
+        .iter()
+        .map(|(w, c)| (w.iter().map(|s| intern(s, &mut sym_ids, &mut syms)).collect(), *c))
+        .collect();
+    let mut in_vocab: std::collections::HashSet<String> = vocab.iter().cloned().collect();
+    let mut merges = Vec::new();
+
+    while in_vocab.len() < max_vocab_size {
+        // pair -> (count, first-seen order)
+        let mut counts: HashMap<(u32, u32), (u64, usize)> = HashMap::new();
+        for (w, c) in &splits {
+            for pair in w.windows(2) {
+                let next = counts.len();
+                counts.entry((pair[0], pair[1])).or_insert((0, next)).0 += c;
+            }
+        }
+        let best = counts
+            .iter()
+            .filter(|(_, v)| v.0 >= min_freq)
+            .max_by(|(_, x), (_, y)| x.0.cmp(&y.0).then(y.1.cmp(&x.1)));
+        let Some((&(a, b), _)) = best else {
+            break;
+        };
+        let merged = format!("{}{}", syms[a as usize], syms[b as usize]);
+        merges.push((syms[a as usize].clone(), syms[b as usize].clone()));
+        let new_id = intern(&merged, &mut sym_ids, &mut syms);
+        in_vocab.insert(merged);
+        for (w, _) in &mut splits {
+            if w.len() < 2 {
+                continue;
+            }
+            let mut out = Vec::with_capacity(w.len());
+            let mut i = 0;
+            while i < w.len() {
+                if i + 1 < w.len() && w[i] == a && w[i + 1] == b {
+                    out.push(new_id);
+                    i += 2;
+                } else {
+                    out.push(w[i]);
+                    i += 1;
+                }
+            }
+            *w = out;
+        }
+    }
+    merges
+}
+
+#[cfg(test)]
+mod word_merge_tests {
+    use super::train_word_merges;
+
+    fn chars(w: &str) -> Vec<String> {
+        w.chars().map(|c| c.to_string()).collect()
+    }
+
+    #[test]
+    fn word_merges_follow_count_then_first_seen_order() {
+        let words = vec![(chars("abab"), 2), (chars("ba"), 3)];
+        let vocab: Vec<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
+        // round 1: (a,b)=4 seen first, (b,a)=2+3=5 wins; round 2 on [a,ba,b] / [ba]: (a,ba)=2 before (ba,b)=2
+        let m = train_word_merges(&words, &vocab, 4, 1);
+        assert_eq!(m, vec![("b".into(), "a".into()), ("a".into(), "ba".into())]);
+        // min_freq above every count stops immediately
+        assert!(train_word_merges(&words, &vocab, 10, 6).is_empty());
+    }
+}

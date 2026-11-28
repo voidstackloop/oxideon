@@ -202,24 +202,23 @@ def irfft(
     if isinstance(input, _Tensor) and input.requires_grad and input.ndim >= 2 and input.shape[-1] == 2 and (dim == -1 or dim == input.ndim - 2):
         k_freqs = input.shape[-2]
         n_fft = 2 * (k_freqs - 1) if n is None else int(n)
-        # Multiplicity weights for one-sided Hermitian spectrum
-        mult = np.ones((k_freqs, 1), dtype=np.float32) * 2.0
-        mult[0, 0] = 1.0
-        if n_fft % 2 == 0 and k_freqs == n_fft // 2 + 1:
-            mult[-1, 0] = 1.0
-        k_idx = np.arange(k_freqs, dtype=np.float32)[:, None]
-        t_idx = np.arange(n_fft, dtype=np.float32)[None, :]
-        angles = 2.0 * math.pi * (k_idx @ t_idx) / float(n_fft)
-        scale = _norm_scale(n_fft, norm, inverse=True)
-        cos_mat = _from_numpy(_contig(mult * np.cos(angles) * scale, dtype=np.float32))
-        sin_mat = _from_numpy(_contig(-mult * np.sin(angles) * scale, dtype=np.float32))
-
-        orig_prefix = list(input.shape[:-2])
-        flat = input.reshape([-1, k_freqs, 2])
-        re = flat.narrow(2, 0, 1).reshape([-1, k_freqs])
-        im = flat.narrow(2, 1, 1).reshape([-1, k_freqs])
-        out = re.matmul(cos_mat) + im.matmul(sin_mat)
-        return out.reshape(orig_prefix + [n_fft])
+        if n_fft < 1:
+            raise ValueError(f"irfft: invalid output length {n_fft}")
+        # Hermitian extension + the native (differentiable) inverse FFT: O(n log n). The old path multiplied by dense
+        # [k, n] cos / sin matrices (about 1 GB for n = 16000), and with an explicit n it also used bins past n // 2,
+        # which numpy / torch drop.
+        k_use = n_fft // 2 + 1
+        half = _resize_along_axis(input, input.ndim - 2, k_use)  # truncate or zero-pad to n // 2 + 1 bins
+        n_neg = n_fft - k_use
+        if n_neg > 0:
+            idx = _from_numpy(np.arange(n_neg, 0, -1, dtype=np.int64))  # bins n - k for k = k_use .. n - 1
+            # conjugate: (re, -im), the sign vector in the input's dtype (float32 broke float64 spectra)
+            neg = half.index_select(half.ndim - 2, idx) * _from_numpy(np.array([1.0, -1.0])).to_dtype(half.dtype)
+            full = _Tensor.cat([half, neg], dim=half.ndim - 2)
+        else:
+            full = half
+        out = _apply_fft_norm(full.ifft(), n_fft, norm, inverse=True)
+        return out.narrow(out.ndim - 1, 0, 1).squeeze(out.ndim - 1)
 
     arr = _to_complex_np(input)
     res = np.fft.irfft(arr, n=n, axis=dim, norm=norm)

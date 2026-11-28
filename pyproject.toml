@@ -11,7 +11,6 @@ requires-python = ">=3.9"
 license = { text = "MIT OR Apache-2.0" }
 keywords = [
     "deep-learning",
-    "pytorch",
     "autograd",
     "tensor",
     "machine-learning",
@@ -61,5 +60,5 @@ dev = [
 [tool.maturin]
 python-source = "python"
 module-name = "oxideon.oxideon"
-features = ["rayon", "wgpu", "python-ext"]
+features = ["rayon", "wgpu", "python-ext", "secure-crypto", "fhe"]
 strip = true

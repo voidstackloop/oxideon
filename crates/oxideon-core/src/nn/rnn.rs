@@ -216,7 +216,7 @@ impl RNN {
 
     /// Runs the multi-layer RNN over `input: [batch, seq_len, input_size]`, returning
     /// `(output_seq: [batch, seq_len, hidden_size], h_n: [num_layers, batch, hidden_size])`.
-    /// Like torch, a provided `h0` must be exactly `[num_layers, batch, hidden_size]`.
+    /// Like the reference library, a provided `h0` must be exactly `[num_layers, batch, hidden_size]`.
     pub fn forward_seq(&self, input: &Tensor, h0: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
         if input.ndim() != 3 {
             return Err(Error::Msg(
@@ -301,7 +301,7 @@ impl LSTM {
 
     /// Runs the multi-layer LSTM over `input: [batch, seq_len, input_size]`, returning
     /// `(output_seq: [batch, seq_len, hidden_size], (h_n, c_n))` where `h_n` and `c_n`
-    /// have shape `[num_layers, batch, hidden_size]`. Like torch, provided `h0`/`c0`
+    /// have shape `[num_layers, batch, hidden_size]`. Like the reference library, provided `h0`/`c0`
     /// must each be exactly `[num_layers, batch, hidden_size]`.
     pub fn forward_seq(
         &self,
@@ -400,7 +400,7 @@ impl GRU {
         })
     }
 
-    /// Like torch, a provided `h0` must be exactly `[num_layers, batch, hidden_size]`.
+    /// Like the reference library, a provided `h0` must be exactly `[num_layers, batch, hidden_size]`.
     pub fn forward_seq(&self, input: &Tensor, h0: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
         if input.ndim() != 3 {
             return Err(Error::Msg(
@@ -466,7 +466,7 @@ mod tests {
     }
 
     /// Row-distinct gate weights: row r = [0.1(r+1), -0.05(r+1)], so any gate
-    /// permutation changes every output (matches the torch reference probe).
+    /// permutation changes every output (matches the reference library reference probe).
     fn wmat(rows: usize) -> Tensor {
         let mut v = Vec::with_capacity(rows * 2);
         for r in 0..rows {
@@ -512,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn rnn_cell_matches_torch() {
+    fn rnn_cell_matches_reference() {
         let mut cell = RNNCell::new(2, 2).unwrap();
         cell.ih = lin(&wmat(2), &bias_vec(2, 1.0));
         cell.hh = lin(&wmat(2).mul_scalar(2.0).unwrap(), &bias_vec(2, 3.0));
@@ -530,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn lstm_cell_matches_torch() {
+    fn lstm_cell_matches_reference() {
         let mut cell = LSTMCell::new(2, 2).unwrap();
         cell.ih = lin(&wmat(8), &bias_vec(8, 1.0));
         cell.hh = lin(&wmat(8).mul_scalar(2.0).unwrap(), &bias_vec(8, 3.0));
@@ -556,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn gru_cell_matches_torch() {
+    fn gru_cell_matches_reference() {
         let mut cell = GRUCell::new(2, 2).unwrap();
         cell.ih = lin(&wmat(6), &bias_vec(6, 1.0));
         cell.hh = lin(&wmat(6).mul_scalar(2.0).unwrap(), &bias_vec(6, 3.0));
@@ -572,10 +572,10 @@ mod tests {
         );
     }
 
-    /// 2-layer batch-first sequence parity vs `torch.nn.{RNN,LSTM,GRU}`
+    /// 2-layer batch-first sequence parity vs `nn.{RNN,LSTM,GRU}`
     /// (batch_first=True): outputs plus final states, with per-layer weights.
     #[test]
-    fn sequence_modules_match_torch() {
+    fn sequence_modules_match_reference() {
         let xs = t(
             &[
                 0.5, -1.5, 1.0, 0.25, -0.5, 0.75, //
@@ -722,7 +722,7 @@ mod tests {
         );
     }
 
-    /// Wiring invariants (no torch needed): the top layer's final state equals
+    /// Wiring invariants (no the reference library needed): the top layer's final state equals
     /// its last output row, an explicit zero state matches `None`, and a
     /// nonzero state changes the trajectory.
     #[test]
@@ -791,7 +791,7 @@ mod tests {
             )
             .is_err()
         );
-        // All-F32 so only the layer-count mismatch can fail (torch also rejects
+        // All-F32 so only the layer-count mismatch can fail (the reference library also rejects
         // h0 whose first dim is not num_layers instead of ignoring extras).
         let bad_h0 = Tensor::zeros(
             &[3, 1, 2],

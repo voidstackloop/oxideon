@@ -35,7 +35,7 @@ def _calculate_fan_in_and_fan_out(tensor: _Tensor) -> Tuple[int, int]:
 
 def calculate_gain(nonlinearity: str, param: Optional[float] = None) -> float:
     """Returns the recommended gain value for the given nonlinearity function."""
-    linear_fns = ["linear", "conv1d", "conv2d", "conv3d"]
+    linear_fns = ["linear", "conv1d", "conv2d", "conv3d", "conv_transpose1d", "conv_transpose2d", "conv_transpose3d"]
     if nonlinearity in linear_fns or nonlinearity == "sigmoid":
         return 1.0
     elif nonlinearity == "tanh":
@@ -59,17 +59,31 @@ def _assign_inplace(tensor: _Tensor, arr: np.ndarray) -> _Tensor:
     return new_t
 
 
+def _uniform01(shape, seed: Optional[int]) -> np.ndarray:
+    """U[0, 1) samples: from `seed` when given, else from oxideon's own generator, so `ox.manual_seed` makes
+    initialization reproducible (it used numpy's global generator, which manual_seed does not touch)."""
+    if seed is not None:
+        return np.random.default_rng(seed).random(size=tuple(shape))
+    from . import rand as _ox_rand
+    return np.asarray(_ox_rand(list(shape)).to_numpy(), dtype=np.float64).reshape(tuple(shape))
+
+
+def _standard_normal(shape, seed: Optional[int]) -> np.ndarray:
+    if seed is not None:
+        return np.random.default_rng(seed).standard_normal(size=tuple(shape))
+    from . import randn as _ox_randn
+    return np.asarray(_ox_randn(list(shape)).to_numpy(), dtype=np.float64).reshape(tuple(shape))
+
+
 def uniform_(tensor: _Tensor, a: float = 0.0, b: float = 1.0, seed: Optional[int] = None) -> _Tensor:
     """Fills the input Tensor with values drawn from uniform distribution U(a, b)."""
-    rng = np.random.default_rng(seed) if seed is not None else np.random
-    arr = rng.uniform(a, b, size=tensor.shape).astype(np.float32)
+    arr = (a + (b - a) * _uniform01(tensor.shape, seed)).astype(np.float32)
     return _assign_inplace(tensor, arr)
 
 
 def normal_(tensor: _Tensor, mean: float = 0.0, std: float = 1.0, seed: Optional[int] = None) -> _Tensor:
     """Fills the input Tensor with values drawn from normal distribution N(mean, std^2)."""
-    rng = np.random.default_rng(seed) if seed is not None else np.random
-    arr = rng.normal(mean, std, size=tensor.shape).astype(np.float32)
+    arr = (mean + std * _standard_normal(tensor.shape, seed)).astype(np.float32)
     return _assign_inplace(tensor, arr)
 
 
@@ -84,16 +98,26 @@ def trunc_normal_(
     """Fills the input Tensor with values drawn from a truncated normal distribution."""
     if a >= b:
         raise ValueError(f"trunc_normal_ requires a < b, got a={a}, b={b}")
-    rng = np.random.default_rng(seed) if seed is not None else np.random
+    if not std > 0:
+        raise ValueError(f"trunc_normal_ requires std > 0, got {std}")
     numel = int(np.prod(tensor.shape)) if len(tensor.shape) > 0 else 1
-    samples = rng.normal(mean, std, size=numel).astype(np.float32)
-    for _ in range(10):
-        mask = (samples < a) | (samples > b)
-        if not np.any(mask):
-            break
-        samples[mask] = rng.normal(mean, std, size=int(np.sum(mask))).astype(np.float32)
-    samples = np.clip(samples, a, b).reshape(tensor.shape).astype(np.float32)
-    return _assign_inplace(tensor, samples)
+    # exact rejection sampling, drawing about remaining / p candidates per round. The old version stopped after 10
+    # rounds and clipped the rest onto a / b: for a narrow interval (p = 8% at a = -0.1, b = 0.1, std = 1) about 43%
+    # of the values piled up exactly on the bounds.
+    p_acc = 0.5 * (math.erf((b - mean) / (std * math.sqrt(2.0))) - math.erf((a - mean) / (std * math.sqrt(2.0))))
+    if not p_acc > 1e-6:
+        raise ValueError(f"trunc_normal_: [a, b] = [{a}, {b}] holds probability {p_acc:.2e} under N({mean}, {std}^2)")
+    out = np.empty(numel, dtype=np.float64)
+    filled, round_no = 0, 0
+    while filled < numel:
+        need = numel - filled
+        n_draw = int(math.ceil(need / p_acc * 1.2)) + 16
+        cand = mean + std * _standard_normal((n_draw,), None if seed is None else seed + round_no)
+        cand = cand[(cand >= a) & (cand <= b)][:need]
+        out[filled:filled + len(cand)] = cand
+        filled += len(cand)
+        round_no += 1
+    return _assign_inplace(tensor, out.reshape(tensor.shape).astype(np.float32))
 
 
 def constant_(tensor: _Tensor, val: float) -> _Tensor:
@@ -184,8 +208,7 @@ def orthogonal_(tensor: _Tensor, gain: float = 1.0, seed: Optional[int] = None) 
     for s in shape[1:]:
         cols *= s
 
-    rng = np.random.default_rng(seed) if seed is not None else np.random
-    flattened = rng.normal(0.0, 1.0, (rows, cols)).astype(np.float32)
+    flattened = _standard_normal((rows, cols), seed).astype(np.float32)
     if rows < cols:
         flattened = flattened.T
 
@@ -217,3 +240,23 @@ __all__ = [
     "kaiming_normal_",
     "orthogonal_",
 ]
+
+
+def dirac_(tensor: _Tensor, groups: int = 1) -> _Tensor:
+    """Fills a 3-, 4- or 5-d convolution weight `[out, in, *k]` so the convolution passes its input through: the
+    centre tap of channel `i` (within each of `groups` groups) is 1, everything else 0."""
+    shape = tuple(tensor.shape)
+    if len(shape) not in (3, 4, 5):
+        raise ValueError("dirac_ needs a 3-, 4- or 5-d convolution weight")
+    if shape[0] % groups:
+        raise ValueError("dirac_: out channels must divide into groups")
+    arr = np.zeros(shape, dtype=np.float32)
+    per = shape[0] // groups
+    centre = tuple(k // 2 for k in shape[2:])
+    for g in range(groups):
+        for i in range(min(per, shape[1])):
+            arr[(g * per + i, i) + centre] = 1.0
+    return _assign_inplace(tensor, arr)
+
+
+__all__.append("dirac_")

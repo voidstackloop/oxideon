@@ -1,8 +1,8 @@
-//! More optimizers and learning-rate schedules in the style of `torch.optim`: `Adadelta`, `Adamax`, `NAdam`,
+//! More optimizers and learning-rate schedules in the style of `optim`: `Adadelta`, `Adamax`, `NAdam`,
 //! `RAdam`, `ASGD`, `Rprop`, `Adafactor`, `Lars`, plus composable schedules (`ConstantLr`, `LinearLr`,
 //! `MultiStepLr`, `PolynomialLr`, `LambdaLr`, `CyclicLr`, `SequentialLr`, `ChainedLr`) driven by [`LrScheduler`].
 //!
-//! Optimizers follow the update rules of the PyTorch implementations (single-tensor path). A parameter without a
+//! Optimizers follow the update rules of the reference library implementations (single-tensor path). A parameter without a
 //! gradient is skipped and its state does not advance.
 
 use crate::error::{Error, Result};
@@ -494,7 +494,7 @@ enum Second {
     Full(Tensor),
 }
 
-/// Adafactor (Shazeer & Stern 2018) with factored second moments for matrices, following `torch.optim.Adafactor`.
+/// Adafactor (Shazeer & Stern 2018) with factored second moments for matrices, following `Adafactor`.
 pub struct Adafactor {
     params: Vec<Tensor>,
     lr: f64,
@@ -1050,7 +1050,7 @@ mod state_tests {
 // Parameter groups
 // ---------------------------------------------------------------------------------------------------------------
 
-/// A set of parameters with their own learning rate and weight decay (`torch.optim` param group).
+/// A set of parameters with their own learning rate and weight decay.
 #[derive(Clone)]
 pub struct ParamGroup {
     pub params: Vec<Tensor>,
@@ -1079,7 +1079,7 @@ impl ParamGroup {
 }
 
 /// Several optimizers of one kind, one per [`ParamGroup`], driven as a single [`Optimizer`]. A scheduler that calls
-/// `set_learning_rate` scales every group by the same factor, keeping their ratios (as PyTorch's schedulers do).
+/// `set_learning_rate` scales every group by the same factor, keeping their ratios (as the reference library's schedulers do).
 pub struct GroupedOptimizer {
     opts: Vec<Box<dyn Optimizer>>,
     base_lr: Vec<f64>,
@@ -1654,7 +1654,7 @@ mod extra_optimizer_tests {
     }
 }
 
-/// One step of `torch.optim.SparseAdam` on a dense gradient: only the rows (slices along dimension 0; elements of a
+/// One step of `SparseAdam` on a dense gradient: only the rows (slices along dimension 0; elements of a
 /// 1-D tensor) whose gradient is non-zero have their moments and values updated, so untouched embedding rows keep
 /// both. Returns the new parameter values and moments in the parameter's dtype; `step` counts this step (1, 2, ...).
 #[allow(clippy::too_many_arguments)]

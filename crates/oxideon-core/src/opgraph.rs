@@ -1,4 +1,4 @@
-//! A shape-aware operator graph with whole-graph optimization and tiled fused execution (the `torch.compile` role).
+//! A shape-aware operator graph with whole-graph optimization and tiled fused execution.
 //!
 //! Build a graph with [`OpGraph`] (every node carries its shape and dtype, broadcasting is inferred), call
 //! [`OpGraph::compile`] and run the result any number of times with [`CompiledGraph::run`]. Passes: constant folding,

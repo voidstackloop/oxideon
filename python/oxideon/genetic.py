@@ -85,9 +85,11 @@ class GeneticAlgorithm:
 
     def step(self, fitness_scores: np.ndarray) -> np.ndarray:
         """Runs a single generation selection, crossover, and mutation step."""
-        fitness = np.asarray(fitness_scores, dtype=np.float32)
+        fitness = np.asarray(fitness_scores, dtype=np.float64).reshape(-1)
         if len(fitness) != self.population_size:
             raise ValueError(f"fitness_scores length {len(fitness)} must match population_size {self.population_size}")
+        # np.argmax treats NaN as the maximum: a diverged (NaN) individual would win elitism and every tournament
+        fitness = np.where(np.isnan(fitness), -np.inf, fitness)
         best_idx = np.argmax(fitness)
         if fitness[best_idx] > self.best_fitness:
             self.best_fitness = float(fitness[best_idx])
@@ -171,7 +173,14 @@ class NeuroEvolution:
             self._set_weights(slots, [w - self.sigma * eps for w, eps in zip(base_weights, noise)])
             scores_neg.append(fitness_fn(self.model))
 
-        all_scores = np.array(scores_pos + scores_neg, dtype=np.float32)
+        all_scores = np.array(scores_pos + scores_neg, dtype=np.float64)
+        finite = np.isfinite(all_scores)
+        if not finite.any():
+            self._set_weights(slots, base_weights)
+            raise ValueError("NeuroEvolution: every perturbation returned a non-finite fitness")
+        # a non-finite score counts as the worst finite one; one NaN would otherwise make every weight NaN
+        all_scores = np.where(finite, all_scores, all_scores[finite].min())
+        scores_pos, scores_neg = list(all_scores[:half_pop]), list(all_scores[half_pop:])
         mean_score = np.mean(all_scores)
         std_score = np.std(all_scores) + 1e-8
         norm_pos = (np.array(scores_pos) - mean_score) / std_score
@@ -188,8 +197,14 @@ class NeuroEvolution:
 
     def _set_weights(self, slots: List[Tuple[Any, str, _Tensor]], weights: List[np.ndarray]):
         for (owner, attr, _), w in zip(slots, weights):
-            t = _from_numpy(np.ascontiguousarray(w, dtype=np.float32))
-            if isinstance(owner, Module):
+            existing = getattr(owner, attr, None)
+            # the destination's precision (float64 weights were rounded through float32)
+            dt = np.float64 if isinstance(existing, _Tensor) and existing.to_numpy().dtype == np.float64 else np.float32
+            t = _from_numpy(np.ascontiguousarray(w, dtype=dt))
+            if hasattr(existing, "assign") and list(getattr(existing, "shape", [])) == list(t.shape):
+                # in place, so optimizers holding this parameter keep updating the live tensor
+                existing.assign(t.to(existing.dtype) if hasattr(t, "to") else t)
+            elif isinstance(owner, Module):
                 setattr(owner, attr, Parameter(t))
             else:
                 t.requires_grad_(True)

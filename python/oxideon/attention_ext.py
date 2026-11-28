@@ -19,6 +19,29 @@ from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
 from .nn import Module, Linear, LayerNorm, Parameter, _check_repeats, _check_elements, _check_positive
 
 
+def _alibi_slopes(n: int) -> np.ndarray:
+    """Head slopes from the reference ALiBi code: a geometric sequence for the nearest lower power of two, then
+    every other slope of the next power of two for the remaining heads."""
+    if n <= 0:
+        return np.zeros(0, dtype=np.float32)
+    p = 1 << (n.bit_length() - 1)
+
+    def geo(m: int) -> np.ndarray:
+        return np.power(2.0, -8.0 * (np.arange(m, dtype=np.float64) + 1) / m)
+
+    slopes = geo(p)
+    if p < n:
+        slopes = np.concatenate([slopes, geo(2 * p)[0::2][: n - p]])
+    return slopes.astype(np.float32)
+
+
+def _check_heads(hidden_dim: int, num_heads: int) -> None:
+    _check_positive("hidden_dim", hidden_dim)
+    _check_positive("num_heads", num_heads)
+    if hidden_dim % num_heads:
+        raise ValueError(f"hidden_dim {hidden_dim} must split over {num_heads} heads")
+
+
 class AlibiPositionalBias(Module):
     """Attention with Linear Biases (ALiBi) (Press et al., 2022)."""
 
@@ -26,8 +49,7 @@ class AlibiPositionalBias(Module):
         super().__init__()
         num_heads = _check_repeats("num_heads", num_heads)
         self.num_heads = num_heads
-        i = np.arange(num_heads, dtype=np.float64)
-        self.slopes = np.power(2.0, -8.0 * (i + 1) / num_heads).astype(np.float32)
+        self.slopes = _alibi_slopes(int(num_heads))
 
     def forward(self, seq_len: int) -> _Tensor:
         """Returns ALiBi bias matrix [num_heads, seq_len, seq_len]."""
@@ -72,6 +94,7 @@ class MultiQueryAttention(Module):
 
     def __init__(self, hidden_dim: int, num_heads: int):
         super().__init__()
+        _check_heads(hidden_dim, num_heads)
         self.hidden_dim = hidden_dim
         self.num_heads = num_heads
         self.head_dim = hidden_dim // num_heads
@@ -102,10 +125,13 @@ class MultiQueryAttention(Module):
 
 
 class SlidingWindowAttention(Module):
-    """Sliding Window Local Attention with bounded receptive field W."""
+    """Causal sliding-window attention: each position attends to the last `window_size` positions, itself
+    included (the Mistral convention, same as NativeSparseAttention's window branch)."""
 
     def __init__(self, hidden_dim: int, num_heads: int, window_size: int = 32):
         super().__init__()
+        _check_heads(hidden_dim, num_heads)
+        window_size = _check_positive("window_size", window_size)
         self.hidden_dim = hidden_dim
         self.num_heads = num_heads
         self.head_dim = hidden_dim // num_heads
@@ -128,7 +154,7 @@ class SlidingWindowAttention(Module):
 
         i = np.arange(s)[:, None]
         j = np.arange(s)[None, :]
-        mask = (j <= i) & (j >= i - self.window_size)
+        mask = (j <= i) & (j > i - self.window_size)
         penalty = np.where(mask, 0.0, -1e9).astype(np.float32)
         scores = scores + _from_numpy(penalty.reshape(1, 1, s, s))
 
@@ -138,11 +164,17 @@ class SlidingWindowAttention(Module):
 
 
 class DifferentialAttention(Module):
-    """Differential Attention canceling noise via dual-softmax subtraction (Ye et al., 2024)."""
+    """Differential Attention canceling noise via dual-softmax subtraction (Ye et al., 2024).
+
+    Each head is (softmax(Q1 K1^T / sqrt d) - lambda softmax(Q2 K2^T / sqrt d)) V, then RMS-normalised per head
+    and scaled by (1 - lambda_init) as in the paper (its GroupNorm affine is omitted). lambda is one learnable
+    scalar here instead of the paper's exp(lq1.lk1) - exp(lq2.lk2) + lambda_init reparameterisation."""
 
     def __init__(self, hidden_dim: int, num_heads: int, lambda_init: float = 0.8):
         super().__init__()
+        _check_heads(hidden_dim, num_heads)
         self.hidden_dim = hidden_dim
+        self.lambda_init = float(lambda_init)
         self.num_heads = num_heads
         self.head_dim = hidden_dim // num_heads
 
@@ -175,7 +207,10 @@ class DifferentialAttention(Module):
         lam = self.lambda_param.reshape([1, 1, 1, 1])
         diff_attn = a1 - a2 * lam
 
-        out = diff_attn.matmul(v).transpose(1, 2).reshape([b, s, d])
+        heads = diff_attn.matmul(v)  # [b, H, s, Dh]
+        rms = ((heads * heads).mean(-1, keepdim=True) + 1e-5).sqrt()
+        heads = (heads / rms) * (1.0 - self.lambda_init)
+        out = heads.transpose(1, 2).reshape([b, s, d])
         return self.out(out)
 
 
@@ -198,7 +233,7 @@ class LogitLens:
 
 
 def _apply_rope_np(t: np.ndarray) -> np.ndarray:
-    """NeoX-style rotary embedding over the last dim (even), positions 0..s."""
+    """Interleaved (GPT-J / DeepSeek) rotary embedding over the last dim (even), positions 0..s."""
     b, h, s, r = t.shape
     pos = np.arange(s, dtype=np.float64)[:, None]
     freq = 1.0 / (10000.0 ** (np.arange(0, r, 2, dtype=np.float64) / r))
@@ -412,6 +447,8 @@ class CrossAttentionWithKVCache(Module):
         self.dropout = float(dropout)
         self.scale = 1.0 / math.sqrt(self.head_dim)
         self.compression = compression.lower()
+        if self.compression not in ("none", "stride", "pooling", "max_len"):
+            raise ValueError(f"compression '{compression}' must be one of none, stride, pooling, max_len")
         self.compression_stride = max(1, int(compression_stride))
         self.max_cache_len = max_cache_len
 

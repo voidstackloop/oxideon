@@ -60,7 +60,9 @@ class KVMemoryBank(Module):
         """Reads from memory via soft dot-product attention over stored keys."""
         if float(temperature) <= 0.0:
             raise ValueError(f"temperature must be > 0, got {temperature}")
-        q = query.to_numpy() if isinstance(query, _Tensor) else np.asarray(query, dtype=np.float32)
+        q = query.to_numpy() if isinstance(query, _Tensor) else np.asarray(query)
+        if q.dtype != np.float64:
+            q = q.astype(np.float32, copy=False)
         is_1d = q.ndim == 1
         if is_1d:
             q = q[None, :]
@@ -84,8 +86,9 @@ class KVMemoryBank(Module):
 
         if isinstance(query, _Tensor) and query.requires_grad:
             q_t = query.reshape([1, self.dim]) if is_1d else query
-            k_t = _from_numpy(np.ascontiguousarray(active_keys.T, dtype=np.float32))
-            v_t = _from_numpy(np.ascontiguousarray(active_values, dtype=np.float32))
+            # the float32 bank is cast to the query dtype: a float64 query used to fail in matmul
+            k_t = _from_numpy(np.ascontiguousarray(active_keys.T, dtype=np.float32)).to(q_t.dtype)
+            v_t = _from_numpy(np.ascontiguousarray(active_values, dtype=np.float32)).to(q_t.dtype)
             scores = q_t.matmul(k_t) * (1.0 / (math.sqrt(self.dim) * float(temperature)))
             weights = scores.softmax(-1)
             out_t = weights.matmul(v_t)
@@ -100,7 +103,8 @@ class KVMemoryBank(Module):
         out = weights @ active_values
         if is_1d:
             out = out.squeeze(0)
-        return _from_numpy(np.ascontiguousarray(out, dtype=np.float32))
+        out_dtype = np.float64 if q.dtype == np.float64 else np.float32
+        return _from_numpy(np.ascontiguousarray(out, dtype=out_dtype))
 
     def clear(self):
         self.size = 0
@@ -194,7 +198,7 @@ class EpisodicMemory:
         dists = np.sum((active_states - q) ** 2, axis=-1)
 
         k_adj = min(k, self.size)
-        indices = np.argsort(dists)[:k_adj]
+        indices = np.argsort(dists, kind="stable")[:k_adj]  # ties resolve to the oldest slot
         return self.states[indices], self.values[indices]
 
 

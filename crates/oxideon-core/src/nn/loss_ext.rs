@@ -1,4 +1,4 @@
-//! Loss functions with the full `torch.nn.functional` argument set: a [`Reduction`] (`none` / `mean` / `sum`),
+//! Loss functions with the full `functional` argument set: a [`Reduction`] (`none` / `mean` / `sum`),
 //! per-class `weight`, `ignore_index`, probability targets, label smoothing, N-d inputs (`[N, C, d1, ...]`), plus
 //! the losses the basic set lacks (`smooth_l1`, `binary_cross_entropy` on probabilities, `poisson_nll`,
 //! `gaussian_nll`, `multilabel_soft_margin`, `multi_margin`). Everything is composed from differentiable ops.
@@ -60,7 +60,7 @@ pub fn huber_loss_r(pred: &Tensor, target: &Tensor, delta: f64, r: Reduction) ->
         .and_then(|l| reduce(l, r))
 }
 
-/// Binary cross-entropy on probabilities, with the log terms clamped at -100 like PyTorch.
+/// Binary cross-entropy on probabilities, with the log terms clamped at -100.
 pub fn binary_cross_entropy(
     probs: &Tensor,
     target: &Tensor,
@@ -270,7 +270,7 @@ pub enum KlReduction {
     BatchMean,
 }
 
-/// KL divergence with `input` as log-probabilities (`torch.nn.functional.kl_div`).
+/// KL divergence with `input` as log-probabilities.
 pub fn kl_div_r(input: &Tensor, target: &Tensor, r: KlReduction, log_target: bool) -> Result<Tensor> {
     let pointwise = if log_target {
         target.exp()?.mul(&target.sub(input)?)?
@@ -288,7 +288,7 @@ pub fn kl_div_r(input: &Tensor, target: &Tensor, r: KlReduction, log_target: boo
     }
 }
 
-/// Poisson negative log-likelihood (`torch.nn.functional.poisson_nll_loss`).
+/// Poisson negative log-likelihood.
 pub fn poisson_nll_loss(
     input: &Tensor,
     target: &Tensor,
@@ -315,7 +315,7 @@ pub fn poisson_nll_loss(
     reduce(loss, r)
 }
 
-/// Gaussian negative log-likelihood with predicted variance (`torch.nn.functional.gaussian_nll_loss`).
+/// Gaussian negative log-likelihood with predicted variance.
 pub fn gaussian_nll_loss(
     input: &Tensor,
     target: &Tensor,
@@ -327,7 +327,7 @@ pub fn gaussian_nll_loss(
     if var.numel() != 1 && var.shape() != input.shape() && var.ndim() + 1 != input.ndim() {
         return Err(Error::Msg("gaussian_nll_loss: var must match the input shape (or omit the last dim)".into()));
     }
-    // clamp without letting the clamp's zero gradient through, like PyTorch
+    // clamp without letting the clamp's zero gradient through
     let v = if var.ndim() + 1 == input.ndim() && var.numel() != 1 {
         var.unsqueeze(-1)?
     } else {
@@ -363,7 +363,7 @@ pub fn multilabel_soft_margin_loss(
     reduce(per_sample, r)
 }
 
-/// Multi-class hinge loss on scores `[N, C]` (or `[C]`) with class indices (`torch.nn.functional.multi_margin_loss`).
+/// Multi-class hinge loss on scores `[N, C]` (or `[C]`) with class indices.
 pub fn multi_margin_loss(
     input: &Tensor,
     target: &Tensor,
@@ -385,7 +385,7 @@ pub fn multi_margin_loss(
     let dev = x.device();
     let idx = Tensor::from_slice_on(&tv, &[n, 1], &dev)?;
     let correct = x.gather(1, &idx)?; // [N, 1]
-    let mut hinge = x.sub(&correct)?.add_scalar(margin)?.relu()?; // zero gradient at an exactly-zero hinge, like torch
+    let mut hinge = x.sub(&correct)?.add_scalar(margin)?.relu()?; // zero gradient at an exactly-zero hinge
     if p == 2 {
         hinge = hinge.square()?;
     }

@@ -51,7 +51,7 @@ def main():
 
     np.random.seed(42)
     x_input_np = np.random.randn(batch_size, seq_len, d_model).astype(np.float32)
-    x_input = ox.from_numpy(x_input_np)
+    x_input = ox.from_ndarray(x_input_np)
 
     t0 = time.perf_counter()
     y_out = mamba_block(x_input)
@@ -63,7 +63,7 @@ def main():
     assert list(y_out.shape) == [batch_size, seq_len, d_model], "Shape mismatch in Mamba forward"
 
     # Also test unbatched single sequence (S, D)
-    x_single = ox.from_numpy(np.random.randn(seq_len, d_model).astype(np.float32))
+    x_single = ox.from_ndarray(np.random.randn(seq_len, d_model).astype(np.float32))
     y_single = mamba_block(x_single)
     print(f"  Single sequence input {list(x_single.shape)} -> output {list(y_single.shape)}")
     assert list(y_single.shape) == [seq_len, d_model], "Shape mismatch for unbatched input"
@@ -91,7 +91,7 @@ def main():
     attn_flops_relative = []
 
     for length in test_lengths:
-        x_bench = ox.from_numpy(np.random.randn(1, length, d_model).astype(np.float32))
+        x_bench = ox.from_ndarray(np.random.randn(1, length, d_model).astype(np.float32))
         
         # Warmup
         _ = mamba_block(x_bench)

@@ -73,12 +73,20 @@ class HiddenStatesDistillationLoss(Module):
 
     def forward(self, student_h: _Tensor, teacher_h: _Tensor) -> _Tensor:
         h_s = self.proj(student_h) if self.proj is not None else student_h
+        if list(h_s.shape) != list(teacher_h.shape):
+            # [B, T, D] against [B, 1, D] (or [T, D]) broadcast silently into a different loss
+            raise ValueError(f"Shape mismatch: projected student {tuple(h_s.shape)} != teacher {tuple(teacher_h.shape)}")
         diff = h_s - teacher_h.detach()
         return (diff * diff).mean()
 
 
 class AttentionHeadPruner:
-    """Evaluates attention head importance by L1 energy and generates head masks."""
+    """Scores attention heads and masks the least important ones.
+
+    ``criterion``: ``"confidence"`` is the mean over query rows of the largest attention weight (Voita et al., 2019);
+    ``"l1"`` is the summed absolute value; ``"auto"`` (default) uses confidence when the maps are attention
+    probabilities (non-negative rows summing to 1) and L1 otherwise. L1 alone is constant across softmax heads, since
+    every row sums to 1, so it pruned by head index rather than importance."""
 
     def __init__(self, num_heads: int):
         if num_heads < 1:
@@ -86,25 +94,36 @@ class AttentionHeadPruner:
         self.num_heads = num_heads
         self.head_mask = np.ones(num_heads, dtype=np.float32)
 
-    def prune_heads(self, head_attentions: Any, amount: float = 0.25) -> np.ndarray:
-        """Prunes lowest energy heads: head_attentions has shape [B, num_heads, T, T] or [num_heads, T, T]."""
+    def prune_heads(self, head_attentions: Any, amount: float = 0.25, criterion: str = "auto") -> np.ndarray:
+        """Prunes the least important heads: head_attentions has shape [B, num_heads, T, T] or [num_heads, T, T]."""
         if not (0.0 <= amount <= 1.0):
             raise ValueError(f"amount must be in [0, 1], got {amount}")
+        if criterion not in ("auto", "confidence", "l1"):
+            raise ValueError(f"criterion must be 'auto', 'confidence' or 'l1', got {criterion!r}")
         arr = head_attentions.to_numpy() if isinstance(head_attentions, _Tensor) else np.asarray(head_attentions)
         if arr.ndim == 3:
             if arr.shape[0] != self.num_heads:
                 raise ValueError(f"Expected num_heads={self.num_heads} at dim 0, got {arr.shape[0]}")
-            energies = np.sum(np.abs(arr), axis=(1, 2))
+            arr = arr[None]
         elif arr.ndim == 4:
             if arr.shape[1] != self.num_heads:
                 raise ValueError(f"Expected num_heads={self.num_heads} at dim 1, got {arr.shape[1]}")
-            energies = np.sum(np.abs(arr), axis=(0, 2, 3))
         else:
             raise ValueError(f"Expected 3D or 4D attention tensor, got {arr.ndim}D")
+        arr = arr.astype(np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("head_attentions must be finite")
+        if criterion == "auto":
+            is_prob = arr.size > 0 and arr.min() >= 0.0 and np.allclose(arr.sum(axis=-1), 1.0, atol=1e-3)
+            criterion = "confidence" if is_prob else "l1"
+        if criterion == "confidence":
+            energies = arr.max(axis=-1).mean(axis=(0, 2))
+        else:
+            energies = np.sum(np.abs(arr), axis=(0, 2, 3))
 
         k = int(self.num_heads * amount)
         if k > 0:
-            least_important = np.argsort(energies)[:k]
+            least_important = np.argsort(energies, kind="stable")[:k]
             self.head_mask[least_important] = 0.0
 
         return self.head_mask

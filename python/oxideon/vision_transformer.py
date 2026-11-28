@@ -25,6 +25,9 @@ class PatchEmbedding(Module):
         embed_dim: int = 64,
     ):
         super().__init__()
+        if min(img_size, patch_size, in_channels, embed_dim) <= 0:
+            raise ValueError(f"img_size, patch_size, in_channels and embed_dim must be positive, got "
+                             f"{img_size}, {patch_size}, {in_channels}, {embed_dim}")
         if img_size % patch_size != 0:
             raise ValueError(f"img_size {img_size} must be divisible by patch_size {patch_size}")
 
@@ -32,6 +35,7 @@ class PatchEmbedding(Module):
         self.patch_size = patch_size
         self.grid_size = img_size // patch_size
         self.num_patches = self.grid_size * self.grid_size
+        self.in_channels = in_channels
         self.patch_dim = in_channels * patch_size * patch_size
         self.embed_dim = embed_dim
 
@@ -48,15 +52,15 @@ class PatchEmbedding(Module):
         if len(sh) != 4:
             raise ValueError(f"PatchEmbedding expects 3D [C, H, W] or 4D [B, C, H, W] tensor, got shape {tuple(sh)}")
         b, c, h, w = sh
+        if c != self.in_channels:
+            raise ValueError(f"PatchEmbedding expects {self.in_channels} channels, got {c}")
         if h != self.img_size or w != self.img_size:
             raise ValueError(f"Image spatial dimensions ({h}, {w}) must match img_size ({self.img_size}, {self.img_size})")
         p = self.patch_size
         g = self.grid_size
 
-        # Differentiable patch extraction via Tensor reshape + transpose:
-        # [b, c, g, p, g, p] -> transpose(2, 3) -> [b, c, p, g, g, p] -> reshape [b, c*p, g*g, p]
-        #Wait: to match exact (0, 2, 4, 1, 3, 5) permutation [b, gh, gw, c, ph, pw]:
-        # Let's permute using sequential 2-axis transposes on 6D tensor:
+        # Differentiable patch extraction: the (0, 2, 4, 1, 3, 5) permutation [b, gh, gw, c, ph, pw] of the 6-D view,
+        # done as three 2-axis transposes, so each patch flattens channel-major like a stride-p Conv2d kernel
         t = x.reshape([b, c, g, p, g, p])
         # axes: (0:b, 1:c, 2:gh, 3:ph, 4:gw, 5:pw)
         t = t.transpose(1, 2)  # (0:b, 1:gh, 2:c, 3:ph, 4:gw, 5:pw)
@@ -78,6 +82,10 @@ class TransformerEncoderBlock(Module):
 
     def __init__(self, embed_dim: int, num_heads: int = 4, mlp_ratio: float = 4.0):
         super().__init__()
+        if num_heads <= 0 or embed_dim % num_heads != 0:
+            raise ValueError(f"embed_dim ({embed_dim}) must be divisible by num_heads ({num_heads})")
+        if mlp_ratio <= 0 or int(embed_dim * mlp_ratio) < 1:
+            raise ValueError(f"mlp_ratio must give a hidden size >= 1, got {mlp_ratio}")
         self.norm1 = LayerNorm(embed_dim)
         self.norm2 = LayerNorm(embed_dim)
 
@@ -99,14 +107,11 @@ class TransformerEncoderBlock(Module):
         qkv = self.qkv(normed)  # [b, s, 3 * d]
         qkv_r = qkv.reshape([b, s, 3, self.num_heads, self.head_dim])
 
-        # Split along the 3-way QKV dimension using differentiable one-hot masks
-        e_q = _from_numpy(np.array([1.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 3, 1, 1))
-        e_k = _from_numpy(np.array([0.0, 1.0, 0.0], dtype=np.float32).reshape(1, 1, 3, 1, 1))
-        e_v = _from_numpy(np.array([0.0, 0.0, 1.0], dtype=np.float32).reshape(1, 1, 3, 1, 1))
-
-        q = (qkv_r * e_q).sum(dim=2).transpose(1, 2)  # [b, heads, s, head_dim]
-        k = (qkv_r * e_k).sum(dim=2).transpose(1, 2)
-        v = (qkv_r * e_v).sum(dim=2).transpose(1, 2)
+        # split the 3-way QKV axis with narrow (differentiable slices; was three one-hot multiply-and-sum passes)
+        hd = [b, s, self.num_heads, self.head_dim]
+        q = qkv_r.narrow(2, 0, 1).reshape(hd).transpose(1, 2)  # [b, heads, s, head_dim]
+        k = qkv_r.narrow(2, 1, 1).reshape(hd).transpose(1, 2)
+        v = qkv_r.narrow(2, 2, 1).reshape(hd).transpose(1, 2)
 
         attn_scores = (q.matmul(k.transpose(2, 3))) * self.scale
         attn_weights = attn_scores.softmax(-1)
@@ -156,11 +161,8 @@ class VisionTransformer(Module):
         for block in self.blocks:
             x = block(x)
         x = self.norm(x)
-        # Differentiably select [CLS] token at index 0 along sequence dim (dim=1)
-        seq_len = x.shape[1]
-        cls_mask = np.zeros((1, seq_len, 1), dtype=np.float32)
-        cls_mask[0, 0, 0] = 1.0
-        cls_t = (x * _from_numpy(cls_mask)).sum(dim=1)
+        # [CLS] token = sequence position 0
+        cls_t = x.narrow(1, 0, 1).reshape([x.shape[0], x.shape[2]])
         return self.head(cls_t)
 
 

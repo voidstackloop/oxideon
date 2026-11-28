@@ -2,7 +2,7 @@
 
 Runs every benchmark of examples/core_ops_bench.rs and benchmarks/core_ops_bench_torch.py in its own process (with a pause in
 between, so power throttling of long-running processes does not distort later rows), and measures the numerical error of the same
-operations against a float64 reference (`accuracy_vs_pytorch.py`; "x better" = PyTorch's error divided by Oxideon's, so above 1
+operations against a float64 reference (`accuracy_vs_reference.py`; "x better" = PyTorch's error divided by Oxideon's, so above 1
 Oxideon is more accurate).
 
 Oxideon has three precision modes (`oxideon.set_precision_mode`, or the `OXIDEON_PRECISION` environment variable):
@@ -67,7 +67,7 @@ if REPEAT < 1:
 # benchmarks whose time depends on the precision mode (the others are measured once, in the default mode)
 MODE_DEPENDENT = {"gelu 1M", "matmul 512", "matmul 1024", "matmul 256x4096x256", "conv2d 8x16x64x64 k3", "conv2d 4x64x56x56 k3", "mlp train step b256"}
 
-# benchmark -> case of accuracy_vs_pytorch.py measuring the same operation; "exact" = a single correctly rounded operation
+# benchmark -> case of accuracy_vs_reference.py measuring the same operation; "exact" = a single correctly rounded operation
 ACCURACY = {
     "add 1M": "exact", "mul 1M": "exact", "add broadcast row 1M": "exact", "mul_scalar 1M": "exact", "relu 1M": "exact",
     "max axis1 1M": "exact", "transpose+contiguous 1M": "exact", "add transposed 1M": "exact", "index_select 4096 rows": "exact",
@@ -100,18 +100,18 @@ def fx(v):
 # error[mode][case] = (x better worst, x better mean)
 error = {}
 if WITH_ACCURACY:
-    import accuracy_vs_pytorch
+    import accuracy_vs_reference
 
     cases = {c for c in ACCURACY.values() if c != "exact"}
     dependent_cases = {ACCURACY[n] for n in MODE_DEPENDENT if ACCURACY.get(n, "exact") != "exact"}
     for mode in MODES:
         os.environ["OXIDEON_PRECISION"] = mode
-        rows = accuracy_vs_pytorch.measure(dependent_cases if mode != "balanced" else cases)
+        rows = accuracy_vs_reference.measure(dependent_cases if mode != "balanced" else cases)
         error[mode] = {c: (r[2], r[5]) for c, r in rows.items()}
     os.environ.pop("OXIDEON_PRECISION", None)
     if "balanced" not in error:  # the independent operations are measured in the default mode
         os.environ["OXIDEON_PRECISION"] = "balanced"
-        rows = accuracy_vs_pytorch.measure(cases)
+        rows = accuracy_vs_reference.measure(cases)
         error["balanced"] = {c: (r[2], r[5]) for c, r in rows.items()}
         os.environ.pop("OXIDEON_PRECISION", None)
 

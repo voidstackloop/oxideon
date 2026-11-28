@@ -147,7 +147,7 @@ pub trait Module {
             .collect()
     }
 
-    /// Moves every parameter and buffer to `device`, in place (like torch's `module.to(device)`). Optimizers built from
+    /// Moves every parameter and buffer to `device`, in place (like the reference library's `module.to(device)`). Optimizers built from
     /// `parameters()` keep working because the parameter tensors themselves are retargeted. Build the optimizer after
     /// moving, since optimizer state created earlier stays on the old device.
     fn to_device(&self, device: &crate::Device) -> Result<()> {

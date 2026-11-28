@@ -97,6 +97,17 @@ class MahalanobisDistance:
         return self.score(x)
 
 
+def _average_path_length(n: int) -> float:
+    """c(n), the mean path length of an unsuccessful BST search over n points (Liu et al., 2008): 0 for n <= 1,
+    exactly 1 for n = 2 (the ln approximation of the harmonic number gives 0.15 there), else
+    2 (ln(n - 1) + gamma) - 2 (n - 1) / n."""
+    if n <= 1:
+        return 0.0
+    if n == 2:
+        return 1.0
+    return 2.0 * (math.log(n - 1) + 0.5772156649015329) - 2.0 * (n - 1) / n
+
+
 class _IsolationTree:
     """Single randomized recursive isolation partition tree."""
 
@@ -135,10 +146,7 @@ class _IsolationTree:
     def path_length(self, x: np.ndarray) -> np.ndarray:
         if self.left is None or self.right is None:
             # Average path length of unsuccessful search
-            if self.size <= 1:
-                return np.full(len(x), float(self.depth), dtype=np.float32)
-            c = 2.0 * (math.log(self.size - 1) + 0.5772156649) - (2.0 * (self.size - 1) / self.size)
-            return np.full(len(x), float(self.depth + c), dtype=np.float32)
+            return np.full(len(x), float(self.depth + _average_path_length(self.size)), dtype=np.float32)
 
         paths = np.zeros(len(x), dtype=np.float32)
         left_mask = x[:, self.split_feat] < self.split_val
@@ -199,7 +207,7 @@ class IsolationForest:
         if self._n_features is not None and arr.shape[1] != self._n_features:
             raise ValueError(f"Feature dimension mismatch: expected {self._n_features}, got {arr.shape[1]}")
         subsample_size = self._subsample_size
-        c = 2.0 * (math.log(max(subsample_size - 1, 1)) + 0.5772156649) - (2.0 * (subsample_size - 1) / max(subsample_size, 1))
+        c = _average_path_length(subsample_size)
 
         paths = np.stack([t.path_length(arr) for t in self.trees], axis=0)  # [n_trees, N]
         mean_path = np.mean(paths, axis=0)

@@ -232,27 +232,45 @@ def interpolate_frames(prev: Any, next: Any, block: int = 16, search: int = 7) -
     pa = np.pad(la, ((0, ph), (0, pw)), mode="edge")
     pb = np.pad(lb, ((0, ph), (0, pw)), mode="edge")
     hh, ww = pa.shape
-    out = np.zeros_like(np.pad(ac, ((0, ph), (0, pw), (0, 0)), mode="edge"))
+    # pad every channel once: the old loop re-padded the whole frame for every block and channel
+    pac = np.pad(ac, ((0, ph), (0, pw), (0, 0)), mode="edge")
+    pbc = np.pad(bc, ((0, ph), (0, pw), (0, 0)), mode="edge")
+    out = np.zeros_like(pac)
     ys, xs = np.mgrid[0:block, 0:block]
+    try:
+        from .oxideon import _block_match_sad
+    except ImportError:
+        _block_match_sad = None
+    if _block_match_sad is not None:
+        # the full SAD search runs in Rust (video::motion::block_match_sad, same scan order and tie rule)
+        # (a list + counter: the parameter named next shadows the builtin)
+        vectors = _block_match_sad(pa.ravel().tolist(), pb.ravel().tolist(), hh, ww, block, search)
+    else:
+        vectors = None
+    block_no = 0
     for by in range(0, hh, block):
         for bx in range(0, ww, block):
-            ref = pa[by : by + block, bx : bx + block]
-            best, mv = np.inf, (0, 0)
-            for dy in range(-search, search + 1):
-                for dx in range(-search, search + 1):
-                    yy, xx = by + dy, bx + dx
-                    if yy < 0 or xx < 0 or yy + block > hh or xx + block > ww:
-                        continue
-                    sad = float(np.abs(ref - pb[yy : yy + block, xx : xx + block]).sum())
-                    if sad < best:
-                        best, mv = sad, (dy, dx)
+            if vectors is not None:
+                mv = tuple(vectors[block_no])
+                block_no += 1
+            else:
+                ref = pa[by : by + block, bx : bx + block]
+                best, mv = np.inf, (0, 0)
+                for dy in range(-search, search + 1):
+                    for dx in range(-search, search + 1):
+                        yy, xx = by + dy, bx + dx
+                        if yy < 0 or xx < 0 or yy + block > hh or xx + block > ww:
+                            continue
+                        sad = float(np.abs(ref - pb[yy : yy + block, xx : xx + block]).sum())
+                        if sad < best:
+                            best, mv = sad, (dy, dx)
             wy = (ys + by - mv[0] / 2.0).ravel()
             wx = (xs + bx - mv[1] / 2.0).ravel()
             zy = (ys + by + mv[0] / 2.0).ravel()
             zx = (xs + bx + mv[1] / 2.0).ravel()
             for c in range(ac.shape[2]):
-                wa = _bilinear_sample(np.pad(ac[:, :, c], ((0, ph), (0, pw)), mode="edge"), wx, wy)
-                wb = _bilinear_sample(np.pad(bc[:, :, c], ((0, ph), (0, pw)), mode="edge"), zx, zy)
+                wa = _bilinear_sample(pac[:, :, c], wx, wy)
+                wb = _bilinear_sample(pbc[:, :, c], zx, zy)
                 out[by : by + block, bx : bx + block, c] = ((wa + wb) / 2.0).reshape(block, block)
     out = out[:h, :w]
     if single:

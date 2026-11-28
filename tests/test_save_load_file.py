@@ -196,7 +196,7 @@ def test_save_file_train_save_load_continue_training():
         optimizer = ox.optim.Adam(model.parameters(), lr=0.05)
 
         x = ox.randn([8, 4])
-        target = ox.zeros([8])
+        target = ox.zeros([8]).long()
 
         initial_loss = float(criterion(model(x), target).to_numpy().item())
 

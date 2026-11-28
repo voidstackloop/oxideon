@@ -86,10 +86,17 @@ class Normalize:
 
 
 class Resize:
-    """Resizes the input image/tensor to the given size (H, W) using bilinear interpolation."""
+    """Resizes [C, H, W] or [B, C, H, W] with antialiased half-pixel bilinear interpolation, as torchvision's
+    default. `(h, w)` gives that size; an int resizes the shorter edge to it and keeps the aspect ratio (it used to
+    make a square, with corner-aligned sampling and no antialiasing). Differentiable."""
 
     def __init__(self, size: Union[int, Tuple[int, int]]):
-        self.size = _check_hw_size(size, "Resize")
+        self._short = None
+        if isinstance(size, (tuple, list)):
+            self.size = _check_hw_size(size, "Resize")
+        else:
+            self._short = _check_hw_size(size, "Resize")[0]
+            self.size = (self._short, self._short)
 
     def __call__(self, img: _Tensor) -> _Tensor:
         t = _as_tensor(img)
@@ -97,7 +104,11 @@ class Resize:
             raise ValueError(f"Resize expects [C, H, W] or [B, C, H, W], got shape {t.shape}")
         is_batched = t.ndim == 4
         t4 = t if is_batched else t.unsqueeze(0)
-        out = _F.interpolate(t4, size=self.size, mode="bilinear", align_corners=True)
+        size = self.size
+        if self._short is not None:
+            h, w = int(t4.shape[-2]), int(t4.shape[-1])
+            size = (self._short, int(self._short * w / h)) if h <= w else (int(self._short * h / w), self._short)
+        out = _F.interpolate(t4, size=size, mode="bilinear", align_corners=False, antialias=True)
         return out if is_batched else out.squeeze(0)
 
 
@@ -335,27 +346,35 @@ class ColorJitter:
         self.hue = hue
 
     def __call__(self, img: _Tensor) -> _Tensor:
+        """As torchvision: the enabled adjustments in random order, each factor drawn from [max(0, 1 - m), 1 + m]
+        (a magnitude above 1 used to allow negative factors), contrast blending with the image's greyscale mean (it
+        used a per-channel mean), and clamping to [0, 1] after every step (it clamped once at the end)."""
         arr = _to_np(img).astype(np.float32)
-        if self.brightness > 0:
-            factor = 1.0 + random.uniform(-self.brightness, self.brightness)
-            arr = arr * factor
-        if self.contrast > 0:
-            factor = 1.0 + random.uniform(-self.contrast, self.contrast)
-            mean = np.mean(arr, axis=(-2, -1), keepdims=True)
-            arr = (arr - mean) * factor + mean
-        if self.saturation > 0:
-            if arr.ndim < 3 or arr.shape[-3] != 3:
-                raise ValueError(f"saturation jitter requires 3 channels, got shape {arr.shape}")
-            factor = 1.0 + random.uniform(-self.saturation, self.saturation)
-            w = np.array([0.2989, 0.5870, 0.1140], dtype=np.float32).reshape(
-                (1,) * (arr.ndim - 3) + (3, 1, 1)
-            )
-            luma = np.sum(arr * w, axis=-3, keepdims=True)
-            arr = arr * factor + luma * (1.0 - factor)
-        if self.hue > 0:
-            if arr.ndim < 3 or arr.shape[-3] != 3:
-                raise ValueError(f"hue jitter requires 3 channels, got shape {arr.shape}")
-            arr = _shift_hue(arr, random.uniform(-self.hue, self.hue))
+        rgb = arr.ndim >= 3 and arr.shape[-3] == 3
+        if (self.saturation > 0 or self.hue > 0) and not rgb:
+            raise ValueError(f"saturation / hue jitter requires 3 channels, got shape {arr.shape}")
+        w = np.array([0.2989, 0.5870, 0.1140], dtype=np.float32).reshape((1,) * max(arr.ndim - 3, 0) + (3, 1, 1))
+
+        def luma(a: np.ndarray) -> np.ndarray:
+            return np.sum(a * w, axis=-3, keepdims=True) if rgb else a
+
+        def factor(m: float) -> float:
+            return random.uniform(max(0.0, 1.0 - m), 1.0 + m)
+
+        order = [0, 1, 2, 3]
+        random.shuffle(order)
+        for op in order:
+            if op == 0 and self.brightness > 0:
+                arr = np.clip(arr * factor(self.brightness), 0.0, 1.0)
+            elif op == 1 and self.contrast > 0:
+                f = factor(self.contrast)
+                mean = np.mean(luma(arr), axis=tuple(range(max(arr.ndim - 3, 0), arr.ndim)), keepdims=True)
+                arr = np.clip(arr * f + mean * (1.0 - f), 0.0, 1.0)
+            elif op == 2 and self.saturation > 0:
+                f = factor(self.saturation)
+                arr = np.clip(arr * f + luma(arr) * (1.0 - f), 0.0, 1.0)
+            elif op == 3 and self.hue > 0:
+                arr = _shift_hue(arr, random.uniform(-self.hue, self.hue))
         return _from_numpy(np.ascontiguousarray(np.clip(arr, 0.0, 1.0), dtype=np.float32))
 
 

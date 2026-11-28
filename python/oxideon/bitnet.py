@@ -31,11 +31,16 @@ class AbsmaxQuantizer:
     """Symmetric per-tensor absmax activation quantizer to 8-bit integers."""
 
     @staticmethod
-    def forward(x: np.ndarray, num_bits: int = 8) -> Tuple[np.ndarray, float]:
+    def forward(x: np.ndarray, num_bits: int = 8, axis: Optional[int] = None) -> Tuple[np.ndarray, "np.ndarray | float"]:
+        """Per-tensor scale with ``axis=None`` (a float), else one scale per slice along ``axis`` (an array that
+        broadcasts against ``x``; ``axis=-1`` is BitNet's per-token absmax)."""
         if num_bits < 2:
             raise ValueError(f"num_bits must be >= 2, got {num_bits}")
         q_max = 2 ** (num_bits - 1) - 1  # 127 for int8
-        scale = float(np.max(np.abs(x))) + 1e-8
+        if axis is None:
+            scale = float(np.max(np.abs(x))) + 1e-8
+        else:
+            scale = np.max(np.abs(x), axis=axis, keepdims=True) + 1e-8
         quantized = np.clip(np.round(x * (q_max / scale)), -q_max, q_max)
         return quantized, scale
 
@@ -111,8 +116,9 @@ class BitLinear158b(Module):
         normed_x = self.norm(x)
         x_np = normed_x.to_numpy()
 
-        # 2. Absmax quantize activations to int8 with STE
-        x_q, x_scale = AbsmaxQuantizer.forward(x_np, num_bits=8)
+        # 2. Absmax quantize activations to int8 with STE, per token as in BitNet b1.58 (a per-tensor scale made
+        # each sample's output depend on the other samples in the batch)
+        x_q, x_scale = AbsmaxQuantizer.forward(x_np, num_bits=8, axis=-1)
         x_dequant_np = (x_q * (x_scale / 127.0)).astype(np.float32)
         x_q_tensor = _from_numpy(np.ascontiguousarray(x_dequant_np))
         x_ste = normed_x + (x_q_tensor - normed_x).detach()

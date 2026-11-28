@@ -1,5 +1,5 @@
 //! LAPACK-style dense factorizations that report failure through an `info` code instead of an error, in the
-//! conventions `torch.linalg` uses: partially pivoted LU (`getrf`, 1-based row interchanges), Cholesky (`potrf`),
+//! conventions `linalg` uses: partially pivoted LU (`getrf`, 1-based row interchanges), Cholesky (`potrf`),
 //! the Bunch-Kaufman `L D L^T` factorization of symmetric indefinite matrices (`sytrf`, LAPACK's compact format with
 //! 1x1 and 2x2 pivots) and the solves that use them. Every function works on a batch `[..., m, n]`; the arithmetic
 //! is done in `f64` and the results come back in the input's floating-point dtype. These are forward-only (no
@@ -373,7 +373,7 @@ fn ints(data: &[i32], shape: &[usize], like: &Tensor) -> Result<Tensor> {
 
 /// Right-hand sides for the solves: `[..., n, k]` or (when `vector`) `[..., n]`, broadcast to the matrices' batch.
 fn rhs(b: &Tensor, batch: &[usize], n: usize, op: &str) -> Result<(Vec<f64>, usize, bool)> {
-    // as in PyTorch: B is a (batch of) vector(s) when it is 1-D or has exactly A's batch shape plus n
+    //: B is a (batch of) vector(s) when it is 1-D or has exactly A's batch shape plus n
     let vector = b.ndim() == 1 || (b.ndim() == batch.len() + 1 && b.shape()[..batch.len()] == *batch && b.shape()[batch.len()] == n);
     let b2 = if vector { b.unsqueeze(-1)? } else { b.clone() };
     let (bb, rows, k) = mats(&b2, op)?;
@@ -394,7 +394,7 @@ fn rhs(b: &Tensor, batch: &[usize], n: usize, op: &str) -> Result<(Vec<f64>, usi
 }
 
 impl Tensor {
-    /// `torch.linalg.lu_factor_ex`: the packed LU, the 1-based pivots (`i32`) and `info` (`i32`, one per matrix).
+    /// `lu_factor_ex`: the packed LU, the 1-based pivots (`i32`) and `info` (`i32`, one per matrix).
     pub fn lu_factor_ex(&self) -> Result<(Tensor, Tensor, Tensor)> {
         let (batch, m, n) = mats(self, "lu_factor_ex")?;
         let k = m.min(n);
@@ -444,7 +444,7 @@ impl Tensor {
         }
     }
 
-    /// `torch.linalg.inv_ex`: the inverse and `info` (non-zero for a singular matrix, whose "inverse" is then inf / nan).
+    /// `inv_ex`: the inverse and `info` (non-zero for a singular matrix, whose "inverse" is then inf / nan).
     pub fn inv_ex(&self) -> Result<(Tensor, Tensor)> {
         let (batch, n) = square(self, "inv_ex")?;
         let (lu, piv, info) = self.lu_factor_ex()?;
@@ -467,7 +467,7 @@ impl Tensor {
         Ok((finish(&out, self.shape(), self)?, info))
     }
 
-    /// `torch.linalg.solve_ex`: solves `A X = B` (`left`) or `X A = B`, returning `info` instead of failing on a
+    /// `solve_ex`: solves `A X = B` (`left`) or `X A = B`, returning `info` instead of failing on a
     /// singular `A` (whose solution is then nan).
     pub fn solve_ex(a: &Tensor, b: &Tensor, left: bool) -> Result<(Tensor, Tensor)> {
         let (lu, piv, info) = a.lu_factor_ex()?;
@@ -487,7 +487,7 @@ impl Tensor {
         Ok((finish(&data, x.shape(), a)?, info))
     }
 
-    /// `torch.linalg.cholesky_ex`: the lower (or, with `upper`, upper) Cholesky factor and `info` (0, or the order of
+    /// `cholesky_ex`: the lower (or, with `upper`, upper) Cholesky factor and `info` (0, or the order of
     /// the first leading minor that is not positive definite).
     pub fn cholesky_ex(&self, upper: bool) -> Result<(Tensor, Tensor)> {
         let (batch, n) = square(self, "cholesky_ex")?;
@@ -502,7 +502,7 @@ impl Tensor {
         Ok((l, ints(&info, &batch, self)?))
     }
 
-    /// `torch.linalg.ldl_factor_ex`: the compact Bunch-Kaufman factorization `LD`, LAPACK's 1-based pivots (negative
+    /// `ldl_factor_ex`: the compact Bunch-Kaufman factorization `LD`, LAPACK's 1-based pivots (negative
     /// for 2x2 blocks) and `info` (non-zero when D is singular). Only the lower triangle of the input is read.
     pub fn ldl_factor_ex(&self) -> Result<(Tensor, Tensor, Tensor)> {
         let (batch, n) = square(self, "ldl_factor_ex")?;
@@ -518,7 +518,7 @@ impl Tensor {
         Ok((finish(&a, self.shape(), self)?, ints(&piv, &pshape, self)?, ints(&info, &batch, self)?))
     }
 
-    /// `torch.linalg.ldl_solve`: solves `A X = B` from `ldl_factor_ex`'s result.
+    /// `ldl_solve`: solves `A X = B` from `ldl_factor_ex`'s result.
     pub fn ldl_solve(ld: &Tensor, pivots: &Tensor, b: &Tensor) -> Result<Tensor> {
         let (batch, n) = square(ld, "ldl_solve")?;
         let a = ld.to_vec::<f64>()?;
@@ -541,7 +541,7 @@ impl Tensor {
 }
 
 /// Householder QR of a row-major `m x n` matrix in LAPACK's convention (`dgeqr2` + `dorg2r`, so the signs agree with
-/// NumPy and PyTorch): returns `Q` (`m x m` when `complete`, else `m x k`) and `R` (`m x n` / `k x n`), `k = min(m, n)`.
+/// NumPy and the reference library): returns `Q` (`m x m` when `complete`, else `m x k`) and `R` (`m x n` / `k x n`), `k = min(m, n)`.
 pub fn householder_qr(a: &[f64], m: usize, n: usize, complete: bool) -> (Vec<f64>, Vec<f64>) {
     let k = m.min(n);
     let mut r = a.to_vec();
@@ -605,7 +605,7 @@ pub fn householder_qr(a: &[f64], m: usize, n: usize, complete: bool) -> (Vec<f64
 }
 
 impl Tensor {
-    /// `torch.linalg.qr` for any `[..., m, n]` shape: `mode` reduced (`complete == false`) or complete, computed with
+    /// `qr` for any `[..., m, n]` shape: `mode` reduced (`complete == false`) or complete, computed with
     /// LAPACK-convention Householder reflections (forward-only).
     pub fn qr_householder(&self, complete: bool) -> Result<(Tensor, Tensor)> {
         let (batch, m, n) = mats(self, "qr")?;

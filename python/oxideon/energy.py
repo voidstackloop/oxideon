@@ -35,9 +35,16 @@ class LangevinSampler:
         e_out = energy_fn(x_t)
         e_sum = e_out.sum() if e_out.numel() > 1 else e_out
         if getattr(e_sum, "requires_grad", False):
-            e_sum.backward()
-            if x_t.grad is not None:
-                return x_t.grad.to_numpy().astype(np.float32)
+            # dE/dx only: e_sum.backward() also accumulated dE/dtheta into the energy model's parameters on every
+            # Langevin step, so sampling negatives corrupted the next training step's gradients
+            from . import grad as _functional_grad
+            try:
+                g = _functional_grad(e_sum, [x_t])
+                g = g[0] if isinstance(g, (list, tuple)) else g
+            except RuntimeError:  # the energy does not depend on x through the tape: finite differences below
+                g = None
+            if g is not None:
+                return g.to_numpy().astype(np.float32)
 
         # Fallback: coordinate-wise central finite difference
         eps = 1e-4
@@ -104,13 +111,11 @@ class FreeEnergyScorer:
         if len(logits.shape) <= 1:
             if len(logits.shape) == 0 or logits.shape[-1] == 0:
                 return Tensor.zeros([0])
-            scaled = logits * (1.0 / self.temperature)
-            m = float(np.max(scaled.to_numpy()))
-            lse = ((scaled - m).exp().sum() + 1e-12).log() + m
+            lse = (logits * (1.0 / self.temperature)).logsumexp(-1)
             return (lse * (-self.temperature)).reshape([1])
         if logits.shape[-1] == 0:
             return Tensor.zeros(list(logits.shape[:-1]))
-        scaled = logits * (1.0 / self.temperature)
-        m = float(np.max(scaled.to_numpy()))
-        lse = ((scaled - m).exp().sum(dim=-1) + 1e-12).log() + m
+        # per-row stable logsumexp: shifting every row by the GLOBAL max underflowed rows far below it
+        # (logits [[1000, 999], [0, 1]] gave -972 instead of -1.31 for the second row)
+        lse = (logits * (1.0 / self.temperature)).logsumexp(-1)
         return lse * (-self.temperature)

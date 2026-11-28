@@ -104,30 +104,41 @@ class DormandPrince54:
         dt_max: float = 0.5,
     ) -> Tuple[np.ndarray, _Tensor]:
         y = y0.to_numpy().astype(np.float64) if isinstance(y0, _Tensor) else np.array(y0, dtype=np.float64)
-        t0, t1 = t_span
+        t0, t1 = float(t_span[0]), float(t_span[1])
+        if not (math.isfinite(t0) and math.isfinite(t1)):
+            raise ValueError(f"t_span must be finite, got {t_span}")
+        if not (rtol > 0 and atol >= 0):
+            raise ValueError(f"need rtol > 0 and atol >= 0, got rtol={rtol}, atol={atol}")
+        if not (0 < dt_min <= dt_max and dt_init > 0):
+            raise ValueError(f"need 0 < dt_min <= dt_max and dt_init > 0, got {dt_min}, {dt_max}, {dt_init}")
+        # integrate in the direction of t1 (backward spans used to return just y0: the first step was negative and the
+        # forward-only loop condition was already false)
+        direction = 1.0 if t1 >= t0 else -1.0
+        span = abs(t1 - t0)
         t = t0
-        dt = min(dt_init, t1 - t0)
+        dt = min(dt_init, span)
 
         t_vals = [t]
         y_vals = [y.copy()]
 
-        while t < t1 - 1e-12:
-            if t + dt > t1:
-                dt = t1 - t
+        while direction * (t1 - t) > 1e-12 * max(1.0, abs(t1)):
+            if dt > direction * (t1 - t):
+                dt = direction * (t1 - t)
+            h_step = direction * dt
 
             k = [f(t, y)]
             for i in range(1, 7):
-                ti = t + DormandPrince54.C[i] * dt
-                yi = y + dt * sum(DormandPrince54.A[i][j] * k[j] for j in range(i))
+                ti = t + DormandPrince54.C[i] * h_step
+                yi = y + h_step * sum(DormandPrince54.A[i][j] * k[j] for j in range(i))
                 k.append(f(ti, yi))
 
-            y5 = y + dt * sum(DormandPrince54.B5[i] * k[i] for i in range(7))
-            y4 = y + dt * sum(DormandPrince54.B4[i] * k[i] for i in range(7))
+            y5 = y + h_step * sum(DormandPrince54.B5[i] * k[i] for i in range(7))
+            y4 = y + h_step * sum(DormandPrince54.B4[i] * k[i] for i in range(7))
 
             err = float(np.max(np.abs(y5 - y4) / (atol + rtol * np.maximum(np.abs(y), np.abs(y5)))))
 
             if err <= 1.0 or dt <= dt_min:
-                t += dt
+                t = t1 if dt >= direction * (t1 - t) else t + h_step
                 y = y5
                 t_vals.append(t)
                 y_vals.append(y.copy())
@@ -190,9 +201,20 @@ class Burgers1DEquation:
         num_steps: int = 50,
     ) -> _Tensor:
         """Solves 1D viscous Burgers equation with periodic boundary conditions."""
-        u = (u0.to_numpy() if isinstance(u0, _Tensor) else np.array(u0, dtype=np.float64)).copy()
+        u = np.array(u0.to_numpy() if isinstance(u0, _Tensor) else u0, dtype=np.float64)
+        if u.ndim != 1 or len(u) < 3:
+            raise ValueError(f"u0 must be a 1-D grid with at least 3 points, got shape {u.shape}")
+        if not np.all(np.isfinite(u)):
+            raise ValueError("u0 must be finite")
+        if not (dx > 0 and dt > 0 and nu >= 0):
+            raise ValueError(f"need dx > 0, dt > 0, nu >= 0, got dx={dx}, dt={dt}, nu={nu}")
         dtdx = dt / dx
         nu_factor = nu * (dt / (dx ** 2))
+        # explicit upwind + central diffusion is stable only for |u| dt/dx + 2 nu dt/dx^2 <= 1 (the solver silently
+        # blew up past it; the wave and diffusion solvers already checked their CFL limits)
+        cfl = float(np.max(np.abs(u))) * dtdx + 2.0 * nu_factor
+        if cfl > 1.0:
+            raise ValueError(f"Burgers stability violated: max|u| dt/dx + 2 nu dt/dx^2 = {cfl:.3f} > 1")
         for _ in range(num_steps):
             u_im1 = np.roll(u, 1)
             u_ip1 = np.roll(u, -1)

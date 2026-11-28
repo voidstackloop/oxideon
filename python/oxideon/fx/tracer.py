@@ -7,6 +7,7 @@ from .graph import Graph
 from .node import Node
 from .proxy import Proxy
 from ..nn import Module
+from .._naming import internal_name as _internal_name
 
 
 class _SubmoduleProxyWrapper:
@@ -39,7 +40,7 @@ class Tracer:
             "Linear", "Conv1d", "Conv2d", "Conv3d", "LayerNorm", "BatchNorm1d", "BatchNorm2d",
             "Dropout", "Embedding", "ReLU", "GELU", "SiLU", "RMSNorm", "MaxPool2d", "AvgPool2d",
         )
-        return m.__class__.__name__ in leaf_names or not hasattr(m, "_modules") or len(m._modules) == 0
+        return _internal_name(type(m)) in leaf_names or not hasattr(m, "_modules") or len(m._modules) == 0
 
     def create_arg(self, a: Any) -> Any:
         return Proxy._unwrap(a)

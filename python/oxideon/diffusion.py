@@ -39,7 +39,8 @@ class DDPMScheduler:
             alphas_bar = np.cos((steps + s) / (1.0 + s) * math.pi * 0.5) ** 2
             alphas_bar = alphas_bar / alphas_bar[0]
             betas = 1.0 - (alphas_bar[1:] / alphas_bar[:-1])
-            self.betas = np.clip(betas, 1e-4, 0.9999).astype(np.float32)
+            # Nichol & Dhariwal (2021) only cap at 0.999; the old lower clip of 1e-4 raised the first betas
+            self.betas = np.minimum(betas, 0.999).astype(np.float32)
         else:
             raise ValueError(f"Unknown beta schedule: {beta_schedule}")
 
@@ -56,6 +57,12 @@ class DDPMScheduler:
             self.betas * (1.0 - self.alphas_cumprod_prev) / (1.0 - self.alphas_cumprod)
         )
 
+    def _check_t(self, t: np.ndarray) -> np.ndarray:
+        # numpy would wrap a negative step to the end of the schedule
+        if t.size and (t.min() < 0 or t.max() >= self.num_train_timesteps):
+            raise ValueError(f"timesteps must be in [0, {self.num_train_timesteps}), got {t.min()}..{t.max()}")
+        return t
+
     def add_noise(
         self,
         original_samples: _Tensor,
@@ -71,6 +78,7 @@ class DDPMScheduler:
             t = timesteps.to_numpy().astype(np.int64).reshape(-1)
         else:
             t = np.asarray(timesteps, dtype=np.int64).reshape(-1)
+        self._check_t(t)
 
         sqrt_alpha = self.sqrt_alphas_cumprod[t].reshape(-1, *([1] * (x_0.ndim - 1)))
         sqrt_one_minus_alpha = self.sqrt_one_minus_alphas_cumprod[t].reshape(-1, *([1] * (x_0.ndim - 1)))
@@ -97,7 +105,8 @@ class DDPMScheduler:
         pred_eps = model_output.to_numpy()
         x_t = sample.to_numpy()
 
-        t = timestep
+        t = int(timestep)
+        self._check_t(np.array([t]))
         beta_t = self.betas[t]
         alpha_t = self.alphas[t]
         sqrt_one_minus_alpha_bar = self.sqrt_one_minus_alphas_cumprod[t]
@@ -125,9 +134,10 @@ class DDIMScheduler(DDPMScheduler):
         num_train_timesteps: int = 1000,
         beta_start: float = 0.0001,
         beta_end: float = 0.02,
+        beta_schedule: str = "linear",
     ):
         num_train_timesteps = _check_positive("num_train_timesteps", num_train_timesteps)
-        super().__init__(num_train_timesteps, beta_start, beta_end)
+        super().__init__(num_train_timesteps, beta_start, beta_end, beta_schedule)
         self.timesteps = np.arange(num_train_timesteps - 1, -1, -1)
 
     def set_timesteps(self, num_inference_steps: int):
@@ -153,7 +163,8 @@ class DDIMScheduler(DDPMScheduler):
         pred_eps = model_output.to_numpy()
         x_t = sample.to_numpy()
 
-        t = timestep
+        t = int(timestep)
+        self._check_t(np.array([t]))
         alpha_bar_t = self.alphas_cumprod[t]
         step_ratio = self.num_train_timesteps // len(self.timesteps) if len(self.timesteps) > 0 else 1
         prev_t = t - step_ratio
@@ -182,7 +193,7 @@ class SinusoidalPositionalEmbedding(Module):
 
     def __init__(self, dim: int, max_period: float = 10000.0):
         super().__init__()
-        self.dim = dim
+        self.dim = _check_positive("dim", dim)
         self.max_period = max_period
 
     def forward(self, timesteps: Union[int, np.ndarray, _Tensor]) -> _Tensor:

@@ -1,4 +1,4 @@
-//! More evaluation metrics (after `sklearn.metrics` / `torchmetrics`): averaged precision / recall / F1
+//! More evaluation metrics (after `sklearn.metrics` / `referencemetrics`): averaged precision / recall / F1
 //! ([`prf_average`]), [`balanced_accuracy`], Matthews correlation ([`matthews_corrcoef`]), [`cohen_kappa`],
 //! ROC and precision-recall curves with [`average_precision`], ranking metrics ([`ndcg_at_k`],
 //! [`mean_reciprocal_rank`]), regression metrics ([`mae`], [`mape`], [`explained_variance`], [`median_absolute_error`])

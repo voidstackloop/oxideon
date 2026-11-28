@@ -121,7 +121,7 @@ def test_docs_functional_and_interpretability():
 
 def test_docs_synthetic_data_and_signal():
     # DP Synthesizer
-    dp = DifferentialPrivacySynthesizer(epsilon=1.0, num_bins=8)
+    dp = DifferentialPrivacySynthesizer(epsilon=1.0, num_bins=8, bounds=(-5.0, 5.0))
     dp.fit(np.random.randn(100))
     samples = dp.sample(n_samples=20)
     assert len(samples.to_numpy()) == 20

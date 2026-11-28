@@ -2,7 +2,7 @@
 //!
 //! [`profile`] (or [`start`] / [`stop`]) records every backend operation (unary / binary / comparison / reduction / matmul /
 //! dtype and device conversions) with its wall time, thread and input shape, plus user ranges opened with [`record_function`].
-//! A [`Profile`] prints an aggregated table (like `torch.profiler`'s `key_averages().table()`) and exports a Chrome trace
+//! A [`Profile`] prints an aggregated table (like `profiler`'s `key_averages.table`) and exports a Chrome trace
 //! (`chrome://tracing`, Perfetto). When profiling is off the hooks cost one atomic load.
 //!
 //! [`set_detect_anomaly`] makes the library remember the first operation whose result contained a NaN or infinity

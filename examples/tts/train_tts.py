@@ -96,7 +96,7 @@ class Data:
             nf = np.bincount(rows, minlength=n)  # energy: mean normalised log-mel of the phoneme's frames
             pv[b, :n, 1] = np.bincount(rows, weights=mel[b, :t].mean(1), minlength=n) / np.maximum(nf, 1)
         def to(x):  # 'cuda' is the native CUDA backend (`to_device`), 'gpu' the wgpu one (`to`)
-            t = ox.from_numpy(np.ascontiguousarray(x))
+            t = ox.from_ndarray(np.ascontiguousarray(x))
             return t if device == "cpu" else t.to_device(device) if device.startswith("cuda") else t.to(device)
         return dict(ph=to(ph), ws=to(ws), voice=to(self.voice[idx].astype(np.int64)), ph_mask=to(ph_mask), A=to(A), phase=to(phase),
                     mel=to(mel), fmask=to(fmask), dur=to(np.log1p(dur)), **(dict(f0=to(f0n), vmask=to(vmask), vtgt=to(vtgt)) if self.f0 is not None else {}),
@@ -134,7 +134,7 @@ def losses(model, b, predicted_variance=False, var_pred_prob=0.0, rng=None):
 def evaluate(model, data, device, max_frames):
     rng = np.random.default_rng(0)
     cols = [[], [], [], []]
-    with ox.no_grad():
+    with ox.gradients_off():
         for idx in data.batches(rng, max_frames, shuffle=False):
             for c, v in zip(cols, losses(model, data.collate(idx, device), predicted_variance=True)):
                 if v is not None:
@@ -181,7 +181,7 @@ def main():
     val_name = "val.npz" if os.path.exists(os.path.join(a.data, "val.npz")) else "validation.npz"
     train, val = Data(os.path.join(a.data, "train.npz"), meta), Data(os.path.join(a.data, val_name), meta)
     train.only = val.only = a.voice_only
-    ox.manual_seed(a.seed)
+    ox.seed_everything(a.seed)
     model = build(meta, train, a.conv_kernel, a.variance, **size)
     if a.init:
         model.load_file(a.init, strict=not (a.conv_kernel or a.variance))  # new conv weights are not in an older checkpoint
@@ -222,7 +222,7 @@ def main():
             step += 1
             if ema_model is not None:
                 d = min(a.ema, (1 + step) / (10 + step))
-                with ox.no_grad():
+                with ox.gradients_off():
                     for pe, p in zip(ema_model.parameters(), model.parameters()):
                         pe.copy_(pe * d + p * (1.0 - d))
             if step % 25 == 0:

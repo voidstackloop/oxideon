@@ -369,6 +369,117 @@ pub fn bootstrap_ci<F: Fn(&[f64]) -> f64>(x: &[f64], statistic: F, n_resamples: 
     Ok((at(alpha / 2.0), at(1.0 - alpha / 2.0)))
 }
 
+/// Exact CDF of the one-sample two-sided Kolmogorov-Smirnov statistic, `P(D_n < d)`, by the Marsaglia, Tsang &
+/// Wang (2003) matrix method: the `(k, k)` entry of `H^n` (with `k = floor(n d) + 1`, `H` of order `2k - 1`) times
+/// `n! / n^n`, tracked with a separate decimal exponent so neither the power nor the factorial over/underflows.
+/// Exact to about 1e-14 absolute; cost `O(k^3 log n)`.
+pub fn kolmogorov_cdf(n: usize, d: f64) -> f64 {
+    if n == 0 || d.is_nan() {
+        return f64::NAN;
+    }
+    let nf = n as f64;
+    if d <= 0.5 / nf {
+        // D_n >= 1/(2n) always
+        return 0.0;
+    }
+    if d >= 1.0 {
+        return 1.0;
+    }
+    let k = (nf * d).floor() as usize + 1;
+    let m = 2 * k - 1;
+    let h = k as f64 - nf * d;
+    let mut hm = vec![0.0f64; m * m];
+    for i in 0..m {
+        for j in 0..m {
+            if i + 1 >= j {
+                hm[i * m + j] = 1.0;
+            }
+        }
+    }
+    for i in 0..m {
+        hm[i * m] -= h.powi(i as i32 + 1);
+        hm[(m - 1) * m + i] -= h.powi((m - i) as i32);
+    }
+    if 2.0 * h - 1.0 > 0.0 {
+        hm[(m - 1) * m] += (2.0 * h - 1.0).powi(m as i32);
+    }
+    for i in 0..m {
+        for j in 0..m {
+            if i + 1 > j {
+                let mut f = 1.0;
+                for g in 1..=(i + 1 - j) {
+                    f *= g as f64;
+                }
+                hm[i * m + j] /= f;
+            }
+        }
+    }
+    let matmul = |a: &[f64], b: &[f64]| -> Vec<f64> {
+        let mut c = vec![0.0f64; m * m];
+        for i in 0..m {
+            for l in 0..m {
+                let av = a[i * m + l];
+                if av != 0.0 {
+                    for j in 0..m {
+                        c[i * m + j] += av * b[l * m + j];
+                    }
+                }
+            }
+        }
+        c
+    };
+    // H^n by repeated squaring, rescaling by 1e-140 whenever the centre entry grows past 1e140
+    type MatMul<'a> = &'a dyn Fn(&[f64], &[f64]) -> Vec<f64>;
+    fn power(hm: &[f64], e: usize, m: usize, mul: MatMul<'_>) -> (Vec<f64>, i32) {
+        if e == 1 {
+            return (hm.to_vec(), 0);
+        }
+        let (v, ev) = power(hm, e / 2, m, mul);
+        let b = mul(&v, &v);
+        let (mut out, mut eo) = if e % 2 == 0 { (b, 2 * ev) } else { (mul(hm, &b), 2 * ev) };
+        if out[(m / 2) * m + m / 2] > 1e140 {
+            out.iter_mut().for_each(|x| *x *= 1e-140);
+            eo += 140;
+        }
+        (out, eo)
+    }
+    let (q, mut eq) = power(&hm, n, m, &matmul);
+    let mut s = q[(k - 1) * m + k - 1];
+    for i in 1..=n {
+        s = s * i as f64 / nf;
+        if s < 1e-140 {
+            s *= 1e140;
+            eq -= 140;
+        }
+    }
+    (s * 10f64.powi(eq)).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod kolmogorov_tests {
+    use super::kolmogorov_cdf;
+
+    #[test]
+    fn matches_reference_values() {
+        // scipy.stats.kstwo.cdf(d, n)
+        for &(n, d, want) in &[
+            (1usize, 0.7, 0.4),
+            (5, 0.3, 0.336),
+            (8, 0.274_208_51, 0.499_269_741_223_333_7),
+            (25, 0.151_481_6, 0.436_513_965_106_247_07),
+            (100, 0.05, 0.046_784_028_936_427_5),
+            // 50-digit mpmath evaluation of the same formula; scipy's kstwo switches to the Pelz-Good
+            // approximation here and gives 0.677_309_785_6 (off by 3e-8)
+            (1000, 0.03, 0.677_309_753_586_700_1),
+            (3, 0.9, 0.998),
+            (10, 0.05, 0.0),
+        ] {
+            let got = kolmogorov_cdf(n, d);
+            assert!((got - want).abs() < 1e-12, "n={n} d={d}: {got} vs {want}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

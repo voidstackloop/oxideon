@@ -26,6 +26,22 @@ def _zero_model_grads(model: Any) -> None:
                     pass
 
 
+def _float_dtype(a: np.ndarray):
+    """float64 stays float64 (a float64 model got float32 inputs and failed); everything else is float32."""
+    return np.float64 if a.dtype == np.float64 else np.float32
+
+
+def _loss_input_grad(model: Any, x_np: np.ndarray, y: _Tensor, loss_fn: Callable) -> Optional[np.ndarray]:
+    """d loss / d x via the functional autograd API. loss.backward() + zeroing every parameter grad (the old path)
+    wiped gradients the caller had accumulated before the attack (gradient accumulation, a pending optimizer step)."""
+    from . import grad as _functional_grad
+
+    x_t = _from_numpy(np.ascontiguousarray(x_np, dtype=_float_dtype(x_np))).detach().requires_grad_(True)
+    g = _functional_grad(loss_fn(model(x_t), y), [x_t])
+    g = g[0] if isinstance(g, (list, tuple)) else g
+    return None if g is None else g.to_numpy()
+
+
 def fgsm_attack(
     model: Module,
     x: _Tensor,
@@ -42,23 +58,16 @@ def fgsm_attack(
     if loss_fn is None:
         loss_fn = cross_entropy
 
-    x_adv = x.clone().detach().requires_grad_(True)
-    out = model(x_adv)
-    loss = loss_fn(out, y)
-    loss.backward()
-
-    grad = x_adv.grad() if callable(x_adv.grad) else x_adv.grad
+    grad = _loss_input_grad(model, x.detach().to_numpy(), y, loss_fn)
     if grad is None:
         raise RuntimeError("Gradients could not be computed for input x")
 
-    _zero_model_grads(model)
-
     direction = -1.0 if targeted else 1.0
-    grad_sign = np.sign(grad.to_numpy())
+    grad_sign = np.sign(grad)
     perturbed = x.to_numpy() + direction * epsilon * grad_sign
     if clip_min is not None or clip_max is not None:
         perturbed = np.clip(perturbed, clip_min, clip_max)
-    return _from_numpy(np.ascontiguousarray(perturbed, dtype=np.float32))
+    return _from_numpy(np.ascontiguousarray(perturbed, dtype=_float_dtype(np.asarray(x.to_numpy()))))
 
 
 def pgd_attack(
@@ -110,17 +119,9 @@ def pgd_attack(
     direction = -1.0 if targeted else 1.0
 
     for _ in range(num_steps):
-        x_tensor = _from_numpy(np.ascontiguousarray(x_curr, dtype=np.float32)).requires_grad_(True)
-        out = model(x_tensor)
-        loss = loss_fn(out, y)
-        loss.backward()
-
-        grad = x_tensor.grad() if callable(x_tensor.grad) else x_tensor.grad
-        _zero_model_grads(model)
-        if grad is None:
+        g_np = _loss_input_grad(model, x_curr, y, loss_fn)
+        if g_np is None:
             break
-
-        g_np = grad.to_numpy()
         if norm_l in ("l2", "2"):
             flat_g = g_np.reshape(len(g_np), -1) if g_np.ndim > 1 else g_np.reshape(1, -1)
             g_norms = np.maximum(np.linalg.norm(flat_g, axis=1, keepdims=True), 1e-12)
@@ -139,7 +140,7 @@ def pgd_attack(
         if clip_min is not None or clip_max is not None:
             x_curr = np.clip(x_curr, clip_min, clip_max)
 
-    return _from_numpy(np.ascontiguousarray(x_curr, dtype=np.float32))
+    return _from_numpy(np.ascontiguousarray(x_curr, dtype=_float_dtype(x_orig)))
 
 
 def adversarial_training_step(

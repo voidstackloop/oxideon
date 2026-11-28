@@ -1367,7 +1367,7 @@ fn arch_spec(arch: &str) -> Option<ArchSpec> {
             activation: Activation::ReluSqr,
             ..b
         },
-        // Llama with per-head LayerNorm Q/K norms (torch eps), an optional post-norm layout (`swin_norm`) and the image
+        // Llama with per-head LayerNorm Q/K norms (the reference library eps), an optional post-norm layout (`swin_norm`) and the image
         // tokens' logits hidden. In the swin layout the FFN reads the residual sum, as in the reference implementation.
         "chameleon" => ArchSpec {
             rope_interleaved: true,
@@ -6642,6 +6642,22 @@ impl GGUFCausalLM {
         input_ids: &Tensor,
         cache: &mut [Option<(Tensor, Tensor)>],
     ) -> Result<Tensor> {
+        let normed = self.hidden_cached(input_ids, cache)?;
+        self.logits_from_hidden(&normed)
+    }
+
+    /// Final hidden states `[batch, tokens, d_model]` after the output norm: what the LM head reads. Embedding models
+    /// (e.g. Qwen3-Embedding, last-token pooling) use these instead of logits.
+    pub fn hidden_states(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.hidden_cached(input_ids, &mut self.new_cache())
+    }
+
+    /// [`forward_cached`](Self::forward_cached) up to and including the output norm.
+    pub fn hidden_cached(
+        &self,
+        input_ids: &Tensor,
+        cache: &mut [Option<(Tensor, Tensor)>],
+    ) -> Result<Tensor> {
         if input_ids.shape().len() != 2 {
             return Err(Error::Msg(format!(
                 "input_ids must be [batch, new_tokens], got rank {}",
@@ -6875,12 +6891,16 @@ impl GGUFCausalLM {
             h = res_mix(&res_stack, &h, score, self.norm.eps)?;
         }
         // HRM-Text's stacks already end in the norm.
-        let normed = if self.config.hrm.is_some() || low_rank_head.is_some() {
-            h
+        if self.config.hrm.is_some() || low_rank_head.is_some() {
+            Ok(h)
         } else {
-            self.norm.forward(&h)?
-        };
-        let mut logits = proj(&self.lm_head, &normed, self.lm_head_scale)?;
+            self.norm.forward(&h)
+        }
+    }
+
+    /// The LM head (with its scales and soft-cap) applied to [`hidden_cached`](Self::hidden_cached) output.
+    pub fn logits_from_hidden(&self, normed: &Tensor) -> Result<Tensor> {
+        let mut logits = proj(&self.lm_head, normed, self.lm_head_scale)?;
         if let Some(s) = self.config.logit_scale {
             logits = logits.mul_scalar(1.0 / f64::from(s))?;
         }
@@ -6951,6 +6971,81 @@ impl GGUFCausalLM {
             }
         }
         Ok(ids)
+    }
+
+    /// Sampled decoding: temperature plus nucleus (top-p) filtering, one KV cache. Returns the new ids (prompt excluded)
+    /// and each one's log-probability under the model's unfiltered distribution at temperature 1, so their sum is the
+    /// sequence log-likelihood (what semantic entropy weighs answers by). `temperature <= 0` is greedy; decoding stops
+    /// after any id in `stop` (it is returned) or after `max_new_tokens`.
+    pub fn generate_sampled(
+        &self,
+        prompt: &[i64],
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        stop: &[i64],
+    ) -> Result<(Vec<i64>, Vec<f32>)> {
+        if prompt.is_empty() {
+            return Err(Error::Msg("generate_sampled needs a non-empty prompt".into()));
+        }
+        if !(top_p > 0.0 && top_p <= 1.0) || !temperature.is_finite() {
+            return Err(Error::Msg(format!(
+                "generate_sampled: top_p must be in (0, 1] and temperature finite, got {top_p} / {temperature}"
+            )));
+        }
+        let vocab = self.config.vocab_size;
+        let mut rng = crate::rng::Rng::new(seed);
+        let (mut ids, mut out, mut lps) = (prompt.to_vec(), Vec::new(), Vec::new());
+        let mut cache = self.new_cache();
+        let mut fed = 0;
+        let mut order: Vec<usize> = Vec::with_capacity(vocab);
+        for _ in 0..max_new_tokens {
+            if ids.len() >= self.config.max_seq_len {
+                break;
+            }
+            let new = &ids[fed..];
+            let input = Tensor::from_slice(new, &[1, new.len()])?;
+            let logits = self.forward_cached(&input, &mut cache)?.to_vec::<f32>()?;
+            fed = ids.len();
+            let last = &logits[(new.len() - 1) * vocab..new.len() * vocab];
+            let max = last.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let log_z = max + last.iter().map(|&v| (v - max).exp()).sum::<f32>().ln();
+            let next = if temperature <= 0.0 {
+                last.iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b })
+                    .0
+            } else {
+                let p: Vec<f32> = last.iter().map(|&v| ((v - max) / temperature).exp()).collect();
+                let total: f32 = p.iter().sum();
+                order.clear();
+                order.extend(0..vocab);
+                order.sort_unstable_by(|&a, &b| p[b].total_cmp(&p[a]));
+                let (mut kept, mut mass) = (0, 0.0f32);
+                while kept < vocab && (kept == 0 || mass < top_p * total) {
+                    mass += p[order[kept]];
+                    kept += 1;
+                }
+                let mut u = rng.next_f32() * mass;
+                let mut pick = order[kept - 1];
+                for &i in &order[..kept] {
+                    if u < p[i] {
+                        pick = i;
+                        break;
+                    }
+                    u -= p[i];
+                }
+                pick
+            };
+            lps.push(last[next] - log_z);
+            ids.push(next as i64);
+            out.push(next as i64);
+            if stop.contains(&(next as i64)) {
+                break;
+            }
+        }
+        Ok((out, lps))
     }
 
     /// Builds a model from a GGUF file's metadata *and* loads its actual tensor data as weights,
@@ -7714,7 +7809,7 @@ impl GGUFCausalLM {
                                 n_rot,
                             )?;
                         }
-                        // Chameleon: torch's LayerNorm epsilon and an optional bias laid out like the weight.
+                        // Chameleon: the reference library's LayerNorm epsilon and an optional bias laid out like the weight.
                         let bias_name = format!("blk.{i}.attn_{nm}_norm.bias");
                         let bias = if spec.qk_layer_norm && file.tensors.contains_key(&bias_name) {
                             let mut b = file.dequantize_tensor(&bias_name)?;
@@ -11812,6 +11907,39 @@ mod from_gguf_tests {
 
     /// Causal LM: logits at position i must not depend on tokens after i; and GQA (fewer KV
     /// heads than query heads) with a non-8/3 FFN width must run.
+    #[test]
+    fn generate_sampled_is_reproducible_and_greedy_at_zero_temperature() -> Result<()> {
+        let model = GGUFCausalLM::from_config(GGUFModelConfig::basic(16, 8, 4, 2, 32, 10000.0)?)?;
+        let prompt = [1i64, 4, 2];
+        let greedy = model.generate_greedy(&prompt, 6, None)?;
+        let (g, lp) = model.generate_sampled(&prompt, 6, 0.0, 1.0, 0, &[])?;
+        assert_eq!(&greedy[3..], &g[..]);
+        assert!(lp.iter().all(|&x| x <= 1e-6 && x.is_finite()));
+        let a = model.generate_sampled(&prompt, 8, 1.5, 0.95, 7, &[])?;
+        assert_eq!(a, model.generate_sampled(&prompt, 8, 1.5, 0.95, 7, &[])?);
+        let draws: std::collections::HashSet<Vec<i64>> =
+            (0..8).map(|s| model.generate_sampled(&prompt, 8, 1.5, 1.0, s, &[]).map(|r| r.0)).collect::<Result<_>>()?;
+        assert!(draws.len() > 1, "different seeds must give different samples at a high temperature");
+        let (stopped, _) = model.generate_sampled(&prompt, 8, 0.0, 1.0, 0, &[g[0]])?;
+        assert_eq!(stopped, vec![g[0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_states_are_what_the_head_reads() -> Result<()> {
+        let model = GGUFCausalLM::from_config(GGUFModelConfig::basic(16, 8, 4, 2, 32, 10000.0)?)?;
+        let ids = Tensor::from_slice(&[1i64, 5, 3, 7, 2, 9], &[2, 3])?;
+        let h = model.hidden_states(&ids)?;
+        assert_eq!(h.shape(), &[2, 3, 8]);
+        let (a, b) = (
+            model.forward(&ids)?.to_vec::<f32>()?,
+            model.logits_from_hidden(&h)?.to_vec::<f32>()?,
+        );
+        assert_eq!(a.len(), 2 * 3 * 16);
+        assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5));
+        Ok(())
+    }
+
     #[test]
     fn forward_is_causal_and_supports_gqa() -> Result<()> {
         let mut cfg = GGUFModelConfig::basic(16, 8, 4, 2, 32, 10000.0)?;

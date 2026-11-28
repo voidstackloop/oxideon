@@ -7,11 +7,31 @@ Provides:
   - ScoredEvictionCache: H2O / TOVA / SnapKV score-guided eviction.
 """
 
+from collections import deque
 from typing import List, Tuple, Optional, Dict
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
-from .nn import _check_non_negative, _check_positive, _check_repeats
+from .nn import _check_elements, _check_non_negative, _check_positive, _check_repeats
+
+
+def _check_cache_shape(*dims: int) -> None:
+    total = 1
+    for d in dims:
+        total *= int(d)
+    _check_elements("KV cache elements", total)
+
+
+def _check_kv_block(k_np: np.ndarray, v_np: np.ndarray, num_heads: int, head_dim: int) -> None:
+    """[batch, seq, heads, dim] keys and values of one shape (a wrong head count used to fail inside a numpy
+    broadcast, or silently broadcast a single head across all of them)."""
+    if k_np.ndim != 4 or k_np.shape[2:] != (num_heads, head_dim) or v_np.shape != k_np.shape:
+        raise ValueError(f"key/value must be [batch, seq, {num_heads}, {head_dim}], got {k_np.shape} / {v_np.shape}")
+
+
+def _check_token(name: str, arr: np.ndarray, shape: tuple) -> None:
+    if arr.shape != shape:
+        raise ValueError(f"{name} has shape {arr.shape}, expected {shape}")
 
 
 class PagedKVCache:
@@ -28,7 +48,11 @@ class PagedKVCache:
         num_heads: int,
         head_dim: int,
     ):
-        num_blocks = _check_repeats("num_blocks", num_blocks)
+        num_blocks = _check_positive("num_blocks", _check_repeats("num_blocks", num_blocks))
+        block_size = _check_positive("block_size", block_size)
+        num_heads = _check_positive("num_heads", num_heads)
+        head_dim = _check_positive("head_dim", head_dim)
+        _check_cache_shape(num_blocks, block_size, num_heads, head_dim)
         self.num_blocks = num_blocks
         self.block_size = block_size
         self.num_heads = num_heads
@@ -37,7 +61,8 @@ class PagedKVCache:
         self._key_cache = np.zeros((num_blocks, block_size, num_heads, head_dim), dtype=np.float32)
         self._val_cache = np.zeros((num_blocks, block_size, num_heads, head_dim), dtype=np.float32)
 
-        self._free_blocks = list(range(num_blocks))
+        # FIFO free list: popleft is O(1) (list.pop(0) and the `in` check in free() made a full cache O(n^2))
+        self._free_blocks = deque(range(num_blocks))
         self._ref_counts: Dict[int, int] = {b: 0 for b in range(num_blocks)}
 
     @property
@@ -53,7 +78,7 @@ class PagedKVCache:
             )
         allocated = []
         for _ in range(needed_blocks):
-            b = self._free_blocks.pop(0)
+            b = self._free_blocks.popleft()
             self._ref_counts[b] = 1
             allocated.append(b)
         return allocated
@@ -66,13 +91,21 @@ class PagedKVCache:
 
     def append(self, block_table: List[int], current_len: int, key: _Tensor, value: _Tensor) -> List[int]:
         """Appends a single token key and value [num_heads, head_dim] into the sequence's blocks."""
+        if current_len < 0 or current_len > len(block_table) * self.block_size:
+            raise ValueError(
+                f"current_len = {current_len} does not fit a table of {len(block_table)} blocks of {self.block_size}"
+            )
+        k_np = key.to_numpy()
+        v_np = value.to_numpy()
+        _check_token("key", k_np, (self.num_heads, self.head_dim))
+        _check_token("value", v_np, (self.num_heads, self.head_dim))
         target_block_idx = current_len // self.block_size
         offset_in_block = current_len % self.block_size
 
         if target_block_idx >= len(block_table):
             if not self._free_blocks:
                 raise MemoryError("Cannot append token: No free physical KV blocks left")
-            b = self._free_blocks.pop(0)
+            b = self._free_blocks.popleft()
             self._ref_counts[b] = 1
             block_table.append(b)
         else:
@@ -81,7 +114,7 @@ class PagedKVCache:
                 # Copy-on-Write: allocate a fresh block and copy existing entries
                 if not self._free_blocks:
                     raise MemoryError("Cannot COW-copy block: No free physical KV blocks left")
-                new_block = self._free_blocks.pop(0)
+                new_block = self._free_blocks.popleft()
                 self._key_cache[new_block] = self._key_cache[phys_block]
                 self._val_cache[new_block] = self._val_cache[phys_block]
                 self._ref_counts[phys_block] -= 1
@@ -89,9 +122,6 @@ class PagedKVCache:
                 block_table[target_block_idx] = new_block
 
         phys_block = block_table[target_block_idx]
-        k_np = key.to_numpy()
-        v_np = value.to_numpy()
-
         self._key_cache[phys_block, offset_in_block] = k_np
         self._val_cache[phys_block, offset_in_block] = v_np
         return block_table
@@ -103,6 +133,8 @@ class PagedKVCache:
             return _from_numpy(empty), _from_numpy(empty)
 
         needed_blocks = (seq_len + self.block_size - 1) // self.block_size
+        if seq_len < 0 or needed_blocks > len(block_table):
+            raise ValueError(f"seq_len = {seq_len} needs {needed_blocks} blocks, table has {len(block_table)}")
         active_blocks = block_table[:needed_blocks]
 
         k_blocks = self._key_cache[active_blocks]
@@ -145,13 +177,15 @@ class PagedKVCache:
     def free(self, block_table: List[int]):
         """Releases allocated physical blocks back to the free pool when reference count hits zero."""
         for b in block_table:
-            rc = self._ref_counts.get(b, 1) - 1
-            if rc <= 0:
-                self._ref_counts[b] = 0
-                if b not in self._free_blocks:
-                    self._free_blocks.append(b)
-            else:
-                self._ref_counts[b] = rc
+            if b not in self._ref_counts:
+                # a foreign id used to join the free pool and be handed out as a block that does not exist
+                raise ValueError(f"block {b} is not a block of this cache (0..{self.num_blocks - 1})")
+            prev = self._ref_counts[b]
+            if prev <= 0:
+                continue  # already free (a double free is ignored, as before)
+            self._ref_counts[b] = prev - 1
+            if prev == 1:
+                self._free_blocks.append(b)
 
 
 class StandardKVCache:
@@ -165,10 +199,16 @@ class StandardKVCache:
         head_dim: int,
         sliding_window: Optional[int] = None,
     ):
-        self.max_batch_size = max_batch_size
-        self.max_seq_len = max_seq_len
-        self.num_heads = num_heads
-        self.head_dim = head_dim
+        self.max_batch_size = _check_positive("max_batch_size", max_batch_size)
+        self.max_seq_len = _check_positive("max_seq_len", max_seq_len)
+        self.num_heads = _check_positive("num_heads", num_heads)
+        self.head_dim = _check_positive("head_dim", head_dim)
+        _check_cache_shape(max_batch_size, max_seq_len, num_heads, head_dim)
+        if sliding_window is not None:
+            sliding_window = _check_positive("sliding_window", sliding_window)
+            if sliding_window > max_seq_len:
+                # the shifted window would not fit the buffer
+                raise ValueError(f"sliding_window = {sliding_window} exceeds max_seq_len = {max_seq_len}")
         self.sliding_window = sliding_window
 
         self.k_cache = np.zeros(
@@ -183,7 +223,13 @@ class StandardKVCache:
         """Appends new key and value tensors [batch_size, seq_len, num_heads, head_dim]."""
         k_np = key.to_numpy()
         v_np = value.to_numpy()
+        if k_np.ndim != 4 or k_np.shape[2:] != (self.num_heads, self.head_dim) or v_np.shape != k_np.shape:
+            raise ValueError(
+                f"key/value must be [batch, seq, {self.num_heads}, {self.head_dim}], got {k_np.shape} / {v_np.shape}"
+            )
         b_sz, s_len, _, _ = k_np.shape
+        if b_sz > self.max_batch_size:
+            raise ValueError(f"batch {b_sz} exceeds max_batch_size {self.max_batch_size}")
 
         new_len = self.cur_len + s_len
         if new_len > self.max_seq_len:
@@ -236,6 +282,7 @@ class StreamingSinkCache:
         self.n_sink = _check_non_negative("n_sink", n_sink)
         if self.n_sink >= self.max_seq_len:
             raise ValueError(f"n_sink = {n_sink} must be below max_seq_len = {max_seq_len}")
+        _check_cache_shape(max_batch_size, max_seq_len, num_heads, head_dim)
         self.k_cache = np.zeros(
             (max_batch_size, max_seq_len, num_heads, head_dim), dtype=np.float32
         )
@@ -248,6 +295,7 @@ class StreamingSinkCache:
         """Appends [batch, new, heads, dim] keys/values, evicting the middle."""
         k_np = key.to_numpy()
         v_np = value.to_numpy()
+        _check_kv_block(k_np, v_np, self.num_heads, self.head_dim)
         b_sz, s_len = k_np.shape[0], k_np.shape[1]
         if b_sz > self.max_batch_size:
             raise ValueError(f"batch {b_sz} exceeds max_batch_size {self.max_batch_size}")
@@ -300,6 +348,7 @@ class ScoredEvictionCache:
         self.policy = policy
         self.observe_window = _check_positive("observe_window", observe_window)
         self.pool_size = _check_positive("pool_size", pool_size)
+        _check_cache_shape(max_batch_size, max_seq_len, num_heads, head_dim)
         self.k_cache = np.zeros(
             (max_batch_size, max_seq_len, num_heads, head_dim), dtype=np.float32
         )
@@ -310,10 +359,11 @@ class ScoredEvictionCache:
         self._accum: Optional[np.ndarray] = None
 
     def _pooled(self, per_pos: np.ndarray) -> np.ndarray:
-        out = np.empty_like(per_pos)
-        for i in range(len(per_pos)):
-            out[i] = per_pos[max(0, i - self.pool_size + 1) : i + 1].max()
-        return out
+        """Centered max-pool (window pool_size, odd sizes are symmetric) so a position's neighbours on both
+        sides count, as in SnapKV's clustering step."""
+        half = self.pool_size // 2
+        padded = np.pad(per_pos, (half, self.pool_size - 1 - half), constant_values=-np.inf)
+        return np.lib.stride_tricks.sliding_window_view(padded, self.pool_size).max(axis=-1)
 
     def update(
         self, key: _Tensor, value: _Tensor, scores: np.ndarray
@@ -321,6 +371,7 @@ class ScoredEvictionCache:
         """Appends keys/values, evicting low-score positions beyond the budget."""
         k_np = key.to_numpy()
         v_np = value.to_numpy()
+        _check_kv_block(k_np, v_np, self.num_heads, self.head_dim)
         b_sz, s_len = k_np.shape[0], k_np.shape[1]
         if b_sz > self.max_batch_size:
             raise ValueError(f"batch {b_sz} exceeds max_batch_size {self.max_batch_size}")
@@ -341,8 +392,9 @@ class ScoredEvictionCache:
             elif self.policy == "tova":
                 rank = scores[:, :, -1, :].mean(axis=(0, 1))
             else:
+                # SnapKV votes: attention summed over the observation-window queries, averaged over heads
                 window = scores[:, :, -self.observe_window :, :]
-                rank = self._pooled(window.max(axis=(0, 1, 2)))
+                rank = self._pooled(window.sum(axis=2).mean(axis=(0, 1)))
             recent = np.arange(total - self.recent_window, total)
             rest = np.setdiff1d(np.arange(total), recent, assume_unique=True)
             need = self.max_seq_len - self.recent_window

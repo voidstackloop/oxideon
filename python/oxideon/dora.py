@@ -106,7 +106,12 @@ class DoRALinear(Module):
 
 
 class LoRAPlusLinear(Module):
-    """LoRA+ linear layer with asymmetric scaling ratio between A and B matrices (Hayou et al., 2024)."""
+    """LoRA+ linear layer with asymmetric scaling ratio between A and B matrices (Hayou et al., 2024).
+
+    LoRA+ trains B with a learning rate `b_ratio` times A's. Here that is realised as the reparameterisation
+    B_eff = b_ratio * B in the forward pass. Under Adam-type optimizers (updates invariant to gradient scale) it is
+    exactly LoRA+. Under plain SGD it is not (the ratio becomes b_ratio squared); there, give B its own optimizer
+    with lr * b_ratio and set b_ratio = 1."""
 
     def __init__(
         self,

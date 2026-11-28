@@ -32,12 +32,12 @@ def main():
     print("\n[2] Registering Transformer Projection Layers...")
     d_model = 128
     weights = {
-        "model.layers.0.self_attn.q_proj": ox.Tensor.randn([d_model, d_model]),
-        "model.layers.0.self_attn.k_proj": ox.Tensor.randn([d_model, d_model]),
-        "model.layers.0.self_attn.v_proj": ox.Tensor.randn([d_model, d_model]),
-        "model.layers.0.self_attn.o_proj": ox.Tensor.randn([d_model, d_model]),
-        "model.layers.0.mlp.gate_up_proj": ox.Tensor.randn([d_model * 2, d_model]),
-        "model.layers.0.mlp.down_proj": ox.Tensor.randn([d_model, d_model * 2]),
+        "model.layers.0.self_attn.q_proj": ox.NdArray.randn([d_model, d_model]),
+        "model.layers.0.self_attn.k_proj": ox.NdArray.randn([d_model, d_model]),
+        "model.layers.0.self_attn.v_proj": ox.NdArray.randn([d_model, d_model]),
+        "model.layers.0.self_attn.o_proj": ox.NdArray.randn([d_model, d_model]),
+        "model.layers.0.mlp.gate_up_proj": ox.NdArray.randn([d_model * 2, d_model]),
+        "model.layers.0.mlp.down_proj": ox.NdArray.randn([d_model, d_model * 2]),
     }
 
     for name, w in weights.items():
@@ -47,7 +47,7 @@ def main():
     print(f"    Baseline Memory (FP32 weights): {initial_mem_mb:.4f} MB")
 
     # 3. Forward Pass at Baseline Precision
-    inp = ox.Tensor.randn([1, d_model])
+    inp = ox.NdArray.randn([1, d_model])
     out = quantizer.forward_layer("model.layers.0.self_attn.q_proj", inp)
     print(f"    Baseline Forward Pass OK: output shape = {out.shape}")
 

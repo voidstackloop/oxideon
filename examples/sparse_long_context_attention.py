@@ -69,7 +69,7 @@ def main():
     print("  ✓ SparseMultiheadAttention initialized.")
 
     x_input_np = np.random.randn(batch_size, long_seq_len, embed_dim).astype(np.float32)
-    x_input = ox.from_numpy(x_input_np)
+    x_input = ox.from_ndarray(x_input_np)
 
     print(f"  Forward pass with long sequence [B={batch_size}, L={long_seq_len}, D={embed_dim}]...")
     t0 = time.perf_counter()
@@ -81,7 +81,7 @@ def main():
     assert list(out.shape) == [batch_size, long_seq_len, embed_dim], "Output shape mismatch"
 
     # Also test single unbatched sequence
-    x_single = ox.from_numpy(np.random.randn(long_seq_len, embed_dim).astype(np.float32))
+    x_single = ox.from_ndarray(np.random.randn(long_seq_len, embed_dim).astype(np.float32))
     out_single = sparse_mha(x_single)
     print(f"  Unbatched sequence [L={long_seq_len}, D={embed_dim}] -> {list(out_single.shape)}")
     assert list(out_single.shape) == [long_seq_len, embed_dim], "Single sequence shape mismatch"

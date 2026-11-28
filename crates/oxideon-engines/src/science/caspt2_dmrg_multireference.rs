@@ -31,7 +31,7 @@ impl MultireferenceCasEngine {
 
     /// Computes the exact Weyl-Paldus number of spin-adapted singlet ($S = 0$) Configuration State Functions in $\mathrm{CAS}(2k, M)$.
     pub fn singlet_weyl_csf_dimension(even_electrons_n: u64, orbitals_m: u64) -> Result<u64> {
-        if even_electrons_n % 2 != 0 || even_electrons_n > 2 * orbitals_m || orbitals_m > 25 {
+        if orbitals_m > 25 || even_electrons_n % 2 != 0 || even_electrons_n > 2 * orbitals_m {
             return Err(Error::Msg("Requires even N <= 2*M and M <= 25".to_string()));
         }
         let half_n = even_electrons_n / 2;

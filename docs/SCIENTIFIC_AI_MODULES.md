@@ -25,7 +25,7 @@ import numpy as np
 import oxideon as ox
 
 # Generate synthetic linear SEM data: X = XW + noise
-X = ox.Tensor.randn([1000, 5])
+X = ox.NdArray.randn([1000, 5])
 
 # Continuous NOTEARS DAG learning
 learned_adj = ox.causal_discovery.notears_linear(
@@ -59,8 +59,8 @@ $$x_i' = x_i + \sum_{j \ne i} (x_i - x_j) \cdot \phi_x(m_{ij})$$
 import oxideon as ox
 
 # Alpha-carbon backbone 3D coordinates (N atoms, 3)
-ca_coords = ox.Tensor.randn([50, 3])
-node_features = ox.Tensor.randn([50, 64])
+ca_coords = ox.NdArray.randn([50, 3])
+node_features = ox.NdArray.randn([50, 64])
 
 # 1. High-throughput distance threshold contact map
 contact_map = ox.compute_contact_map(ca_coords, threshold_angstrom=8.0)
@@ -99,8 +99,8 @@ $$\mathbf{1}^T (A_1 \otimes A_2)^k \mathbf{1} = (\mathbf{1}^T A_1^k \mathbf{1}) 
 ```python
 import oxideon as ox
 
-g1_adj = ox.Tensor.eye(4)
-g2_adj = ox.Tensor.eye(4)
+g1_adj = ox.NdArray.eye(4)
+g2_adj = ox.NdArray.eye(4)
 similarity = ox.random_walk_kernel(g1_adj, g2_adj, num_steps=4, decay=0.05)
 print("Random Walk Kernel Similarity:", similarity)
 ```
@@ -111,8 +111,8 @@ Solves non-convex quadratic assignment between graphs with different vertex coun
 ```python
 import oxideon as ox
 
-g1_adj = ox.Tensor.eye(4)
-g2_adj = ox.Tensor.eye(5)
+g1_adj = ox.NdArray.eye(4)
+g2_adj = ox.NdArray.eye(5)
 transport_plan, gw_distance = ox.gromov_wasserstein_distance(
     cost1=g1_adj,
     cost2=g2_adj,
@@ -131,9 +131,9 @@ Models censored time-to-event outcomes with partial likelihood objectives and ra
 ```python
 import oxideon as ox
 
-risk_scores = ox.Tensor.randn([100, 1])
-event_times = ox.Tensor.arange(1.0, 101.0, 1.0)
-censoring_flags = ox.Tensor.ones([100]) # 1 = event occurred, 0 = censored
+risk_scores = ox.NdArray.randn([100, 1])
+event_times = ox.NdArray.arange(1.0, 101.0, 1.0)
+censoring_flags = ox.NdArray.ones([100]) # 1 = event occurred, 0 = censored
 
 # 1. Cox Proportional Hazards Partial Log-Likelihood (Breslow approximation)
 cox_loss_fn = ox.CoxProportionalHazardsLoss()
@@ -161,8 +161,8 @@ import oxideon as ox
 
 dirichlet_loss = ox.DirichletLoss(kl_weight=0.01)
 
-logits = ox.Tensor.randn([16, 10])
-targets_onehot = ox.Tensor.zeros([16, 10])
+logits = ox.NdArray.randn([16, 10])
+targets_onehot = ox.NdArray.zeros([16, 10])
 
 loss = dirichlet_loss(logits, targets_onehot)
 ```
@@ -176,7 +176,7 @@ $$\mathcal{I}(y; \theta \mid x) = \mathcal{H}\left(\mathbb{E}_{p(\theta)}[p(y|x,
 import oxideon as ox
 
 # [M ensemble models, B batch size, K classes]
-ensemble_probs = ox.Tensor.rand([10, 32, 5])
+ensemble_probs = ox.NdArray.rand([10, 32, 5])
 
 total_entropy, aleatoric, epistemic = ox.decompose_uncertainty(ensemble_probs)
 print("Epistemic Uncertainty Shape:", epistemic.shape) # [32]
@@ -196,10 +196,10 @@ $$\mathcal{L}_{\text{DPO}} = -\log \sigma\left(\beta \log \frac{\pi_\theta(y_w|x
 ```python
 import oxideon as ox
 
-pi_w = ox.Tensor.from_slice([-0.25, -0.15, -0.30], [3])
-pi_l = ox.Tensor.from_slice([-1.80, -2.10, -1.45], [3])
-ref_w = ox.Tensor.from_slice([-0.50, -0.80, -0.60], [3])
-ref_l = ox.Tensor.from_slice([-1.20, -1.00, -1.60], [3])
+pi_w = ox.NdArray.from_slice([-0.25, -0.15, -0.30], [3])
+pi_l = ox.NdArray.from_slice([-1.80, -2.10, -1.45], [3])
+ref_w = ox.NdArray.from_slice([-0.50, -0.80, -0.60], [3])
+ref_l = ox.NdArray.from_slice([-1.20, -1.00, -1.60], [3])
 
 dpo_loss = ox.DPOLoss(beta=0.1)
 
@@ -217,8 +217,8 @@ Single-stage, reference-free preference alignment that combines standard supervi
 ```python
 import oxideon as ox
 
-pi_w = ox.Tensor.from_slice([-0.25, -0.15, -0.30], [3])
-pi_l = ox.Tensor.from_slice([-1.80, -2.10, -1.45], [3])
+pi_w = ox.NdArray.from_slice([-0.25, -0.15, -0.30], [3])
+pi_l = ox.NdArray.from_slice([-1.80, -2.10, -1.45], [3])
 
 orpo_loss = ox.ORPOLoss(lambda_coeff=0.1)
 loss_tensor, metrics = orpo_loss(pi_w, pi_l)
@@ -231,10 +231,10 @@ Aligns models directly from unpaired binary desirable/undesirable signals based 
 ```python
 import oxideon as ox
 
-pi = ox.Tensor.from_slice([-0.20, -1.50, -0.35], [3])
-ref = ox.Tensor.from_slice([-0.50, -0.80, -0.60], [3])
+pi = ox.NdArray.from_slice([-0.20, -1.50, -0.35], [3])
+ref = ox.NdArray.from_slice([-0.50, -0.80, -0.60], [3])
 
 kto_loss = ox.KTOLoss(beta=0.1, desirable_weight=1.0, undesirable_weight=1.33)
-labels = ox.Tensor.from_slice([1.0, 0.0, 1.0], [3])  # 1 = desirable, 0 = undesirable
+labels = ox.NdArray.from_slice([1.0, 0.0, 1.0], [3])  # 1 = desirable, 0 = undesirable
 loss, kto_metrics = kto_loss(policy_logps=pi, reference_logps=ref, labels=labels)
 ```

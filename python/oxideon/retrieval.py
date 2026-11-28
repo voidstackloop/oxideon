@@ -31,6 +31,8 @@ class BM25Index:
         self.b = b
         self._docs: Dict[str, Dict[str, int]] = {}
         self._df: Dict[str, int] = {}
+        self._postings: Dict[str, Dict[str, int]] = {}  # term -> {doc_id: tf}
+        self._lens: Dict[str, int] = {}
         self._total_len = 0
 
     def __len__(self) -> int:
@@ -40,6 +42,8 @@ class BM25Index:
         """Clears all indexed documents and vocabulary statistics."""
         self._docs.clear()
         self._df.clear()
+        self._postings.clear()
+        self._lens.clear()
         self._total_len = 0
 
     def add(self, doc_id: str, text: str) -> None:
@@ -51,9 +55,25 @@ class BM25Index:
         for tok in _tokens(text):
             counts[tok] = counts.get(tok, 0) + 1
         self._docs[doc_id] = counts
-        for tok in counts:
+        for tok, tf in counts.items():
             self._df[tok] = self._df.get(tok, 0) + 1
-        self._total_len += sum(counts.values())
+            self._postings.setdefault(tok, {})[doc_id] = tf
+        self._lens[doc_id] = sum(counts.values())
+        self._total_len += self._lens[doc_id]
+
+    def remove(self, doc_id: str) -> None:
+        """Removes a document and its statistics (KeyError if it is not indexed)."""
+        doc_id = str(doc_id)
+        counts = self._docs.pop(doc_id)
+        for tok in counts:
+            self._df[tok] -= 1
+            if self._df[tok] == 0:
+                del self._df[tok]
+            postings = self._postings[tok]
+            del postings[doc_id]
+            if not postings:
+                del self._postings[tok]
+        self._total_len -= self._lens.pop(doc_id)
 
     def _idf(self, term: str) -> float:
         n = len(self._docs)
@@ -70,18 +90,17 @@ class BM25Index:
         q_terms = _tokens(query)
         if not q_terms:
             return []
-        scored = []
-        for doc_id, counts in self._docs.items():
-            dl = sum(counts.values())
-            total = 0.0
-            for term in set(q_terms):
-                tf = counts.get(term, 0)
-                if not tf:
-                    continue
-                denom = tf + self.k1 * (1.0 - self.b + self.b * dl / avgdl)
-                total += self._idf(term) * tf * (self.k1 + 1.0) / denom
-            if total > 0:
-                scored.append((doc_id, total))
+        # walk the postings of the query terms only: a full scan of every document per query was O(N * |q|)
+        totals: Dict[str, float] = {}
+        for term in set(q_terms):
+            postings = self._postings.get(term)
+            if not postings:
+                continue
+            idf = self._idf(term)
+            for doc_id, tf in postings.items():
+                denom = tf + self.k1 * (1.0 - self.b + self.b * self._lens[doc_id] / avgdl)
+                totals[doc_id] = totals.get(doc_id, 0.0) + idf * tf * (self.k1 + 1.0) / denom
+        scored = [(doc_id, total) for doc_id, total in totals.items() if total > 0]
         scored.sort(key=lambda pair: (-pair[1], pair[0]))
         return scored[:k]
 
@@ -206,6 +225,7 @@ class EntityGraph:
         self._adj: Dict[str, Dict[str, float]] = {}
         self._texts: Dict[str, str] = {}
         self._members: Dict[str, List[str]] = {}
+        self._entity_passages: Dict[str, set] = {}
 
     def add_passage(self, passage_id: str, text: str, entities: Sequence[str]) -> None:
         """Adds a passage and links its (deduped) entities pairwise."""
@@ -218,6 +238,7 @@ class EntityGraph:
         self._members[passage_id] = ordered
         for entity in ordered:
             self._adj.setdefault(entity, {})
+            self._entity_passages.setdefault(entity, set()).add(passage_id)
         for i, left in enumerate(ordered):
             for right in ordered[i + 1 :]:
                 self._adj[left][right] = self._adj[left].get(right, 0.0) + 1.0
@@ -239,7 +260,7 @@ class EntityGraph:
 
     def passages(self, entity: str) -> List[str]:
         """Sorted passage ids mentioning the entity."""
-        return sorted(pid for pid, ents in self._members.items() if entity in ents)
+        return sorted(self._entity_passages.get(entity, ()))
 
     def degree_centrality(self) -> Dict[str, float]:
         """Computes degree centrality scores for all entity nodes."""
@@ -288,14 +309,12 @@ def summarize_communities(
         entities = sorted(set(community))
         if not entities:
             raise ValueError(f"community {idx} is empty")
-        unknown = [e for e in entities if e not in graph.nodes()]
+        unknown = [e for e in entities if e not in graph._adj]
         if unknown:
             raise ValueError(f"community {idx} holds unknown entities {unknown}")
-        seen: List[str] = []
+        seen: set = set()
         for entity in entities:
-            for pid in graph.passages(entity):
-                if pid not in seen:
-                    seen.append(pid)
+            seen.update(graph._entity_passages.get(entity, ()))
         texts = [graph._texts[pid] for pid in sorted(seen)]
         out[idx] = summarize(entities, texts)
     return out

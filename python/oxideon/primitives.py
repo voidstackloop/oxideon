@@ -46,17 +46,27 @@ _builtin_abs = abs
 _builtin_sum = sum
 
 _GLOBAL_GRAD_ENABLED: bool = True
+try:  # the native ops' own (thread-local) switch; an older compiled extension lacks it
+    from .oxideon import _set_grad_mode as _native_set_grad_mode, _grad_mode as _native_grad_mode
+except ImportError:
+    _native_set_grad_mode = _native_grad_mode = None
 
 
 def is_grad_enabled() -> bool:
     """Returns True if autograd graph construction is active on the current thread."""
+    if _native_grad_mode is not None:
+        return _native_grad_mode()
     return _GLOBAL_GRAD_ENABLED
 
 
 def _set_grad_enabled_impl(mode: bool) -> bool:
+    # The switch must reach the native ops: it used to set only this Python flag, so inside `no_grad` every native op
+    # still recorded the graph (results had requires_grad=True and backward reached the parameters).
     global _GLOBAL_GRAD_ENABLED
-    prev = _GLOBAL_GRAD_ENABLED
+    prev = is_grad_enabled()
     _GLOBAL_GRAD_ENABLED = bool(mode)
+    if _native_set_grad_mode is not None:
+        _native_set_grad_mode(bool(mode))
     return prev
 
 
@@ -67,7 +77,7 @@ def _set_grad_enabled_impl(mode: bool) -> bool:
 class Size(tuple):
     """Multi-dimensional tensor shape representation supporting dual tuple and sequence operations."""
     def __repr__(self) -> str:
-        return f"Size([{', '.join(str(x) for x in self)}])"
+        return f"{type(self).__name__}([{', '.join(str(x) for x in self)}])"
 
     def __eq__(self, other: Any) -> bool:
         if isinstance(other, (tuple, list)):
@@ -211,7 +221,7 @@ _NATIVE_DTYPE_TO_NUMPY = {
     "i16": np.int16, "i8": np.int8, "u16": np.uint16, "u32": np.uint32, "u64": np.uint64,
 }
 
-# Native dtype tag -> torch-style class infix for Tensor.type().
+# Native dtype tag -> conventional class infix for Tensor.type.
 _NATIVE_DTYPE_TO_TYPE_NAME = {
     "f32": "Float", "f64": "Double", "f16": "Half", "bf16": "BFloat16",
     "i32": "Int", "i64": "Long", "u8": "Byte", "bool": "Bool",
@@ -791,7 +801,7 @@ class set_grad_enabled:
     """Context manager controlling automatic differentiation state (use with `with`).
 
     Deliberate divergence: construction is pure (no side effect until entered),
-    while torch applies a bare `set_grad_enabled(mode)` call eagerly/globally.
+    while the reference library applies a bare `set_grad_enabled(mode)` call eagerly/globally.
     Pinned by `test_set_grad_enabled_construction_pure_and_nesting`.
     """
     def __init__(self, mode: bool):
@@ -858,29 +868,29 @@ class Function:
 
         any_requires_grad = _builtin_any(getattr(a, "requires_grad", False) for a in args)
         if any_requires_grad and is_grad_enabled() and isinstance(out, _Tensor):
-            out = out.clone().requires_grad_(True)
+            # A real node in the native graph: gradients reach the inputs however the output is used afterwards.
+            from .oxideon import _function_node
+            tensor_pos = [i for i, a in enumerate(args) if isinstance(a, _Tensor)]
 
-            def _custom_backward(grad_output):
-                if not isinstance(grad_output, _Tensor):
-                    grad_output = tensor(grad_output, dtype=out.dtype, device=out.device)
-                grad_inputs = cls.backward(ctx, grad_output)
-                if not isinstance(grad_inputs, (tuple, list)):
-                    grad_inputs = (grad_inputs,)
+            def _node_backward(grad_output):
+                with enable_grad():  # backward may recompute (activation checkpointing) and differentiate again
+                    grads = cls.backward(ctx, grad_output)
+                if not isinstance(grads, (tuple, list)):
+                    grads = (grads,)
+                out_grads = []
+                for i in tensor_pos:
+                    g = grads[i] if i < len(grads) else None
+                    if g is not None:
+                        if not isinstance(g, _Tensor):
+                            g = tensor(g, dtype=args[i].dtype, device=args[i].device)
+                        for h in list(_TENSOR_HOOKS_MAP.get(id(args[i]), {}).values()):  # hooks on the inputs
+                            ret = h(g)
+                            if ret is not None:
+                                g = ret
+                    out_grads.append(g)
+                return out_grads
 
-                for i, arg in enumerate(args):
-                    if i < len(grad_inputs) and getattr(arg, "requires_grad", False):
-                        g = grad_inputs[i]
-                        if g is not None:
-                            if not isinstance(g, _Tensor):
-                                g = tensor(g, dtype=arg.dtype, device=arg.device)
-                            if id(arg) in _TENSOR_HOOKS_MAP:
-                                for h in list(_TENSOR_HOOKS_MAP[id(arg)].values()):
-                                    ret = h(g)
-                                    if ret is not None:
-                                        g = ret
-                            arg.grad = (arg.grad + g) if arg.grad is not None else g
-
-            _CUSTOM_BACKWARD_MAP[id(out)] = _custom_backward
+            return _function_node(out, [args[i] for i in tensor_pos], _node_backward)
 
         return out
 
@@ -915,7 +925,7 @@ class _AutogradModule:
                 raise RuntimeError("element 0 of tensors does not require grad and does not have a grad_fn")
 
         if not any(id(out) in _CUSTOM_BACKWARD_MAP for out in out_list):
-            # Like torch.autograd.grad: the gradients are returned, never accumulated into (or read from) `.grad`,
+            # Like grad: the gradients are returned, never accumulated into (or read from) `.grad`,
             # and `inputs` may be intermediate tensors, not only leaves.
             targets = []
             for idx, out in enumerate(out_list):
@@ -1636,8 +1646,12 @@ def sign(input: _Tensor) -> _Tensor:
     return input.sign() if hasattr(input, "sign") else _from_numpy(np.sign(_to_np(input)))
 
 
-def round(input: _Tensor) -> _Tensor:
-    """Rounds elements of input to the nearest integer."""
+def round(input: _Tensor, decimals: int = 0) -> _Tensor:
+    """Rounds elements to the nearest integer (half to even), or to `decimals` decimal places as the reference
+    library does (round(x * 10**decimals) / 10**decimals)."""
+    if decimals:
+        scale = 10.0 ** int(decimals)
+        return round(input * scale) / scale
     return input.round() if hasattr(input, "round") else _from_numpy(np.round(_to_np(input)))
 
 
@@ -1689,6 +1703,8 @@ def squeeze(input: _Tensor, dim: Optional[int] = None) -> _Tensor:
     """Returns a tensor with all dimensions of input of size 1 removed, or a specific dim."""
     if dim is not None:
         return input.squeeze(dim)
+    if isinstance(input, _Tensor):  # a reshape keeps the gradient (the numpy path dropped it)
+        return input.reshape([int(v) for v in input.shape if int(v) != 1])
     arr = _to_np(input)
     return _from_numpy(_contig(np.squeeze(arr)))
 
@@ -1780,10 +1796,24 @@ def gather(input: _Tensor, dim: int, index: _Tensor) -> _Tensor:
     return input.gather(dim, index)
 
 
-def scatter(input: _Tensor, dim: int, index: _Tensor, src: _Tensor) -> _Tensor:
-    """Writes all values from tensor src into input at the specified index positions."""
-    # Native engine (differentiable); the old numpy path broke autograd.
-    return input.scatter(dim, index, src)
+def scatter(input: _Tensor, dim: int, index: _Tensor, src: _Tensor, reduce: Optional[str] = None) -> _Tensor:
+    """Writes all values from tensor src into input at the specified index positions. `reduce='add'` or
+    `'multiply'` accumulates instead of overwriting (the reference library's form; 'multiply' is not differentiable)."""
+    if reduce is None:
+        # Native engine (differentiable); the old numpy path broke autograd.
+        return input.scatter(dim, index, src)
+    if reduce == "add":
+        return input.scatter_add(dim, index, src)
+    if reduce != "multiply":
+        raise ValueError(f"scatter: reduce must be 'add' or 'multiply', got {reduce!r}")
+    out = np.array(_to_np(input), copy=True)
+    idx = np.asarray(_to_np(index)).astype(np.int64)
+    vals = np.asarray(_to_np(src))
+    vals = vals[tuple(slice(0, n) for n in idx.shape)] if vals.ndim else np.full(idx.shape, vals)
+    pos = list(np.indices(idx.shape))
+    pos[dim if dim >= 0 else out.ndim + dim] = idx
+    np.multiply.at(out, tuple(pos), vals.astype(out.dtype))
+    return _from_numpy(_contig(out))
 
 
 def scatter_add(input: _Tensor, dim: int, index: _Tensor, src: _Tensor) -> _Tensor:
@@ -1793,7 +1823,11 @@ def scatter_add(input: _Tensor, dim: int, index: _Tensor, src: _Tensor) -> _Tens
 
 
 def index_select(input: _Tensor, dim: int, index: _Tensor) -> _Tensor:
-    """Returns a new tensor which indexes the input tensor along dimension dim using index."""
+    """Returns a new tensor which indexes the input tensor along dimension dim using index (a differentiable native
+    gather; it used to go through numpy and drop the gradient)."""
+    if isinstance(input, _Tensor):
+        idx = _to_np(index).astype(np.int64).reshape(-1)
+        return input.index_select(dim if dim >= 0 else len(input.shape) + dim, _from_numpy(_contig(idx)))
     arr = _to_np(input)
     idx = _to_np(index).astype(int).reshape(-1)
     res = np.take(arr, idx, axis=dim)
@@ -1828,7 +1862,7 @@ def where(
             return v
         if ref is None:
             return tensor(v).to(cond.device) if str(cond.device) != "cpu" else tensor(v)
-        # a Python number takes the other operand's dtype (a float on an integer tensor gives float32, like PyTorch)
+        # a Python number takes the other operand's dtype (a float on an integer tensor gives float32)
         floaty = ref.dtype in ("f16", "bf16", "f32", "f64")
         dt = ref.dtype if (floaty or not isinstance(v, float)) else "f32"
         t = tensor(v, dtype=dt)
@@ -2044,15 +2078,17 @@ def _check_sort_dim(dim, nd: int) -> int:
     return ax
 
 
-def sort(input: _Tensor, dim: int = -1, descending: bool = False) -> Tuple[_Tensor, _Tensor]:
-    """Sorts the elements of the input tensor along a given dimension in ascending or descending order by value."""
+def sort(input: _Tensor, dim: int = -1, descending: bool = False, stable: bool = False) -> Tuple[_Tensor, _Tensor]:
+    """Sorts the elements of the input tensor along a given dimension in ascending or descending order by value.
+    The sort is always stable, so `stable` is accepted for compatibility."""
     _check_sort_dim(dim, len(input.shape))
     # Native engine: stable ties, differentiable values, i64-exact.
     return input.sort(dim, descending=descending)
 
 
-def argsort(input: _Tensor, dim: int = -1, descending: bool = False) -> _Tensor:
-    """Returns the indices that sort a tensor along a given dimension in ascending or descending order."""
+def argsort(input: _Tensor, dim: int = -1, descending: bool = False, stable: bool = False) -> _Tensor:
+    """Returns the indices that sort a tensor along a given dimension in ascending or descending order (always
+    stable; `stable` is accepted for compatibility)."""
     _check_sort_dim(dim, len(input.shape))
     return input.argsort(dim, descending=descending)
 
@@ -2087,36 +2123,58 @@ def topk(input: _Tensor, k: int, dim: int = -1, largest: bool = True, sorted: bo
 def kthvalue(input: _Tensor, k: int, dim: int = -1, keepdim: bool = False) -> Tuple[_Tensor, _Tensor]:
     """Returns the k-th smallest elements (1-based k) and their indices along dim."""
     # Pure delegation (no legacy validation shell): out-of-range k/dim raise
-    # the native RuntimeError, matching torch's error type.
+    # the native RuntimeError, matching the reference library's error type.
     return input.kthvalue(k, dim=dim, keepdim=keepdim)
 
 
-def mean(input: _Tensor, dim: Optional[int] = None, keepdim: bool = False) -> _Tensor:
-    """Returns the mean value of each row of the input tensor in the given dimension dim."""
+def mean(input: _Tensor, dim: Optional[Union[int, Sequence[int]]] = None, keepdim: bool = False) -> _Tensor:
+    """Returns the mean of all elements, or along `dim` (an int or a tuple of ints). Differentiable (with `dim` it
+    used to go through numpy and silently drop the gradient)."""
     if dim is None:
         return input.mean()
-    arr = _to_np(input)
-    res = np.mean(arr, axis=dim, keepdims=keepdim)
-    return _from_numpy(_contig(res))
+    return input.mean(dim=dim, keepdim=keepdim)
 
 
-def sum(input: _Tensor, dim: Optional[int] = None, keepdim: bool = False) -> _Tensor:
-    """Returns the sum of all elements in the input tensor, or along dim."""
+def sum(input: _Tensor, dim: Optional[Union[int, Sequence[int]]] = None, keepdim: bool = False) -> _Tensor:
+    """Returns the sum of all elements, or along `dim` (an int or a tuple of ints). Differentiable (with `dim` it
+    used to go through numpy and silently drop the gradient)."""
     if dim is None:
         return input.sum()
-    arr = _to_np(input)
-    res = np.sum(arr, axis=dim, keepdims=keepdim)
-    return _from_numpy(_contig(res))
+    return input.sum(dim=dim, keepdim=keepdim)
 
 
-def var(input: _Tensor, dim: Optional[int] = None, unbiased: bool = True, keepdim: bool = False) -> _Tensor:
-    """Returns the variance of each row of the input tensor in the given dimension dim."""
-    return input.var(dim=dim, unbiased=unbiased, keepdim=keepdim)
+def prod(input: _Tensor, dim: Optional[int] = None, keepdim: bool = False) -> _Tensor:
+    """Product of all elements, or along `dim` (differentiable; the top-level function was missing)."""
+    if dim is None:
+        return input.prod()
+    return input.prod(dim=dim, keepdim=keepdim)
 
 
-def std(input: _Tensor, dim: Optional[int] = None, unbiased: bool = True, keepdim: bool = False) -> _Tensor:
-    """Returns the standard-deviation of each row of the input tensor in the given dimension dim."""
-    return input.std(dim=dim, unbiased=unbiased, keepdim=keepdim)
+def _reduced_count(input: _Tensor, dim: Any) -> int:
+    shape = [int(v) for v in input.shape]
+    if dim is None:
+        return int(np.prod(shape)) if shape else 1
+    dims = [dim] if isinstance(dim, (int, np.integer)) else list(dim)
+    return int(np.prod([shape[d] for d in dims])) if dims else 1
+
+
+def var(input: _Tensor, dim: Optional[int] = None, unbiased: bool = True, keepdim: bool = False, *,
+        correction: Optional[float] = None) -> _Tensor:
+    """Variance over `dim` with Bessel-style `correction` (divides by N - correction; `unbiased` is correction 1 or 0)."""
+    if correction is None or float(correction) in (0.0, 1.0):
+        u = unbiased if correction is None else bool(float(correction))
+        return input.var(dim=dim, unbiased=u, keepdim=keepdim)
+    n = _reduced_count(input, dim)
+    return input.var(dim=dim, unbiased=False, keepdim=keepdim) * (n / (n - float(correction)))
+
+
+def std(input: _Tensor, dim: Optional[int] = None, unbiased: bool = True, keepdim: bool = False, *,
+        correction: Optional[float] = None) -> _Tensor:
+    """Standard deviation over `dim` with Bessel-style `correction` (see `var`)."""
+    if correction is None or float(correction) in (0.0, 1.0):
+        u = unbiased if correction is None else bool(float(correction))
+        return input.std(dim=dim, unbiased=u, keepdim=keepdim)
+    return var(input, dim=dim, keepdim=keepdim, correction=correction).sqrt()
 
 
 def cartesian_prod(*tensors: Any) -> _Tensor:
@@ -2196,17 +2254,21 @@ def atleast_3d(*tensors: Union[_Tensor, Any]) -> Union[_Tensor, Tuple[_Tensor, .
 
 
 def column_stack(tensors: Sequence[_Tensor]) -> _Tensor:
-    """Stacks 1D or 2D tensors horizontally (column-wise)."""
+    """Stacks tensors as columns: 0-D and 1-D tensors become [n, 1] columns, others are joined along dim 1
+    (differentiable; it went through numpy)."""
+    if _builtin_any(isinstance(t, _Tensor) for t in tensors):
+        cols = []
+        for t in tensors:
+            t = t if isinstance(t, _Tensor) else tensor(t)
+            cols.append(t.reshape([-1, 1]) if len(t.shape) <= 1 else t)
+        return cat(cols, 1)
     arrays = [_to_np(t) for t in tensors]
-    res = np.column_stack(arrays)
-    return _from_numpy(_contig(res, dtype=tensors[0].to_numpy().dtype))
+    return _from_numpy(_contig(np.column_stack(arrays)))
 
 
 def row_stack(tensors: Sequence[_Tensor]) -> _Tensor:
-    """Stacks tensors vertically (row-wise)."""
-    arrays = [_to_np(t) for t in tensors]
-    res = np.row_stack(arrays)
-    return _from_numpy(_contig(res, dtype=tensors[0].to_numpy().dtype))
+    """Stacks tensors vertically (row-wise); the same as `vstack` (differentiable)."""
+    return vstack(tensors)
 
 
 def vstack(tensors: Sequence[_Tensor]) -> _Tensor:
@@ -2253,7 +2315,9 @@ def block_diag(*tensors: Any) -> _Tensor:
 
 
 def diagflat(input: _Tensor, offset: int = 0) -> _Tensor:
-    """Creates a two-dimensional tensor with the flattened input placed along the diagonal."""
+    """Creates a two-dimensional tensor with the flattened input placed along the diagonal (differentiable)."""
+    if isinstance(input, _Tensor):
+        return diag_embed(input.reshape([-1]), offset=int(offset))
     arr = _to_np(input).reshape(-1)
     res = np.diagflat(arr, k=offset)
     return _from_numpy(_contig(res, dtype=input.to_numpy().dtype))
@@ -2290,7 +2354,13 @@ def diag_indices(n: int, ndim: int = 2) -> Tuple[_Tensor, ...]:
 
 
 def narrow(input: _Tensor, dim: int, start: int, length: int) -> _Tensor:
-    """Returns a new tensor that is a narrowed version of input along dimension dim."""
+    """Returns a new tensor that is a narrowed version of input along dimension dim (differentiable; a negative
+    start counts from the end)."""
+    if isinstance(input, _Tensor):
+        nd = len(input.shape)
+        d = int(dim) % nd if nd else 0
+        st = int(start) + (int(input.shape[d]) if int(start) < 0 else 0)
+        return input.narrow(d, st, int(length))
     arr = _to_np(input)
     sl = [slice(None)] * arr.ndim
     sl[dim] = slice(start, start + length)
@@ -2299,7 +2369,15 @@ def narrow(input: _Tensor, dim: int, start: int, length: int) -> _Tensor:
 
 
 def select(input: _Tensor, dim: int, index: int) -> _Tensor:
-    """Slices the input tensor along the selected dimension at the given index."""
+    """Slices the input tensor along the selected dimension at the given index (differentiable)."""
+    if isinstance(input, _Tensor):
+        nd = len(input.shape)
+        d = int(dim) % nd
+        size = int(input.shape[d])
+        i = int(index) + (size if int(index) < 0 else 0)
+        if not 0 <= i < size:
+            raise IndexError(f"select(): index {index} out of range for dimension {dim} of size {size}")
+        return input.narrow(d, i, 1).reshape([int(v) for k, v in enumerate(input.shape) if k != d])
     arr = _to_np(input)
     sl = [slice(None)] * arr.ndim
     sl[dim] = index
@@ -2352,7 +2430,7 @@ def gradient(input: _Tensor, spacing: Any = 1.0, dim: Optional[Union[int, Sequen
     if isinstance(spacing, (list, tuple)):
         if len(spacing) != len(dims):
             raise RuntimeError(
-                "torch.gradient expected spacing to be unspecified, a scalar, "
+                "gradient expected spacing to be unspecified, a scalar, "
                 f"or a list of len {len(dims)} (got len {len(spacing)})")
         per_dim = list(spacing)
     elif isinstance(spacing, _Tensor):
@@ -2375,7 +2453,7 @@ def gradient(input: _Tensor, spacing: Any = 1.0, dim: Optional[Union[int, Sequen
 def trapz(y: _Tensor, x: Optional[_Tensor] = None, dx: Optional[float] = None, dim: int = -1) -> _Tensor:
     """Integrates along the given axis using the composite trapezoidal rule."""
     # Native kernels (differentiable in y, and in x for coordinates). x and
-    # dx are mutually exclusive, like torch (dx=None detects "given").
+    # dx are mutually exclusive (dx=None detects "given").
     if x is not None and dx is not None:
         raise TypeError("trapezoid() got both x and dx (mutually exclusive)")
     if x is not None:
@@ -2432,19 +2510,26 @@ arctan2 = atan2
 
 
 def logaddexp(input: _Tensor, other: _Tensor) -> _Tensor:
-    """Logarithm of the sum of exponentiations of the inputs."""
-    a = _to_np(input)
-    b = _to_np(other)
-    res = np.logaddexp(a, b)
-    return _from_numpy(_contig(res, dtype=input.to_numpy().dtype))
+    """log(exp(a) + exp(b)), computed stably as max(a, b) + log1p(exp(-|a - b|)). Differentiable (it went through
+    numpy and dropped the gradient); infinite inputs take the exact numpy value."""
+    a = input if isinstance(input, _Tensor) else _from_numpy(_contig(np.asarray(input, dtype=np.float64)))
+    b = other if isinstance(other, _Tensor) else _from_numpy(_contig(np.asarray(other, dtype=np.float64))).to(a.dtype)
+    an, bn = _to_np(a), _to_np(b)
+    if not (np.isfinite(an).all() and np.isfinite(bn).all()):
+        return _from_numpy(_contig(np.logaddexp(an, bn), dtype=an.dtype))
+    gap = (a - b).abs()
+    return (a + b + gap) * 0.5 + (gap * -1.0).exp().log1p()
 
 
 def logaddexp2(input: _Tensor, other: _Tensor) -> _Tensor:
-    """Logarithm of the sum of exponentiations of the inputs in base-2."""
-    a = _to_np(input)
-    b = _to_np(other)
-    res = np.logaddexp2(a, b)
-    return _from_numpy(_contig(res, dtype=input.to_numpy().dtype))
+    """log2(2**a + 2**b), differentiable (see `logaddexp`)."""
+    ln2 = math.log(2.0)
+    a = input if isinstance(input, _Tensor) else _from_numpy(_contig(np.asarray(input, dtype=np.float64)))
+    b = other if isinstance(other, _Tensor) else _from_numpy(_contig(np.asarray(other, dtype=np.float64))).to(a.dtype)
+    an, bn = _to_np(a), _to_np(b)
+    if not (np.isfinite(an).all() and np.isfinite(bn).all()):
+        return _from_numpy(_contig(np.logaddexp2(an, bn), dtype=an.dtype))
+    return logaddexp(a * ln2, b * ln2) * (1.0 / ln2)
 
 
 def hypot(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
@@ -2457,44 +2542,99 @@ def hypot(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
     return _from_numpy(_contig(res, dtype=input.to_numpy().dtype))
 
 
+def _sum_to_shape(g: np.ndarray, shape: Tuple[int, ...]) -> np.ndarray:
+    """Sums a broadcast gradient back to `shape`."""
+    while g.ndim > len(shape):
+        g = g.sum(axis=0)
+    for ax, n in enumerate(shape):
+        if n == 1 and g.shape[ax] != 1:
+            g = g.sum(axis=ax, keepdims=True)
+    return g
+
+
+def _graft(value: np.ndarray, like: _Tensor, terms: Sequence[Tuple[Any, np.ndarray]]) -> _Tensor:
+    """The exact numpy `value` as a graph node whose gradient to each tensor t in `terms` is grad * slope (summed
+    back over broadcasting). Used for piecewise ops (fmod, remainder, copysign, fmax, fmin) whose closed forms lose
+    precision or turn NaN / inf into NaN."""
+    out = _from_numpy(_contig(value)).to(like.dtype)
+    live = [(t, np.asarray(slope, dtype=np.float64)) for t, slope in terms
+            if isinstance(t, _Tensor) and getattr(t, "requires_grad", False)]
+    if not live or not is_grad_enabled():
+        return out
+    from .oxideon import _function_node
+
+    def backward(grad_output):
+        g = np.asarray(_to_np(grad_output), dtype=np.float64)
+        return [_from_numpy(_contig(_sum_to_shape(g * slope, tuple(int(v) for v in t.shape)))).to(t.dtype) for t, slope in live]
+
+    return _function_node(out, [t for t, _ in live], backward)
+
+
 def copysign(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
-    """Creates a new floating-point tensor with the magnitude of input and the sign of other."""
+    """Creates a new floating-point tensor with the magnitude of input and the sign of other. The gradient reaches
+    `input` (+-1, 0 at input == 0, as the reference library); it used to be dropped."""
     a = _to_np(input)
     b = _to_np(other) if isinstance(other, _Tensor) else float(other)
     res = np.copysign(a, b)
-    return _from_numpy(_contig(res, dtype=input.to_numpy().dtype))
+    if not isinstance(input, _Tensor):
+        return _from_numpy(_contig(res, dtype=a.dtype))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        slope = np.where(a == 0, 0.0, res / np.where(a == 0, 1.0, a))
+    return _graft(res.astype(a.dtype), input, [(input, slope)])
+
+
+def _fminmax(input: Any, other: Any, take_input: Callable[[np.ndarray, np.ndarray], np.ndarray], np_fn: Callable) -> _Tensor:
+    a, b = np.asarray(_to_np(input)), np.asarray(_to_np(other))
+    value = np_fn(a, b)
+    if not isinstance(input, _Tensor) and not isinstance(other, _Tensor):
+        return _from_numpy(_contig(value))
+    like = input if isinstance(input, _Tensor) else other
+    # the reference library's gradient: the chosen side gets it, a NaN other sends it to input, ties split it evenly
+    a_b, b_b = np.broadcast_arrays(a, b)
+    tie = a_b == b_b
+    to_a = take_input(a_b, b_b) | np.isnan(b_b)
+    sa = np.where(tie, 0.5, to_a.astype(np.float64))
+    sb = np.where(tie, 0.5, 1.0 - to_a)
+    return _graft(np.asarray(value), like, [(input, sa), (other, sb)])
 
 
 def fmax(input: _Tensor, other: _Tensor) -> _Tensor:
-    """Computes the element-wise maximum of input and other, respecting NaNs."""
-    a = _to_np(input)
-    b = _to_np(other)
-    res = np.fmax(a, b)
-    return _from_numpy(_contig(res, dtype=input.to_numpy().dtype))
+    """Element-wise maximum that ignores NaN (a NaN loses unless both are NaN). Differentiable: the gradient goes to
+    the chosen side, as the reference library (it went through numpy and was dropped)."""
+    return _fminmax(input, other, lambda a, b: a > b, np.fmax)
 
 
 def fmin(input: _Tensor, other: _Tensor) -> _Tensor:
-    """Computes the element-wise minimum of input and other, respecting NaNs."""
-    a = _to_np(input)
-    b = _to_np(other)
-    res = np.fmin(a, b)
-    return _from_numpy(_contig(res, dtype=input.to_numpy().dtype))
+    """Element-wise minimum that ignores NaN (see `fmax`)."""
+    return _fminmax(input, other, lambda a, b: a < b, np.fmin)
 
 
 def fmod(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
-    """Computes the floating-point remainder of division."""
+    """Remainder of truncated division (the sign of `input`), exact. Gradient 1 to `input` and -trunc(input / other)
+    to `other`, as the reference library (it used to be dropped)."""
     a = _to_np(input)
     b = _to_np(other) if isinstance(other, _Tensor) else float(other)
     res = np.fmod(a, b)
-    return _from_numpy(_contig(res, dtype=input.to_numpy().dtype))
+    if not isinstance(input, _Tensor) and not isinstance(other, _Tensor):
+        return _from_numpy(_contig(res, dtype=a.dtype))
+    like = input if isinstance(input, _Tensor) else other
+    with np.errstate(divide="ignore", invalid="ignore"):
+        q = np.trunc(np.asarray(a, dtype=np.float64) / np.asarray(b, dtype=np.float64))
+    return _graft(np.asarray(res), like, [(input, np.ones_like(q)), (other, -q)])
 
 
 def remainder(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
-    """Computes the Python element-wise remainder."""
+    """Python-style remainder (the sign of `other`), exact. Gradient 1 to `input` and -floor(input / other) to
+    `other`, as the reference library (it used to be dropped)."""
     a = _to_np(input)
     b = _to_np(other) if isinstance(other, _Tensor) else float(other)
     res = np.remainder(a, b)
-    return _from_numpy(_contig(res, dtype=input.to_numpy().dtype))
+    if not isinstance(input, _Tensor) and not isinstance(other, _Tensor):
+        return _from_numpy(_contig(res, dtype=a.dtype))
+    like = input if isinstance(input, _Tensor) else other
+    with np.errstate(divide="ignore", invalid="ignore"):
+        q = np.floor(np.asarray(a, dtype=np.float64) / np.asarray(b, dtype=np.float64))
+    return _graft(np.asarray(res), like, [(input, np.ones_like(q)), (other, -q)])
 
 
 def bucketize(input: _Tensor, boundaries: _Tensor, out_int32: bool = False, right: bool = False) -> _Tensor:
@@ -2532,7 +2672,7 @@ def nan_to_num(input: _Tensor, nan: float = 0.0, posinf: Optional[float] = None,
 
 def nanmean(input: _Tensor, dim: Optional[Union[int, Tuple[int, ...]]] = None, keepdim: bool = False) -> _Tensor:
     """Computes the mean of all non-NaN elements in input."""
-    # Native engine (differentiable, float only like torch). Tuple dims route
+    # Native engine (differentiable, float only). Tuple dims route
     # to the multi-axis kernel: sequential per-dim means would misweight
     # slices with different NaN counts.
     if isinstance(dim, (tuple, list)):
@@ -2551,7 +2691,7 @@ def nansum(input: _Tensor, dim: Optional[Union[int, Tuple[int, ...]]] = None, ke
 def quantile(input: _Tensor, q: Union[float, Sequence[float], _Tensor], dim: Optional[int] = None, keepdim: bool = False, interpolation: str = "linear") -> _Tensor:
     """Computes the q-th quantiles of each row of the input tensor."""
     # Native engine (differentiable). Lists/tuples convert with the input's
-    # dtype (torch rejects them outright: deliberate extension); numpy
+    # dtype (the reference library rejects them outright: deliberate extension); numpy
     # scalars coerce to float for the binding's scalar path.
     if isinstance(q, (list, tuple)):
         q = tensor(q, dtype=input.dtype)
@@ -2563,7 +2703,7 @@ def quantile(input: _Tensor, q: Union[float, Sequence[float], _Tensor], dim: Opt
 def nanquantile(input: _Tensor, q: Union[float, Sequence[float], _Tensor], dim: Optional[int] = None, keepdim: bool = False, interpolation: str = "linear") -> _Tensor:
     """Computes the q-th quantiles of each row of the input tensor, ignoring NaN values."""
     # Native engine (differentiable); list/tuple q converts with the input's
-    # dtype (torch rejects it: deliberate extension, shared with quantile).
+    # dtype (the reference library rejects it: deliberate extension, shared with quantile).
     if isinstance(q, (list, tuple)):
         q = tensor(q, dtype=input.dtype)
     elif isinstance(q, (np.floating, np.integer)):
@@ -2575,14 +2715,14 @@ def median(input: _Tensor, dim: Optional[int] = None, keepdim: bool = False) -> 
     """Returns the median of the values in input."""
     # Pure delegation (no legacy validation shell): the old numpy shim
     # averaged even counts and misindexed NaN rows; the native kernel takes
-    # torch's lower middle and propagates the first NaN.
+    # the reference library's lower middle and propagates the first NaN.
     return input.median(dim=dim, keepdim=keepdim)
 
 
 def nanmedian(input: _Tensor, dim: Optional[int] = None, keepdim: bool = False) -> Union[_Tensor, Tuple[_Tensor, _Tensor]]:
     """Returns the median of values in input, ignoring NaN values."""
     # Pure delegation (no legacy validation shell): with dim this returns a
-    # (values, indices) tuple like torch; empty reductions raise RuntimeError.
+    # (values, indices) tuple; empty reductions raise RuntimeError.
     return input.nanmedian(dim=dim, keepdim=keepdim)
 
 
@@ -2596,7 +2736,7 @@ def mode(input: _Tensor, dim: int = -1, keepdim: bool = False) -> _ModeResult:
     Ties resolve to the smallest value; indices point at its first occurrence.
     """
     # Pure delegation (drops the scipy/numpy shim, so gradients flow):
-    # out-of-range dims raise the native RuntimeError (torch: IndexError).
+    # out-of-range dims raise the native RuntimeError (the reference library: IndexError).
     values, indices = input.mode(dim=dim, keepdim=keepdim)
     return _ModeResult(values, indices)
 
@@ -2643,7 +2783,7 @@ def unique_consecutive(input: _Tensor, return_inverse: bool = False, return_coun
 
 def bincount(input: _Tensor, weights: Optional[_Tensor] = None, minlength: int = 0) -> _Tensor:
     """Counts the frequency of each value in an array of non-negative integers."""
-    # Native engine (torch parity incl. rejections; the old numpy path
+    # Native engine (reference behaviour incl. rejections; the old numpy path
     # silently flattened, cast floats, and mis-dtyped weights).
     minlength = operator.index(minlength)
     if minlength < 0:
@@ -2653,7 +2793,7 @@ def bincount(input: _Tensor, weights: Optional[_Tensor] = None, minlength: int =
 
 def histc(input: _Tensor, bins: int = 100, min: float = 0.0, max: float = 0.0) -> _Tensor:
     """Computes the histogram of a tensor."""
-    # Native engine (torch parity incl. the min == max data-range rule).
+    # Native engine (reference behaviour incl. the min == max data-range rule).
     return input.histc(bins=bins, min=min, max=max)
 
 
@@ -2784,6 +2924,10 @@ class _FunctionalAutograd:
                 cloned_in_step = tuple(inp.clone().detach().requires_grad_(True) for inp in t_inputs)
                 out_step = func(*cloned_in_step)
                 target_out = out_step[out_idx] if is_out_tuple else out_step
+                if not getattr(target_out, "requires_grad", False):  # output independent of every input
+                    for k in range(len(t_inputs)):
+                        jacs_for_out[k].append(zeros_like(t_inputs[k]))
+                    continue
 
                 grads = _AutogradModule.grad(
                     target_out,
@@ -2855,7 +2999,10 @@ class _FunctionalAutograd:
         is_tuple = isinstance(inputs, tuple)
 
         def grad_func(*inp):
-            return _FunctionalAutograd.vjp(func, inp if is_tuple else inp[0], create_graph=True, strict=strict)[1]
+            # differentiate w.r.t. the caller's leaves themselves (vjp would detach them and cut the second derivative)
+            g = _AutogradModule.grad(func(*inp), inp, create_graph=True, allow_unused=not strict)
+            g = tuple(zeros_like(x) if gi is None else gi for gi, x in zip(g, inp))
+            return g if is_tuple else g[0]
 
         val = func(*inputs) if is_tuple else func(inputs)
         _, hvp_res = _FunctionalAutograd.jvp(grad_func, inputs, v=v, create_graph=create_graph, strict=strict)
@@ -3320,7 +3467,7 @@ def _patch_tensor():
 
     # Advanced indexing and boolean masking
     def _index_array(t):
-        # Only bool and uint8 (torch legacy) index tensors act as masks;
+        # Only bool and uint8 (the reference library legacy) index tensors act as masks;
         # integer tensors are always fancy indices, even when holding 0/1.
         k = t.to_numpy()
         if k.dtype == bool or k.dtype == np.uint8:
@@ -3360,7 +3507,7 @@ def _patch_tensor():
         return arr
 
     def _advanced_getitem(x, items):
-        """NumPy/PyTorch advanced indexing built from differentiable native ops: basic parts are applied first,
+        """NumPy advanced indexing built from differentiable native ops: basic parts are applied first,
         then the index arrays become one flat gather (`index_select` on the indexed dims moved to the front)."""
         idx_items = []
         for it in items:
@@ -3397,7 +3544,7 @@ def _patch_tensor():
             elif isinstance(it, np.ndarray):
                 adv.append((cur, it))
                 cur += 1
-            else:  # unlike NumPy, PyTorch applies an integer as a plain select, even next to index arrays
+            else:  # unlike NumPy, the reference library applies an integer as a plain select, even next to index arrays
                 y = orig_getitem(y, (slice(None),) * cur + (int(it),))
         if not adv:
             return y
@@ -3468,7 +3615,7 @@ def _patch_tensor():
     def _type(self, dtype=None):
         if dtype is None:
             # Native Tensor.dtype is a plain tag string ('f32', ...), which has
-            # no .name attribute; map it to the torch-style class name.
+            # no .name attribute; map it to the conventional class name.
             dt = self.dtype
             key = dt.name if isinstance(dt, _dtype_class) else str(dt)
             return f"oxideon.{_NATIVE_DTYPE_TO_TYPE_NAME.get(key, key)}Tensor"
@@ -3621,7 +3768,7 @@ def _patch_tensor():
         retain_graph: Optional[bool] = None,
         create_graph: bool = False,
     ) -> None:
-        # retain_graph=False (explicitly) frees the graph as backward walks it, as in PyTorch; left unset, the graph is kept
+        # retain_graph=False (explicitly) frees the graph as backward walks it; left unset, the graph is kept
         # (oxideon's historical behaviour, which code that runs backward twice relies on)
         release = retain_graph is False and not create_graph
         if gradient is None:
@@ -3714,7 +3861,7 @@ def _patch_tensor():
     # method (plain tuple) and (via delegation above) the module function
     # (namedtuple). A lambda here would shadow the native method and recurse.
     # NOTE (Z33): the bincount/histc numpy-shim monkeypatches are gone; the
-    # native engine methods serve them (torch-parity rejections included).
+    # native engine methods serve them (reference behaviour rejections included).
     # NOTE (DD): no _Tensor.atan2 monkeypatch: native Rust atan2/arctan2 method serves both.
     _Tensor.heaviside = lambda self, values: heaviside(self, values)
     _Tensor.logaddexp = lambda self, other: logaddexp(self, other)
@@ -4140,7 +4287,7 @@ def index_fill(input: _Tensor, dim: int, index: _Tensor, value: Union[float, _Te
     """Fills elements of input with value along dimension dim according to index."""
     # Pure delegation: the native kernel wraps negatives, requires int64
     # vector/scalar indices, and differentiates. Tensor values coerce
-    # through item(), like torch Scalar (the old shim cast any index
+    # through item Scalar (the old shim cast any index
     # dtype/shape and cut gradients).
     if isinstance(value, _Tensor):
         value = value.item()
@@ -4163,7 +4310,7 @@ def masked_scatter(input: _Tensor, mask: _Tensor, source: _Tensor) -> _Tensor:
     """Copies elements from source into input at positions where mask is True."""
     # Pure delegation (no legacy validation shell): the native kernel
     # broadcasts the mask, requires bool masks and matching dtypes, and
-    # raises torch's RuntimeError on short sources.
+    # raises the reference library's RuntimeError on short sources.
     return input.masked_scatter(mask, source)
 
 
@@ -4275,10 +4422,10 @@ def slice_scatter(input: _Tensor, src: _Tensor, dim: int = 0, start: Optional[in
         parts = [p for p in [before, s, after] if p is not None]
         return cat(parts, dim=d)
 
-    # General strided slice scatter
-    idx_list = list(range(st, en, step))
-    idx = tensor(idx_list, dtype=int)
-    return x.scatter(d, idx, s)
+    # General strided slice: copy src's slices to positions st, st + step, ... (the 1-D index used to be passed to
+    # scatter, which needs a full-rank index, so every step > 1 failed)
+    idx = _from_numpy(np.arange(st, en, step, dtype=np.int64))
+    return index_copy(x, d, idx, s)
 
 
 _Tensor.index_copy = lambda self, dim, index, source: index_copy(self, dim, index, source)

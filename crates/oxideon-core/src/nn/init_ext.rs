@@ -1,4 +1,4 @@
-//! `torch.nn.init` features missing from the basic initializers: [`calculate_gain`], fan computation,
+//! `init` features missing from the basic initializers: [`calculate_gain`], fan computation,
 //! kaiming / xavier with explicit gain, mode and nonlinearity, [`trunc_normal`], [`constant`], [`dirac`], [`sparse`]
 //! and a generic [`eye_matrix`].
 
@@ -19,7 +19,7 @@ pub enum Nonlinearity {
     Selu,
 }
 
-/// Recommended gain of a nonlinearity (`torch.nn.init.calculate_gain`).
+/// Recommended gain of a nonlinearity.
 pub fn calculate_gain(nl: Nonlinearity) -> f64 {
     match nl {
         Nonlinearity::Linear | Nonlinearity::Sigmoid => 1.0,
@@ -30,7 +30,7 @@ pub fn calculate_gain(nl: Nonlinearity) -> f64 {
     }
 }
 
-/// `(fan_in, fan_out)` of a weight of shape `[out, in, k...]` (`torch.nn.init._calculate_fan_in_and_fan_out`).
+/// `(fan_in, fan_out)` of a weight of shape `[out, in, k...]`.
 pub fn fan_in_and_fan_out(shape: &[usize]) -> Result<(usize, usize)> {
     if shape.len() < 2 {
         return Err(Error::Msg("fan in / fan out need a tensor with at least 2 dimensions".into()));
@@ -79,7 +79,7 @@ pub fn xavier_normal_gain(shape: &[usize], gain: f64) -> Result<Tensor> {
     super::init::normal(shape, 0.0, gain * (2.0 / (fi + fo) as f64).sqrt())
 }
 
-/// Normal samples truncated to `[a, b]` by rejection (`torch.nn.init.trunc_normal_`).
+/// Normal samples truncated to `[a, b]` by rejection.
 pub fn trunc_normal(shape: &[usize], mean: f64, std: f64, a: f64, b: f64) -> Result<Tensor> {
     if a >= b || a.is_nan() || b.is_nan() || std <= 0.0 {
         return Err(Error::Msg("trunc_normal: needs a < b and a positive std".into()));
@@ -119,7 +119,7 @@ pub fn ones(shape: &[usize]) -> Result<Tensor> {
     constant(shape, 1.0)
 }
 
-/// Identity on the leading two dimensions of a 2-D shape (`torch.nn.init.eye_`).
+/// Identity on the leading two dimensions of a 2-D shape.
 pub fn eye_matrix(rows: usize, cols: usize) -> Result<Tensor> {
     let mut v = vec![0.0f32; rows * cols];
     for i in 0..rows.min(cols) {
@@ -128,7 +128,7 @@ pub fn eye_matrix(rows: usize, cols: usize) -> Result<Tensor> {
     Tensor::from_slice(&v, &[rows, cols])
 }
 
-/// Dirac delta initialization of a convolution weight `[out, in, k...]` (`torch.nn.init.dirac_`): each output channel
+/// Dirac delta initialization of a convolution weight `[out, in, k...]`: each output channel
 /// copies one input channel (repeated across `groups`).
 pub fn dirac(shape: &[usize], groups: usize) -> Result<Tensor> {
     if shape.len() < 3 || shape.len() > 5 {
@@ -153,7 +153,7 @@ pub fn dirac(shape: &[usize], groups: usize) -> Result<Tensor> {
 }
 
 /// Sparse matrix `[rows, cols]` with `ceil(sparsity * rows)` zeros per column and `N(0, std)` elsewhere
-/// (`torch.nn.init.sparse_`).
+/// 
 pub fn sparse(rows: usize, cols: usize, sparsity: f64, std: f64) -> Result<Tensor> {
     if !(0.0..=1.0).contains(&sparsity) {
         return Err(Error::Msg("sparse: sparsity must lie in [0, 1]".into()));
