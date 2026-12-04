@@ -29,8 +29,10 @@ pub fn digamma_f64(x: f64) -> f64 {
         if x == x.floor() {
             return f64::NAN;
         }
-        // Reflection: psi(1 - x) - psi(x) = pi cot(pi x).
-        return digamma_f64(1.0 - x) - PI / (PI * x).tan();
+        // Reflection: psi(1 - x) - psi(x) = pi cot(pi x), with cot's period-1 argument reduced exactly first (pi * x
+        // rounded away the distance to a pole: psi(-28 + 1e-8) was off by 3e-7 relative)
+        let r = x - x.round();
+        return digamma_f64(1.0 - x) - PI / (PI * r).tan();
     }
     let mut x = x;
     let mut acc = 0.0;
@@ -133,6 +135,10 @@ pub fn polygamma_f64(n: u32, x: f64) -> f64 {
     let nf = f64::from(n);
     let fact = libm::tgamma(nf + 1.0);
     let sign = if n % 2 == 0 { -1.0 } else { 1.0 }; // (-1)^(n+1)
+    if x == f64::INFINITY {
+        // the limit, signed (-1)^(n+1) * 0 as SciPy (the zeta series read NaN; the reference gives 0)
+        return sign * 0.0;
+    }
     if x <= 0.0 && x == x.floor() {
         return f64::INFINITY;
     }
@@ -164,6 +170,11 @@ pub fn erfinv_f64(y: f64) -> f64 {
         return y;
     }
     let (sign, a) = if y < 0.0 { (-1.0, -y) } else { (1.0, y) };
+    if a > 0.9 {
+        // erfc(x) = 1 - a, i.e. x = -ndtri((1 - a) / 2) / sqrt(2), with 1 - a exact here: the Newton refinement drifted
+        // in the tail (erfinv(1 - 1e-16) read 5.709 instead of 5.864)
+        return -sign * ndtri_f64(0.5 * (1.0 - a)) / SQRT_2;
+    }
     // initial guess (Giles 2010, single precision polynomial)
     let w = -((1.0 - a) * (1.0 + a)).ln();
     let mut x = if w < 5.0 {
@@ -227,6 +238,11 @@ pub fn ndtri_f64(p: f64) -> f64 {
     if p == 1.0 {
         return f64::INFINITY;
     }
+    if p > 0.5 {
+        // the upper half by symmetry on the exact complement 1 - p (the Halley step compared Phi(x) with p in the
+        // cancelling region near 1: 1e-9 relative off at 1 - 1e-16)
+        return -ndtri_f64(1.0 - p);
+    }
     // Acklam's rational approximation, then one Halley step with the exact cdf.
     const A: [f64; 6] = [
         -3.969_683_028_665_376e1,
@@ -285,7 +301,8 @@ pub fn log_ndtr_f64(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
-    if x > 5.0 {
+    if x > 0.0 {
+        // ln(1 - Q(x)) through ln_1p for every positive x: ln(Phi) lost ~1e-10 relative between 2 and 5
         return (-0.5 * libm::erfc(x / SQRT_2)).ln_1p();
     }
     if x > -20.0 {
@@ -421,7 +438,18 @@ fn storage_from(vals: Vec<f64>, shape: &[usize], dt: DType, like: &Tensor) -> Re
 pub(crate) fn unary(
     x: &Tensor,
     name: &'static str,
-    fwd: impl Fn(f64) -> f64,
+    fwd: impl Fn(f64) -> f64 + Send + Sync + 'static,
+    bwd: impl Fn(&Tensor, &Tensor, &Tensor) -> Result<Tensor> + Send + Sync + 'static,
+) -> Result<Tensor> {
+    unary_shared(x, name, std::sync::Arc::new(fwd), std::sync::Arc::new(bwd))
+}
+
+/// `unary` for a forward that must run exactly once (e.g. it replays pre-drawn random samples): the output is never
+/// recomputed, so the backward only supports first-order gradients through `y`.
+pub(crate) fn unary_fixed_output(
+    x: &Tensor,
+    name: &'static str,
+    fwd: impl FnMut(f64) -> f64,
     bwd: impl Fn(&Tensor, &Tensor, &Tensor) -> Result<Tensor> + Send + Sync + 'static,
 ) -> Result<Tensor> {
     let dt = float_dtype(x);
@@ -429,8 +457,35 @@ pub(crate) fn unary(
     let (storage, layout) = storage_from(vals, x.shape(), dt, x)?;
     let inp = x.to_dtype(dt)?;
     let out = Tensor::from_storage(storage.clone(), layout.clone());
+    Ok(Tensor::from_op(storage, layout, name, vec![x.clone()], move |g| Ok(vec![Some(bwd(g, &inp, &out)?)])))
+}
+
+type UnaryFwd = std::sync::Arc<dyn Fn(f64) -> f64 + Send + Sync>;
+type UnaryBwd = std::sync::Arc<dyn Fn(&Tensor, &Tensor, &Tensor) -> Result<Tensor> + Send + Sync>;
+
+fn unary_shared(x: &Tensor, name: &'static str, fwd: UnaryFwd, bwd: UnaryBwd) -> Result<Tensor> {
+    let dt = float_dtype(x);
+    // CUDA float tensors: the same f64 function on the device where one exists (it round-tripped through the host)
+    let on_device = if x.device().is_cuda() && x.dtype() == dt { x.storage().cuda_unary_f64(x.layout(), name)? } else { None };
+    let (storage, layout) = match on_device {
+        Some(s) => (s, Layout::contiguous(x.shape().to_vec())),
+        None => {
+            let vals: Vec<f64> = x.to_vec::<f64>()?.into_iter().map(|v| fwd(v)).collect();
+            storage_from(vals, x.shape(), dt, x)?
+        }
+    };
+    let inp = x.to_dtype(dt)?;
+    let out = Tensor::from_storage(storage.clone(), layout.clone());
     Ok(Tensor::from_op(storage, layout, name, vec![x.clone()], move |g| {
-        Ok(vec![Some(bwd(g, &inp, &out)?)])
+        // the saved output is detached; under create_graph the backward needs y = f(x) as a recorded node, or
+        // second derivatives of ops whose derivative is written in terms of y (erfinv, ndtri, log_ndtr, the
+        // Bessel functions, ...) raised or silently lost the dy/dx term
+        let y = if crate::tensor::is_grad_enabled() {
+            unary_shared(&inp, name, fwd.clone(), bwd.clone())?
+        } else {
+            out.clone()
+        };
+        Ok(vec![Some(bwd(g, &inp, &y)?)])
     }))
 }
 
@@ -529,7 +584,9 @@ impl Tensor {
         if p == 0 {
             return Err(Error::Msg("mvlgamma: p must be at least 1".into()));
         }
-        let c = (p * (p - 1)) as f64 / 4.0 * PI.ln();
+        // one lgamma term per dimension: a huge p looped (and built graph nodes) that many times, and p * (p - 1) overflowed
+        crate::limits::check_repeats("mvlgamma: p", p)?;
+        let c = p as f64 * (p as f64 - 1.0) / 4.0 * PI.ln();
         let mut acc = self.lgamma()?;
         for j in 1..p {
             acc = acc.add(&self.sub_scalar(j as f64 / 2.0)?.lgamma()?)?;
@@ -600,13 +657,13 @@ impl Tensor {
         )
     }
 
-    /// `self * log1p(other)` with `0 * log1p(-1) = 0`.
+    /// `self * log1p(other)` with `0 * log1p(-1) = 0`. Where `self` is 0 the logarithm is replaced by 0 before the
+    /// product, so the gradient there is 0 for both inputs (`0 * -inf` used to make the gradient for `self` NaN).
     pub fn xlog1py(&self, other: &Tensor) -> Result<Tensor> {
-        let prod = self.mul(&other.log1p()?)?;
         let zero = self.eq_tensor(&self.zeros_like()?)?;
-        let nan = other.isnan()?;
-        let keep = zero.logical_and(&nan.logical_not()?)?;
-        Tensor::where_cond(&keep, &prod.zeros_like()?, &prod)
+        let keep = zero.logical_and(&other.isnan()?.logical_not()?)?;
+        let log1p = other.log1p()?;
+        self.mul(&Tensor::where_cond(&keep, &log1p.zeros_like()?, &log1p)?)
     }
 
     /// Regularized lower incomplete gamma function `P(a, x)`; gradients flow to `x` only.

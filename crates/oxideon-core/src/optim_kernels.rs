@@ -34,6 +34,9 @@ pub fn optim_step(
     if grad.shape() != shape.as_slice() {
         return Err(Error::Msg(format!("optim_step: grad shape {:?} != param shape {shape:?}", grad.shape())));
     }
+    if let Some(out) = cuda_step(kind, param, grad, states, h)? {
+        return Ok(out);
+    }
     let mut p = param.to_vec::<f64>()?;
     let mut g = grad.to_vec::<f64>()?;
     let mut s: Vec<Vec<f64>> = states.iter().map(|t| t.to_vec::<f64>()).collect::<Result<_>>()?;
@@ -253,11 +256,18 @@ pub fn optim_step(
                     v[i] = sq[i];
                 }
             }
-            let mut u: Vec<f64> = (0..n).map(|i| g[i] / (v[i].sqrt() + eps2)).collect();
-            let un = l2(&u);
-            if clip > 0.0 && un > clip {
-                u.iter_mut().for_each(|x| *x *= clip / un);
+            // the reference algorithm (Shazeer & Stern; transformers' Adafactor): u = g / sqrt(v) (v >= eps1 > 0, so no
+            // epsilon in the denominator; eps2 only floors the parameter scale, which the caller folds into `lr`), clipped
+            // by its RMS (u / max(1, RMS(u) / d)), scaled by the step size, then averaged by the momentum. This used an
+            // L2-norm clip (a whole tensor's update shrank to norm 1), added eps2 to sqrt(v) and applied momentum before `lr`.
+            let _ = eps2;
+            let mut u: Vec<f64> = (0..n).map(|i| g[i] / v[i].sqrt()).collect();
+            if clip > 0.0 && n > 0 {
+                let rms = l2(&u) / (n as f64).sqrt();
+                let div = (rms / clip).max(1.0);
+                u.iter_mut().for_each(|x| *x /= div);
             }
+            u.iter_mut().for_each(|x| *x *= lr);
             if beta1 >= 0.0 {
                 let m = &mut s[base];
                 for i in 0..n {
@@ -269,7 +279,7 @@ pub fn optim_step(
                 if wd > 0.0 {
                     p[i] -= lr * wd * p[i];
                 }
-                p[i] -= lr * u[i];
+                p[i] -= u[i];
             }
         }
         // states: prev, step_size
@@ -318,6 +328,37 @@ pub fn optim_step(
         .map(|(t, v)| Tensor::from_slice_on(v, t.shape(), &dev)?.to_dtype(t.dtype()))
         .collect::<Result<_>>()?;
     Ok((new_p, new_states))
+}
+
+/// RMSprop, Adagrad and Lion on CUDA: one fused kernel per parameter (`optim.cu`) instead of copying the parameter,
+/// gradient and states to the host and back, which made these optimizers ~20x slower on CUDA than on the CPU for small
+/// layers. Same f64 arithmetic as the host loop. `None` (host path) for other devices, kinds, dtypes or layouts.
+fn cuda_step(kind: &str, param: &Tensor, grad: &Tensor, states: &[Tensor], h: &HashMap<String, f64>) -> Result<Option<(Tensor, Vec<Tensor>)>> {
+    if !param.device().is_cuda() || grad.device() != param.device() || states.iter().any(|t| t.device() != param.device() || t.dtype() != param.dtype()) {
+        return Ok(None);
+    }
+    let wd = opt(h, "weight_decay", 0.0);
+    let (kernel, n_states, f64s, i32s): (&str, usize, Vec<f64>, Vec<i32>) = match kind {
+        "rmsprop" => ("rmsprop_step", 3, vec![get(h, "lr")?, get(h, "alpha")?, get(h, "eps")?, opt(h, "momentum", 0.0), wd], vec![i32::from(opt(h, "centered", 0.0) != 0.0)]),
+        "adagrad" => ("adagrad_step", 1, vec![get(h, "clr")?, get(h, "eps")?, wd], vec![]),
+        "lion" => ("lion_step", 1, vec![get(h, "lr")?, get(h, "beta1")?, get(h, "beta2")?, wd], vec![]),
+        _ => return Ok(None),
+    };
+    if states.len() < n_states {
+        return Ok(None); // the host path reports the missing state
+    }
+    let (pc, gc) = (param.contiguous()?, grad.contiguous()?);
+    let sc = states[..n_states].iter().map(Tensor::contiguous).collect::<Result<Vec<_>>>()?;
+    let mut ins = vec![(pc.storage(), pc.layout()), (gc.storage(), gc.layout())];
+    ins.extend(sc.iter().map(|t| (t.storage(), t.layout())));
+    let Some(outs) = crate::backend::Storage::cuda_optim_elementwise(kernel, &ins, 1 + n_states, &f64s, &i32s)? else {
+        return Ok(None);
+    };
+    let mut it = outs.into_iter().map(|s| Tensor::from_storage(s, crate::layout::Layout::contiguous(param.shape().to_vec())));
+    let new_p = it.next().expect("one output per tensor");
+    let mut new_states: Vec<Tensor> = it.zip(&states[..n_states]).map(|(t, old)| t.reshape(old.shape())).collect::<Result<_>>()?;
+    new_states.extend(states[n_states..].iter().cloned());
+    Ok(Some((new_p, new_states)))
 }
 
 #[cfg(test)]

@@ -83,6 +83,15 @@ pub fn scope(name: &'static str, shape: &[usize]) -> Option<Scope> {
     Some(Scope { name: name.to_string(), category: "op", shape: shape.to_vec(), start: Instant::now() })
 }
 
+/// [`scope`] with a computed name (built only while a profile is running), e.g. `"matmul_backward"`.
+#[inline]
+pub fn scope_with(name: impl FnOnce() -> String, shape: &[usize]) -> Option<Scope> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(Scope { name: name(), category: "op", shape: shape.to_vec(), start: Instant::now() })
+}
+
 /// A named range of user code (a layer, a training phase) shown next to the operations it contains.
 pub fn record_function(name: &str) -> Option<Scope> {
     if !ACTIVE.load(Ordering::Relaxed) {

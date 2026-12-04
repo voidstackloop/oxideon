@@ -824,7 +824,7 @@ def test_low_zero_grad_set_to_none_wins_over_native_zero_grad():
 
 def test_low_zero_grad_default_still_delegates():
     p = _NativeLikeParam()
-    nn.Module.zero_grad(_ParamHolder([p]))
+    nn.Module.zero_grad(_ParamHolder([p]), set_to_none=False)  # the default is now set_to_none=True, as in the reference
     assert p.zero_grad_calls == 1
     assert p.grad == [1.0, 2.0]
 
@@ -924,7 +924,7 @@ def test_low_optimizer_state_dict_returns_copies():
     opt = optim.Optimizer([p], {"lr": 0.1})
     opt.state[id(p)]["buf"] = np.ones(3)
     sd = opt.state_dict()
-    sd["state"][id(p)]["buf"][0] = 99.0
+    sd["state"][0]["buf"][0] = 99.0  # torch layout: state keyed by the param's index
     sd["param_groups"][0]["lr"] = 999.0
     assert opt.state[id(p)]["buf"][0] == 1.0
     assert opt.param_groups[0]["lr"] == 0.1
@@ -1139,7 +1139,7 @@ def test_r3_python_optimizers_reject_invalid_hparams():
         optim.RAdam([p], eps=-1.0)
     with pytest.raises(ValueError, match="alpha"):
         optim.ASGD([p], alpha=-1.0)
-    with pytest.raises(ValueError, match="parameter groups"):
+    with pytest.raises(ValueError, match="parameter group"):  # duplicate parameter (reference message) or LBFGS's one-group rule
         optim.LBFGS([{"params": [p]}, {"params": [p]}])
     # Valid configs still construct.
     optim.RMSprop([p], lr=0.01)
@@ -1235,7 +1235,9 @@ def test_r3_functional_losses_reject_bad_reduction():
     with pytest.raises(ValueError, match="reduction"):
         F.gaussian_nll_loss(x, y, v, reduction="bogus")
     with pytest.raises(ValueError, match="beta"):
-        F.smooth_l1_loss(x, y, beta=0.0)
+        F.smooth_l1_loss(x, y, beta=-0.5)
+    # beta=0 is plain L1 in the reference library (it used to raise)
+    np.testing.assert_allclose(F.smooth_l1_loss(x, y, beta=0.0).to_numpy(), F.l1_loss(x, y).to_numpy())
     # Accepted modes still work.
     assert F.smooth_l1_loss(x, y, reduction="none").to_numpy().shape == (2,)
     assert F.smooth_l1_loss(x, y, reduction="mean").to_numpy().size == 1

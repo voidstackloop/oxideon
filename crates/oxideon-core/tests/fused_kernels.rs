@@ -53,11 +53,12 @@ fn per_image_convolution_matches_the_autograd_path() {
             close(&format!("stride {stride:?} padding {padding:?} dilation {dilation:?} bias {}", bias.is_some()), &fast, &slow, 2e-5);
         }
     }
-    // a strided view of the input falls back and still agrees
+    // a strided view of the input falls back and still agrees, to the tolerance above: the fallback's matrix product and the
+    // direct kernel add the 27 terms in different orders (at 1e-6 the test pinned one rounding pattern of the small products)
     let x = img(&[2, 3, 8, 8], 5.0);
     let w = img(&[2, 3, 3, 3], 6.0);
     let v = x.transpose(2, 3).unwrap();
-    close("view", &v.conv2d(&w, None, (1, 1), (1, 1), (1, 1)).unwrap(), &v.contiguous().unwrap().conv2d(&w, None, (1, 1), (1, 1), (1, 1)).unwrap(), 1e-6);
+    close("view", &v.conv2d(&w, None, (1, 1), (1, 1), (1, 1)).unwrap(), &v.contiguous().unwrap().conv2d(&w, None, (1, 1), (1, 1), (1, 1)).unwrap(), 2e-5);
 }
 
 #[test]

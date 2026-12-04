@@ -87,9 +87,12 @@ def test_batch_mean_loss_modules_honor_sum_reduction():
     total = nn.NLLLoss(reduction="sum")(log_probs, labels).item()
     assert total == pytest.approx(mean * 2)
     probs = ox.from_numpy(np.array([[0.6, 0.3, 0.1], [0.2, 0.7, 0.1]], dtype=np.float32))
+    # torch: KLDivLoss 'mean' averages over every element, 'batchmean' over the batch
     mean = nn.KLDivLoss()(log_probs, probs).item()
+    batchmean = nn.KLDivLoss(reduction="batchmean")(log_probs, probs).item()
     total = nn.KLDivLoss(reduction="sum")(log_probs, probs).item()
-    assert total == pytest.approx(mean * 2)
+    assert total == pytest.approx(mean * 6)
+    assert total == pytest.approx(batchmean * 2)
 
 
 def test_loss_modules_reject_bad_reduction_loudly():
@@ -97,12 +100,12 @@ def test_loss_modules_reject_bad_reduction_loudly():
     y = ox.from_numpy(np.zeros((2, 2), dtype=np.float32))
     with pytest.raises(ValueError, match="reduction"):
         nn.MSELoss(reduction="bogus")(x, y)
-    # Native kernels return reduced scalars, so 'none' cannot be honored.
     with pytest.raises(ValueError, match="reduction"):
-        nn.MSELoss(reduction="none")(x, y)
-    # Mean-only modules must not silently swallow a 'sum' request either.
-    with pytest.raises(ValueError, match="reduction"):
-        nn.TripletMarginLoss(reduction="sum")(x, y, x)
+        nn.TripletMarginLoss(reduction="bogus")(x, y, x)
+    # 'none' and 'sum' are honoured (they used to be refused)
+    assert nn.MSELoss(reduction="none")(x, y).to_numpy().shape == (2, 2)
+    assert nn.TripletMarginLoss(reduction="sum")(x, y, x).item() == pytest.approx(
+        2 * nn.TripletMarginLoss()(x, y, x).item())
 
 
 def test_bce_loss_applies_tensor_weight_before_reduction():

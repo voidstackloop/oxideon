@@ -301,23 +301,28 @@ def resample(waveform: Any, orig_freq: int, new_freq: int) -> _Tensor:
 
 def compute_deltas(spec: Any, win_length: int = 5) -> _Tensor:
     """Computes delta (differential) coefficients over time for a spectrogram."""
+    win_length = int(win_length)
+    if win_length < 3:
+        raise ValueError(f"compute_deltas: win_length must be >= 3, got {win_length}")
     arr = _to_np(spec).astype(np.float32)
-    half_win = win_length // 2
-    denom = 2 * sum(i * i for i in range(1, half_win + 1))
-    kernel = np.arange(-half_win, half_win + 1, dtype=np.float32)
-
-    # Convolve along time axis (-1)
-    pad_width = [(0, 0)] * (arr.ndim - 1) + [(half_win, half_win)]
-    padded = np.pad(arr, pad_width, mode="edge")
-
-    # Apply sliding dot product
-    deltas = np.zeros_like(arr)
     t_len = arr.shape[-1]
-    for t in range(t_len):
-        patch = padded[..., t : t + win_length]
-        deltas[..., t] = np.sum(patch * kernel, axis=-1) / denom
-
-    return _from_numpy(np.ascontiguousarray(deltas, dtype=np.float32))
+    # edge padding beyond the signal only repeats the end values, so offsets past t_len contribute like offset t_len;
+    # the denominator has a closed form (a huge win_length used to loop / allocate per window position)
+    half_win = win_length // 2
+    denom = half_win * (half_win + 1) * (2 * half_win + 1) / 3.0  # 2 * sum_{k=1}^{h} k^2
+    deltas = np.zeros(arr.shape, dtype=np.float64)
+    if t_len == 0:
+        return _from_numpy(np.ascontiguousarray(deltas, dtype=np.float32))
+    idx = np.arange(t_len)
+    for k in range(1, min(half_win, t_len) + 1):
+        fwd = arr[..., np.minimum(idx + k, t_len - 1)].astype(np.float64)
+        bwd = arr[..., np.maximum(idx - k, 0)].astype(np.float64)
+        deltas += k * (fwd - bwd)
+    if half_win > t_len:
+        # offsets k > t_len see both ends clamped: x[-1] - x[0] for every t, weighted by sum_{k=t_len+1}^{h} k
+        extra = (half_win * (half_win + 1) - t_len * (t_len + 1)) / 2.0
+        deltas += extra * (arr[..., -1:].astype(np.float64) - arr[..., :1].astype(np.float64))
+    return _from_numpy(np.ascontiguousarray(deltas / denom, dtype=np.float32))
 
 
 def gain(waveform: Any, gain_db: float = 1.0) -> _Tensor:

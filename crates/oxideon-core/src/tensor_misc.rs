@@ -9,14 +9,33 @@ use crate::rng;
 use crate::tensor::Tensor;
 
 impl Tensor {
-    /// Largest element of the whole tensor as a scalar tensor.
+    /// Largest element of the whole tensor as a scalar tensor; tied maxima share the gradient evenly.
     pub fn max_all(&self) -> Result<Tensor> {
-        self.amax(&[], false)
+        let flat = self.reshape(&[self.numel()])?;
+        let v = crate::tensor::no_grad(|| flat.max_axis(0, false))?;
+        flat.evenly_distributed(v)
     }
 
-    /// Smallest element of the whole tensor as a scalar tensor.
+    /// Smallest element of the whole tensor as a scalar tensor; tied minima share the gradient evenly.
     pub fn min_all(&self) -> Result<Tensor> {
-        self.amin(&[], false)
+        let flat = self.reshape(&[self.numel()])?;
+        let v = crate::tensor::no_grad(|| flat.min_axis(0, false))?;
+        flat.evenly_distributed(v)
+    }
+
+    /// `value` (a scalar picked out of `self` with no gradient recorded) as a differentiable full reduction whose gradient
+    /// is shared evenly among the elements equal to it, or among the NaN elements when it is NaN: the reference rule for
+    /// `max()`, `min()` and `median()` without a dimension (one arbitrary tied element used to get all of it).
+    pub(crate) fn evenly_distributed(&self, value: Tensor) -> Result<Tensor> {
+        let value = value.detach();
+        let (inp, v) = (self.detach(), value.clone());
+        Ok(Tensor::from_op(value.storage().clone(), value.layout().clone(), "evenly_distributed", vec![self.clone()], move |g| {
+            let vb = v.reshape(&[])?.broadcast_to(inp.shape())?;
+            let hit = if v.to_dtype(DType::F64)?.item::<f64>()?.is_nan() { inp.isnan()? } else { inp.eq_tensor(&vb)? };
+            let mask = hit.to_dtype(g.dtype())?;
+            let count = mask.sum()?;
+            Ok(vec![Some(mask.div(&count)?.mul(&g.reshape(&[])?.broadcast_to(inp.shape())?)?)])
+        }))
     }
 
     /// Standard deviation of all elements.

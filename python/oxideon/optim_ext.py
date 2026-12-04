@@ -128,7 +128,7 @@ class AdEMAMix:
         eps: float = 1e-8,
         weight_decay: float = 0.0,
     ):
-        self.params = params
+        self.params = list(params)  # a generator would be exhausted after the first step
         self.lr = lr
         self.beta1 = beta1
         self.beta2 = beta2
@@ -176,15 +176,36 @@ class AdEMAMix:
 
 
 class ProdigyOptimizer:
-    """Prodigy: Adaptive Learning-Rate-Free Optimizer via D-Adaptation (Mishchenko & Defazio, 2024)."""
+    """Prodigy: Adaptive Learning-Rate-Free Optimizer via D-Adaptation (Mishchenko & Defazio, 2024), the Adam variant
+    of the reference implementation (`prodigyopt.Prodigy`): the distance estimate `d` grows from `d_init` to
+    `d_coef * sum_t (d_t/d0) dlr_t <g_t, x0 - x_t> / ||s||_1` (with `s` the `beta3`-decayed sum of `(d/d0) dlr g`), and the
+    step is Adam's with moments scaled by `d` and learning rate `lr * d` (decoupled weight decay).
 
-    def __init__(self, params: List[Parameter], lr: float = 1.0, d_init: float = 1e-4, weight_decay: float = 0.0, beta1: float = 0.9, beta2: float = 0.999):
-        self.params = params
+    It used to divide the `s` term by `sqrt(v)` and scale `s` by `1 - beta3`, which put `d` on the wrong scale and made
+    training diverge (a linear regression went from loss 2 to 2.6e5 in 100 steps with the defaults)."""
+
+    def __init__(self, params: List[Parameter], lr: float = 1.0, d_init: float = 1e-4, weight_decay: float = 0.0, beta1: float = 0.9,
+                 beta2: float = 0.999, *, beta3: Optional[float] = None, eps: float = 1e-8, d_coef: float = 1.0,
+                 growth_rate: float = float("inf"), use_bias_correction: bool = False, safeguard_warmup: bool = False):
+        if lr < 0 or d_init <= 0 or eps < 0 or weight_decay < 0:
+            raise ValueError("ProdigyOptimizer: lr, eps and weight_decay must be >= 0 and d_init > 0")
+        if not (0.0 <= beta1 < 1.0 and 0.0 <= beta2 < 1.0):
+            raise ValueError(f"ProdigyOptimizer: betas must be in [0, 1), got ({beta1}, {beta2})")
+        self.params = list(params)
         self.lr = lr
+        self.d0 = float(d_init)
         self.d = float(d_init)
+        self.d_max = float(d_init)
         self.weight_decay = weight_decay
         self.beta1 = beta1
         self.beta2 = beta2
+        self.beta3 = math.sqrt(beta2) if beta3 is None else float(beta3)
+        self.eps = eps
+        self.d_coef = d_coef
+        self.growth_rate = growth_rate
+        self.use_bias_correction = use_bias_correction
+        self.safeguard_warmup = safeguard_warmup
+        self.k = 0
         self.m: Dict[int, np.ndarray] = {}
         self.v: Dict[int, np.ndarray] = {}
         self.s: Dict[int, np.ndarray] = {}
@@ -192,40 +213,47 @@ class ProdigyOptimizer:
         self.d_numerator: float = 0.0
 
     def step(self):
-        sqrt_b2 = math.sqrt(self.beta2)
-        self.d_numerator *= sqrt_b2
+        b1, b2, b3 = self.beta1, self.beta2, self.beta3
+        bias = math.sqrt(1.0 - b2 ** (self.k + 1)) / (1.0 - b1 ** (self.k + 1)) if self.use_bias_correction else 1.0
+        d, d0 = self.d, self.d0
+        dlr = d * self.lr * bias
+        self.d_numerator *= b3
         d_denom = 0.0
-
+        live = []
         for p in self.params:
             g = _get_grad(p)
             if g is None:
                 continue
-            p_id = id(p)
-            curr_p = p.to_numpy()
-
-            if p_id not in self.m:
-                self.m[p_id] = np.zeros_like(g)
-                self.v[p_id] = np.zeros_like(g)
-                self.s[p_id] = np.zeros_like(g)
-                self.x0[p_id] = curr_p.copy()
-
-            dlr = self.lr * self.d
-            self.m[p_id] = self.beta1 * self.m[p_id] + (1.0 - self.beta1) * self.d * g
-            self.v[p_id] = self.beta2 * self.v[p_id] + (1.0 - self.beta2) * (self.d ** 2) * (g ** 2)
-            self.s[p_id] = sqrt_b2 * self.s[p_id] + (1.0 - sqrt_b2) * dlr * g
-
-            self.d_numerator += float(dlr * np.sum(g * (self.x0[p_id] - curr_p)))
-            d_denom += float(np.sum(np.abs(self.s[p_id]) / (np.sqrt(self.v[p_id]) + 1e-8)))
-
-            update = self.m[p_id] / (np.sqrt(self.v[p_id]) + self.d * 1e-8)
-            if self.weight_decay > 0.0:
-                update = update + self.weight_decay * curr_p
-            new_p = curr_p - dlr * update
-            _update_param(p, new_p)
-
-        if d_denom > 1e-12:
-            d_hat = self.d_numerator / ((1.0 - sqrt_b2) * d_denom)
-            self.d = max(self.d, float(d_hat))
+            g = np.asarray(g, dtype=np.float64)
+            pid = id(p)
+            x = np.asarray(p.to_numpy(), dtype=np.float64)
+            if pid not in self.m:
+                self.m[pid] = np.zeros_like(g)
+                self.v[pid] = np.zeros_like(g)
+                self.s[pid] = np.zeros_like(g)
+                self.x0[pid] = x.copy()
+            if self.lr > 0.0:
+                self.d_numerator += (d / d0) * dlr * float(np.dot(g.ravel(), (self.x0[pid] - x).ravel()))
+                self.m[pid] = b1 * self.m[pid] + d * (1.0 - b1) * g
+                self.v[pid] = b2 * self.v[pid] + d * d * (1.0 - b2) * g * g
+                self.s[pid] = b3 * self.s[pid] + ((d / d0) * d if self.safeguard_warmup else (d / d0) * dlr) * g
+                d_denom += float(np.abs(self.s[pid]).sum())
+            live.append((p, pid, x))
+        if d_denom == 0.0:
+            return  # no gradient information yet (the reference skips the step too)
+        if self.lr > 0.0:
+            d_hat = self.d_coef * self.d_numerator / d_denom
+            if d == d0:
+                d = max(d, d_hat)
+            self.d_max = max(self.d_max, d_hat)
+            d = min(self.d_max, d * self.growth_rate)
+        self.d = d
+        for p, pid, x in live:
+            denom = np.sqrt(self.v[pid]) + d * self.eps
+            if self.weight_decay != 0.0:
+                x = x - self.weight_decay * dlr * x
+            _update_param(p, x - dlr * self.m[pid] / denom)
+        self.k += 1
 
     def zero_grad(self):
         for p in self.params:
@@ -233,42 +261,92 @@ class ProdigyOptimizer:
 
 
 class SophiaOptimizer:
-    """Sophia: Second-order Stochastic Curvature-Clipped Optimizer (Liu et al., 2023)."""
+    """Sophia (Liu et al., 2023), the reference `SophiaG` algorithm: decoupled weight decay, a momentum
+    `m = beta1 m + (1 - beta1) g`, and the clipped preconditioned step
 
-    def __init__(self, params: List[Parameter], lr: float = 1e-3, beta1: float = 0.96, beta2: float = 0.99, rho: float = 0.04):
-        self.params = params
+        p -= lr * sign(m) * min(|m| / (rho * bs * h + 1e-15), 1)
+
+    where `h` is an exponential average (`beta2`) of diagonal Hessian estimates. As in the paper, `h` changes only when
+    `update_hessian` is called (every k steps in the reference training loop): without arguments it folds in `g * g` of
+    the current gradients (the Gauss-Newton-Bartlett estimator when the gradient comes from a loss on labels sampled from
+    the model, as in the reference), or it folds in the estimates you pass as `{id(param): array}`.
+    `hessian_update_interval=k` makes `step` call `update_hessian()` itself every k steps (from the training gradient: the
+    empirical-Fisher approximation).
+
+    It used to fold `g * g` into `h` on every step and clip `m / h` to `[-rho, rho]`, which is a different (Adam-like)
+    method; `update_hessian` replaced the average instead of updating it."""
+
+    def __init__(self, params: List[Parameter], lr: float = 1e-4, beta1: float = 0.965, beta2: float = 0.99,
+                 rho: float = 0.04, weight_decay: float = 0.1, *, betas: Optional[Tuple[float, float]] = None,
+                 bs: int = 5120, maximize: bool = False, hessian_update_interval: Optional[int] = None):
+        if betas is not None:
+            beta1, beta2 = betas
+        if lr < 0.0 or rho < 0.0 or weight_decay < 0.0 or bs <= 0:
+            raise ValueError("SophiaOptimizer: lr, rho and weight_decay must be >= 0 and bs > 0")
+        if not (0.0 <= beta1 < 1.0 and 0.0 <= beta2 < 1.0):
+            raise ValueError(f"SophiaOptimizer: betas must be in [0, 1), got ({beta1}, {beta2})")
+        if hessian_update_interval is not None and int(hessian_update_interval) < 1:
+            raise ValueError("SophiaOptimizer: hessian_update_interval must be >= 1")
+        self.params = list(params)  # a generator would be exhausted after the first step
         self.lr = lr
         self.beta1 = beta1
         self.beta2 = beta2
         self.rho = rho
+        self.weight_decay = weight_decay
+        self.bs = bs
+        self.maximize = maximize
+        self.hessian_update_interval = None if hessian_update_interval is None else int(hessian_update_interval)
+        self.step_count = 0
         self.m: Dict[int, np.ndarray] = {}
         self.h: Dict[int, np.ndarray] = {}
 
-    def update_hessian(self, hessian_dict: Dict[int, np.ndarray]):
-        """Updates diagonal Hessian curvature estimates."""
-        for p_id, h in hessian_dict.items():
-            self.h[p_id] = h.copy()
-
-    def step(self):
+    def update_hessian(self, hessian_dict: Optional[Dict[int, np.ndarray]] = None):
+        """Folds new diagonal Hessian estimates into the average: `h = beta2 h + (1 - beta2) h_hat`, with `h_hat` from
+        `hessian_dict` (`{id(param): array}`) or, without it, `g * g` of each parameter's current gradient."""
+        b2 = self.beta2
+        if hessian_dict is not None:
+            for p in self.params:
+                est = hessian_dict.get(id(p))
+                if est is None:
+                    continue
+                est = np.asarray(est, dtype=np.float64)
+                cur = self.h.get(id(p), np.zeros_like(est))
+                self.h[id(p)] = b2 * cur + (1.0 - b2) * est
+            return
         for p in self.params:
             g = _get_grad(p)
             if g is None:
                 continue
-            p_id = id(p)
+            g = np.asarray(g, dtype=np.float64)
+            cur = self.h.get(id(p), np.zeros_like(g))
+            self.h[id(p)] = b2 * cur + (1.0 - b2) * g * g
 
-            if p_id not in self.m:
-                self.m[p_id] = np.zeros_like(g)
-                self.h[p_id] = np.zeros_like(g)
-
-            self.m[p_id] = self.beta1 * self.m[p_id] + (1.0 - self.beta1) * g
-            self.h[p_id] = self.beta2 * self.h[p_id] + (1.0 - self.beta2) * (g ** 2)
-
-            ratio = self.m[p_id] / (self.h[p_id] + 1e-8)
-            clipped = np.clip(ratio, -self.rho, self.rho)
-
-            curr_p = p.to_numpy()
-            new_p = curr_p - self.lr * clipped
-            _update_param(p, new_p)
+    def step(self, closure=None, bs: Optional[int] = None):
+        loss = closure() if closure is not None else None
+        if self.hessian_update_interval is not None and self.step_count % self.hessian_update_interval == 0:
+            self.update_hessian()
+        self.step_count += 1
+        bs = self.bs if bs is None else bs
+        for p in self.params:
+            g = _get_grad(p)
+            if g is None:
+                continue
+            g = np.asarray(g, dtype=np.float64)
+            if self.maximize:
+                g = -g
+            pid = id(p)
+            if pid not in self.m:
+                self.m[pid] = np.zeros_like(g)
+            h = self.h.get(pid)
+            if h is None:
+                h = self.h[pid] = np.zeros_like(g)
+            x = np.asarray(p.to_numpy(), dtype=np.float64)
+            x = x * (1.0 - self.lr * self.weight_decay)
+            self.m[pid] = self.beta1 * self.m[pid] + (1.0 - self.beta1) * g
+            m = self.m[pid]
+            ratio = np.minimum(np.abs(m) / (self.rho * bs * h + 1e-15), 1.0)
+            _update_param(p, x - self.lr * np.sign(m) * ratio)
+        return loss
 
     def zero_grad(self):
         for p in self.params:
@@ -279,7 +357,7 @@ class ScheduleFreeSGD:
     """Schedule-Free SGD Optimizer without Learning Rate Decay (Defazio et al., 2024)."""
 
     def __init__(self, params: List[Parameter], lr: float = 0.01, momentum: float = 0.9, weight_decay: float = 0.0):
-        self.params = params
+        self.params = list(params)  # a generator would be exhausted after the first step
         self.lr = lr
         self.momentum = momentum
         self.weight_decay = weight_decay
@@ -315,6 +393,15 @@ class ScheduleFreeSGD:
             _zero_grad_param(p)
 
 
+def _wrapped_params(opt: Any) -> list:
+    """Parameters of an optimizer from this module (`.params`) or a standard one (`.param_groups`)."""
+    if hasattr(opt, "params"):
+        return list(opt.params)
+    if hasattr(opt, "param_groups"):
+        return [p for g in opt.param_groups for p in g["params"]]
+    raise TypeError(f"LookaheadOptimizer: cannot find the parameters of {type(opt).__name__}")
+
+
 class LookaheadOptimizer:
     """Lookahead: k-step slow-fast weight interpolation wrapper (Zhang et al., NeurIPS 2019)."""
 
@@ -327,21 +414,28 @@ class LookaheadOptimizer:
         self.k = k
         self.alpha = alpha
         self.step_count = 0
-        self.slow_weights = {
-            id(p): p.to_numpy().copy() for p in base_optimizer.params
-        }
+        # the standard optimizers keep their parameters in `param_groups` (only this module's optimizers have `.params`:
+        # wrapping SGD / Adam failed with "'SGD' object has no attribute 'params'")
+        self._params = _wrapped_params(base_optimizer)
+        # slow weights as tensors on each parameter's device (a numpy copy pulled GPU parameters to the host every sync)
+        self.slow_weights = {id(p): p.detach().clone() for p in self._params}
 
-    def step(self):
-        self.base_optimizer.step()
+    @property
+    def param_groups(self):
+        """The wrapped optimizer's groups, so learning-rate schedulers can drive the wrapper."""
+        return getattr(self.base_optimizer, "param_groups", None)
+
+    def step(self, closure=None):
+        loss = self.base_optimizer.step(closure) if closure is not None else self.base_optimizer.step()
         self.step_count += 1
 
         if self.step_count % self.k == 0:
-            for p in self.base_optimizer.params:
+            for p in self._params:
                 slow = self.slow_weights[id(p)]
-                fast = p.to_numpy()
-                new_slow = slow + self.alpha * (fast - slow)
-                self.slow_weights[id(p)] = new_slow.copy()
-                _update_param(p, new_slow)
+                new_slow = slow + (p.detach() - slow) * self.alpha
+                self.slow_weights[id(p)] = new_slow
+                p.assign(new_slow.clone())
+        return loss
 
     def zero_grad(self):
         self.base_optimizer.zero_grad()
@@ -359,7 +453,11 @@ class SGDRScheduler:
         self.t_0 = t_0
         self.t_mult = t_mult
         self.eta_min = eta_min
-        self.base_lr = optimizer.lr if hasattr(optimizer, "lr") else 1e-3
+        # optimizers with `param_groups` (SGD, Adam, ...) are driven through their groups, each from its own initial lr:
+        # their read-only `lr` property made `step` raise, and a plain attribute fallback assumed 1e-3
+        groups = getattr(optimizer, "param_groups", None)
+        self._group_base = [float(g["lr"]) for g in groups] if groups else None
+        self.base_lr = self._group_base[0] if self._group_base else (optimizer.lr if hasattr(optimizer, "lr") else 1e-3)
         self.t_cur = 0
         self.t_i = t_0
 
@@ -372,7 +470,10 @@ class SGDRScheduler:
         cos_val = math.cos(math.pi * self.t_cur / self.t_i)
         lr = self.eta_min + 0.5 * (self.base_lr - self.eta_min) * (1.0 + cos_val)
 
-        if hasattr(self.optimizer, "lr"):
+        if self._group_base is not None:
+            for g, base in zip(self.optimizer.param_groups, self._group_base):
+                g["lr"] = self.eta_min + 0.5 * (base - self.eta_min) * (1.0 + cos_val)
+        elif hasattr(self.optimizer, "lr"):
             self.optimizer.lr = lr
         elif hasattr(self.optimizer, "set_lr"):
             self.optimizer.set_lr(lr)

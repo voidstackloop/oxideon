@@ -8,7 +8,7 @@
 - unpack_sequence
 """
 
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from . import Tensor, from_numpy
@@ -28,7 +28,10 @@ def _batch_first_swap(t: Tensor) -> Tensor:
 
 
 def _filled(shape: Sequence[int], value: float, like: Tensor) -> Tensor:
-    return from_numpy(np.full(tuple(int(d) for d in shape), value, dtype=np.float32)).to(like.dtype)
+    # float64 first: a float32 fill rounded padding values such as 0.3 for float64 data
+    t = from_numpy(np.full(tuple(int(d) for d in shape), value, dtype=np.float64)).to(like.dtype)
+    # and on `like`'s device: a host filler made pad_sequence / pad_packed_sequence (and packed RNN input) fail on CUDA
+    return t if str(like.device).startswith("cpu") else t.to(like.device)
 
 
 class PackedSequence:
@@ -51,6 +54,46 @@ class PackedSequence:
 
     def __repr__(self) -> str:
         return f"PackedSequence(data={self.data}, batch_sizes={self.batch_sizes})"
+
+    # The reference's PackedSequence is a named tuple of these four fields with tensor-like conversions; the
+    # conversions change `data` only (index tensors keep their integer dtype). They were missing.
+    def __iter__(self):
+        return iter((self.data, self.batch_sizes, self.sorted_indices, self.unsorted_indices))
+
+    def __len__(self) -> int:
+        return 4
+
+    def __getitem__(self, i: int) -> Any:
+        return tuple(self)[i]
+
+    def _with_data(self, data: Tensor) -> "PackedSequence":
+        return type(self)(data, self.batch_sizes, self.sorted_indices, self.unsorted_indices)
+
+    def to(self, *args: Any, **kwargs: Any) -> "PackedSequence":
+        data = self.data.to(*args, **kwargs)
+        return self if data is self.data else self._with_data(data)
+
+    def double(self) -> "PackedSequence":
+        return self._with_data(self.data.to_dtype("f64"))
+
+    def float(self) -> "PackedSequence":
+        return self._with_data(self.data.to_dtype("f32"))
+
+    def half(self) -> "PackedSequence":
+        return self._with_data(self.data.to_dtype("f16"))
+
+    def cpu(self) -> "PackedSequence":
+        return self.to("cpu")
+
+    def cuda(self) -> "PackedSequence":
+        return self.to("cuda")
+
+    @property
+    def is_cuda(self) -> bool:
+        return "cpu" not in str(getattr(self.data, "device", "cpu")).lower()
+
+    def is_pinned(self) -> bool:
+        return False
 
 
 def pack_padded_sequence(

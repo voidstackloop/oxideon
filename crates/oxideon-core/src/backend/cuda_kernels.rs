@@ -994,8 +994,16 @@ impl CudaStorage {
         Self::from_cpu(&cpu_out, self.device_index)
     }
 
+    /// A fresh contiguous copy, like the CPU backend's. `contiguous_gpu` hands an already-contiguous buffer back
+    /// unchanged; returning that shared buffer made `Tensor.clone()` on CUDA an alias, so an in-place update of the
+    /// source (the fused SGD / Adam steps) also changed the "copy" (Lookahead's slow weights went wrong).
     pub fn to_contiguous(&self, layout: &Layout) -> Result<Self> {
         if let Some(out) = self.contiguous_gpu(layout)? {
+            if Arc::ptr_eq(&out.buf, &self.buf) {
+                let copy = Self::alloc(self.device_index, self.dtype, self.len)?;
+                copy.buf.copy_from_device(0, &out.buf, 0, self.len * self.dtype.size_in_bytes())?;
+                return Ok(copy);
+            }
             return Ok(out);
         }
         let cpu_out = self.to_cpu()?.to_contiguous(layout)?;

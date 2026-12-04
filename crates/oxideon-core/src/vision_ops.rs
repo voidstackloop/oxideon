@@ -95,6 +95,40 @@ fn unnormalize_coord(coord: f64, size: usize, align_corners: bool) -> (f64, f64)
     }
 }
 
+/// `grid_sample` of a 4-D CUDA float input at a same-dtype grid, forward and backward on the device. `modes` `None` is
+/// the native bilinear / zeros sampler above; `Some((mode, padding))` (mode 0 bilinear, 1 nearest, 2 bicubic; padding
+/// 0 zeros, 1 border, 2 reflection) follows functional.py's tensor-op path. `None` when the kernels do not apply.
+fn grid_sample_cuda(input: &Tensor, grid: &Tensor, align_corners: bool, modes: Option<(i32, i32)>) -> Result<Option<Tensor>> {
+    let s = input.shape();
+    let dims = [s[0], s[1], s[2], s[3], grid.shape()[1], grid.shape()[2]];
+    let Some(st) = input.storage().cuda_grid_sample(input.layout(), grid.storage(), grid.layout(), dims, align_corners, modes)? else {
+        return Ok(None);
+    };
+    let (xin, gin) = (input.clone(), grid.clone());
+    Ok(Some(Tensor::from_op(st, Layout::contiguous(vec![dims[0], dims[1], dims[4], dims[5]]), "grid_sample", vec![input.clone(), grid.clone()], move |go| {
+        let go = if go.dtype() == xin.dtype() { go.clone() } else { go.to_dtype(xin.dtype())? };
+        let Some((gx, gg)) = xin.storage().cuda_grid_sample_bwd(xin.layout(), gin.storage(), gin.layout(), go.storage(), go.layout(), dims, align_corners, modes)? else {
+            return Err(Error::Msg("grid_sample backward: the CUDA kernels did not apply".into()));
+        };
+        let gx = Tensor::from_storage(gx, Layout::contiguous(xin.shape().to_vec())).to_dtype(xin.dtype())?;
+        Ok(vec![Some(gx), Some(Tensor::from_storage(gg, Layout::contiguous(gin.shape().to_vec())))])
+    })))
+}
+
+/// `grid_sample` of a 4-D CUDA float `input [N, C, H, W]` at `grid [N, H_out, W_out, 2]` with any `mode` (0 bilinear, 1
+/// nearest, 2 bicubic) and `padding` (0 zeros, 1 border, 2 reflection), on the device; the grid is cast to the input's
+/// dtype. `None` for other inputs (the caller keeps its own path).
+pub fn grid_sample_modes_cuda(input: &Tensor, grid: &Tensor, mode: i32, padding: i32, align_corners: bool) -> Result<Option<Tensor>> {
+    if !input.device().is_cuda() || grid.device() != input.device() || input.ndim() != 4 || grid.ndim() != 4
+        || grid.shape()[3] != 2 || grid.shape()[0] != input.shape()[0] || !(0..=2).contains(&mode) || !(0..=2).contains(&padding)
+        || !input.dtype().is_floating_point()
+    {
+        return Ok(None);
+    }
+    let grid = if grid.dtype() == input.dtype() { grid.clone() } else { grid.to_dtype(input.dtype())? };
+    grid_sample_cuda(input, &grid, align_corners, Some((mode, padding)))
+}
+
 /// Differentiable 2D Bilinear Spatial Sampler (`grid_sample`):
 /// Given `input` of shape `[N, C, H_in, W_in]` and normalized `grid` of shape `[N, H_out, W_out, 2]`
 /// (where `grid[n, h, w] = [x, y]` in $[-1, 1]^2$ with `(-1, -1)` at top-left), samples `input`
@@ -122,6 +156,14 @@ pub fn grid_sample(input: &Tensor, grid: &Tensor, align_corners: bool) -> Result
     }
     let h_out = grid.shape()[1];
     let w_out = grid.shape()[2];
+
+    // CUDA float input and grid of one dtype: the same double-precision sampling on the device, forward and backward
+    // (both downloaded the input and the grid; the backward also the output gradient)
+    if input.device().is_cuda() && grid.device() == input.device() && grid.dtype() == input.dtype()
+        && let Some(t) = grid_sample_cuda(input, grid, align_corners, None)?
+    {
+        return Ok(t);
+    }
 
     let in_vec = input.to_vec::<f64>()?;
     let grid_vec = grid.to_vec::<f64>()?;

@@ -57,7 +57,8 @@ pub fn erfcx(x: f64) -> f64 {
     } else if x > -26.0 {
         (x * x).exp() * erfc(x)
     } else {
-        f64::INFINITY
+        // erfcx(x) = 2 exp(x^2) - erfcx(-x), the 2 folded into the exponent: finite up to x = -26.64 (it read inf from -26)
+        (x * x + std::f64::consts::LN_2).exp() - erfcx_cf(-x)
     }
 }
 
@@ -116,6 +117,9 @@ pub fn ellipe(m: f64) -> f64 {
 pub fn expint_e1(x: f64) -> f64 {
     if x.is_nan() || x < 0.0 {
         return f64::NAN;
+    }
+    if x == f64::INFINITY {
+        return 0.0; // the limit (the continued fraction read NaN)
     }
     if x == 0.0 {
         return f64::INFINITY;
@@ -313,8 +317,19 @@ pub fn dawsn(x: f64) -> f64 {
             sum += term;
         }
         sum
-    } else if ax > 1e8 {
-        0.5 / ax
+    } else if ax > 50.0 {
+        // asymptotic series 1/(2x) sum (2k-1)!! / (2x^2)^k (terms shrink by (2k+1)/(2x^2)); Rybicki's sum lost ~1e-10
+        // relative for huge x as n * h rounded
+        let r = 1.0 / (2.0 * ax * ax);
+        let (mut term, mut sum) = (1.0, 1.0);
+        for k in 1..30 {
+            term *= (2.0 * k as f64 - 1.0) * r;
+            sum += term;
+            if term < 1e-17 * sum {
+                break;
+            }
+        }
+        0.5 / ax * sum
     } else {
         // Rybicki: D(x) = pi^{-1/2} sum_{n odd} exp(-(x - n h)^2) / n  with h = 0.2 (error ~ e^{-(pi/2h)^2})
         let h = 0.2;
@@ -551,12 +566,18 @@ pub fn kve(v: f64, x: f64) -> f64 {
     if x == 0.0 {
         return f64::INFINITY;
     }
-    // the integrand peaks with width ~ 1 / sqrt(|v|); keep at least four steps per width
-    let h = 0.1f64.min(0.25 / (1.0 + v.abs()).sqrt());
+    if x.is_infinite() {
+        return 0.0;
+    }
+    // the integrand peaks with width ~ 1 / sqrt(|v|) and ~ 1 / sqrt(x); keep several steps per width
+    let h = 0.1f64.min(0.25 / (1.0 + v.abs()).sqrt()).min(0.5 / x.sqrt());
     // cosh(v t) is evaluated in log space so a large order does not overflow before the damping factor wins
     let f = |t: f64| {
         let a = (v * t).abs();
-        (-x * (t.cosh() - 1.0) + a + (-2.0 * a).exp().ln_1p() - std::f64::consts::LN_2).exp()
+        // cosh(t) - 1 as 2 sinh^2(t / 2): the subtraction cancelled to 0 for the tiny steps a large x needs, so the
+        // integrand never decayed (exp(x) K_0(1e30) read 5e-11 instead of 1.25e-15)
+        let sh = (0.5 * t).sinh();
+        (-x * 2.0 * sh * sh + a + (-2.0 * a).exp().ln_1p() - std::f64::consts::LN_2).exp()
     };
     let mut sum = 0.5 * f(0.0);
     for k in 1..100_000 {
@@ -572,6 +593,99 @@ pub fn kve(v: f64, x: f64) -> f64 {
 /// Modified Bessel function of the second kind `K_v(x)` for real `v` and `x > 0`.
 pub fn kv(v: f64, x: f64) -> f64 {
     kve(v, x) * (-x).exp()
+}
+
+const AIRY_C1: f64 = 0.355_028_053_887_817_24; // Ai(0)
+const AIRY_C2: f64 = 0.258_819_403_792_806_8; // -Ai'(0)
+
+/// Maclaurin series of `Ai(x)` and `Ai'(x)`: accurate to ~4e-12 for `-7 <= x <= 1`.
+fn airy_series(x: f64) -> (f64, f64) {
+    let x3 = x * x * x;
+    let (mut f, mut g, mut fp, mut gp) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut t, mut u, mut p, mut q): (f64, f64, f64, f64) = (1.0, x, x * x / 6.0, 1.0);
+    for k in 0..400 {
+        let kf = k as f64;
+        f += t;
+        g += u;
+        if k >= 1 {
+            fp += 3.0 * kf * p;
+        }
+        gp += (3.0 * kf + 1.0) * q;
+        if k > 3 && t.abs() + u.abs() + p.abs() + q.abs() < 1e-18 * (f.abs() + g.abs() + fp.abs() + gp.abs()) {
+            break;
+        }
+        t *= x3 / ((3.0 * kf + 2.0) * (3.0 * kf + 3.0));
+        u *= x3 / ((3.0 * kf + 3.0) * (3.0 * kf + 4.0));
+        if k >= 1 {
+            p *= x3 / ((3.0 * kf + 2.0) * (3.0 * kf + 3.0));
+        }
+        q *= x3 / ((3.0 * kf + 3.0) * (3.0 * kf + 4.0));
+    }
+    (AIRY_C1 * f - AIRY_C2 * g, AIRY_C1 * fp - AIRY_C2 * gp)
+}
+
+/// Asymptotic expansion of `(Ai(-z), Ai'(-z))` for large `z` (Abramowitz & Stegun 10.4.60 / 10.4.62), truncated at
+/// its smallest term: better than 1e-12 for `z > 7`.
+fn airy_neg_asymptotic(z: f64) -> (f64, f64) {
+    let zeta = 2.0 / 3.0 * z.powf(1.5);
+    let (mut pa, mut qa, mut ra, mut sa) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut uk, mut best_u, mut best_v) = (1.0f64, f64::INFINITY, f64::INFINITY);
+    let (mut use_u, mut use_v) = (true, true);
+    let mut zk = 1.0f64;
+    for k in 0..200usize {
+        let kf = k as f64;
+        let vk = -(6.0 * kf + 1.0) / (6.0 * kf - 1.0) * uk;
+        let (tu, tv) = (uk / zk, vk / zk);
+        let sign = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
+        use_u = use_u && tu.abs() <= best_u && tu.abs() >= 1e-17;
+        use_v = use_v && tv.abs() <= best_v && tv.abs() >= 1e-17;
+        if !use_u && !use_v {
+            break;
+        }
+        if use_u {
+            best_u = tu.abs();
+            if k % 2 == 0 { pa += sign * tu } else { qa += sign * tu }
+        }
+        if use_v {
+            best_v = tv.abs();
+            if k % 2 == 0 { ra += sign * tv } else { sa += sign * tv }
+        }
+        let k1 = kf + 1.0;
+        uk *= (6.0 * k1 - 5.0) * (6.0 * k1 - 3.0) * (6.0 * k1 - 1.0) / ((2.0 * k1 - 1.0) * 216.0 * k1);
+        zk *= zeta;
+    }
+    let (s, c) = (zeta + PI / 4.0).sin_cos();
+    let ai = (s * pa - c * qa) / (SQRT_PI * z.powf(0.25));
+    let aip = -z.powf(0.25) / SQRT_PI * (c * ra + s * sa);
+    (ai, aip)
+}
+
+/// The Airy function `Ai(x)` and its derivative `Ai'(x)`: the Maclaurin series on [-7, 1], the asymptotic expansion
+/// below, and `Ai(x) = sqrt(x / 3) / pi K_{1/3}(zeta)`, `Ai'(x) = -x / (pi sqrt 3) K_{2/3}(zeta)` with
+/// `zeta = 2/3 x^{3/2}` above (computed as `kve(v, zeta) exp(-zeta)`).
+pub fn airy_ai_pair(x: f64) -> (f64, f64) {
+    if x.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    if x.is_infinite() {
+        return (0.0, 0.0);
+    }
+    if x > 1.0 {
+        let zeta = 2.0 / 3.0 * x.powf(1.5);
+        let damp = (-zeta).exp();
+        let ai = (x / 3.0).sqrt() / PI * kve(1.0 / 3.0, zeta) * damp;
+        let aip = -x / (PI * 3f64.sqrt()) * kve(2.0 / 3.0, zeta) * damp;
+        return (ai, aip);
+    }
+    if x >= -7.0 {
+        return airy_series(x);
+    }
+    airy_neg_asymptotic(-x)
+}
+
+/// The Airy function of the first kind `Ai(x)`.
+pub fn airy_ai(x: f64) -> f64 {
+    airy_ai_pair(x).0
 }
 
 /// Legendre polynomial `P_n(x)`.
@@ -808,6 +922,11 @@ impl Tensor {
             |x| kv(1.0, x),
             |x, k1| -kv(0.0, x) - k1 / x,
         )
+    }
+
+    /// The Airy function of the first kind `Ai(x)`; its gradient is `Ai'(x)`.
+    pub fn airy_ai(&self) -> Result<Tensor> {
+        unary_ext(self, "airy_ai", airy_ai, |x, _| airy_ai_pair(x).1)
     }
 
     /// Exponentially scaled modified Bessel function of the second kind of order 0, `exp(x) * K_0(x)`.

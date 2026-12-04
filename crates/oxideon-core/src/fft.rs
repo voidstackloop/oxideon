@@ -7,6 +7,7 @@
 //! `grad.ifft() * N` and the backward pass of [`Tensor::ifft`] is `grad.fft() / N`,
 //! making both operations higher-order differentiable!
 
+use crate::DType;
 use std::f64::consts::TAU;
 
 use crate::backend::{CpuStorage, Storage};
@@ -46,11 +47,20 @@ impl Tensor {
         let batch: usize = self.shape()[..r - 2].iter().product();
         let data = self.to_vec::<f64>()?;
         let mut out = vec![0.0f64; data.len()];
-
-        for b in 0..batch {
-            let slice = &data[b * n * 2..(b + 1) * n * 2];
-            let dst = &mut out[b * n * 2..(b + 1) * n * 2];
-            fft_1d_slice(slice, dst, n, inverse);
+        // one plan for every row; rows run in parallel when there is enough work
+        if n > 0 && batch > 0 {
+            let plan = FftPlan::new(n, inverse);
+            if batch > 1 && data.len() >= 4096 {
+                use rayon::prelude::*;
+                out.par_chunks_mut(2 * n)
+                    .zip(data.par_chunks(2 * n))
+                    .for_each_init(Vec::new, |scratch, (dst, src)| plan.run(src, dst, scratch));
+            } else {
+                let mut scratch = Vec::new();
+                for (dst, src) in out.chunks_mut(2 * n).zip(data.chunks(2 * n)) {
+                    plan.run(src, dst, &mut scratch);
+                }
+            }
         }
 
         let shape = self.shape().to_vec();
@@ -86,6 +96,178 @@ impl Tensor {
         let imag = self.zeros_like()?;
         let complex = Self::stack(&[self.clone(), imag], -1)?;
         complex.fft()
+    }
+
+    /// One-sided real FFT along the last axis: real `[..., n]` -> `[..., n / 2 + 1, 2]` (`(re, im)` pairs, the reference
+    /// library's `rfft` layout), in the input's float dtype. Rows are transformed in parallel with one shared plan (any
+    /// length, O(n log n)); the backward is `n * Re(ifft(g zero-padded to n))`, computed directly unless a graph is being
+    /// recorded for a higher-order gradient, where it goes through the differentiable `ifft`.
+    pub fn rfft_onesided(&self) -> Result<Tensor> {
+        if self.ndim() < 1 || !self.dtype().is_floating_point() {
+            return Err(Error::Msg(format!(
+                "rfft: expects a real floating-point tensor with at least one dimension, got {:?} {:?}",
+                self.dtype(),
+                self.shape()
+            )));
+        }
+        let n = self.shape()[self.ndim() - 1];
+        let k = n / 2 + 1;
+        let rows: usize = self.shape()[..self.ndim() - 1].iter().product();
+        // f32 input stays f32 until its row is transformed (widened inside the parallel loop, not in one serial pass)
+        let wide = self.dtype() != DType::F32;
+        let data32: Vec<f32> = if wide { Vec::new() } else { self.to_vec::<f32>()? };
+        let data: Vec<f64> = if wide { self.to_vec::<f64>()? } else { Vec::new() };
+        let narrow_out = self.dtype() == DType::F32 && self.device().is_cpu();
+        let mut out = if narrow_out { Vec::new() } else { vec![0.0f64; rows * k * 2] };
+        let mut out32 = if narrow_out { vec![0.0f32; rows * k * 2] } else { Vec::new() };
+        if n > 0 && rows > 0 {
+            // Even lengths: the real row read as n / 2 complex values (x[2j] + i x[2j + 1]) is transformed with a half-length
+            // plan and unpacked (X[k] = E[k] + w^k O[k]); half the work and no zero-imaginary copy. Odd lengths and n < 8
+            // transform the row as complex data.
+            let half = (n % 2 == 0 && n >= 8).then(|| {
+                let h = n / 2;
+                let tw: Vec<(f64, f64)> = (0..=h)
+                    .map(|j| {
+                        let a = -TAU * j as f64 / n as f64;
+                        (a.cos(), a.sin())
+                    })
+                    .collect();
+                (FftPlan::new(h, false), tw)
+            });
+            let plan = if half.is_none() { Some(FftPlan::new(n, false)) } else { None };
+            let row = |ri: usize, dst: &mut [f64], buf: &mut (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)| {
+                let (cin, cout, scratch, rowbuf) = buf;
+                let src: &[f64] = if wide {
+                    &data[ri * n..(ri + 1) * n]
+                } else {
+                    rowbuf.clear();
+                    rowbuf.extend(data32[ri * n..(ri + 1) * n].iter().map(|&x| f64::from(x)));
+                    rowbuf
+                };
+                if let Some((hp, tw)) = &half {
+                    let h = n / 2;
+                    cout.resize(2 * h, 0.0);
+                    hp.run(src, cout, scratch);
+                    let (z0r, z0i) = (cout[0], cout[1]);
+                    dst[0] = z0r + z0i;
+                    dst[1] = 0.0;
+                    dst[2 * h] = z0r - z0i;
+                    dst[2 * h + 1] = 0.0;
+                    for j in 1..h {
+                        let (a, b) = (cout[2 * j], cout[2 * j + 1]);
+                        let (c, d) = (cout[2 * (h - j)], cout[2 * (h - j) + 1]);
+                        let (er, ei) = (0.5 * (a + c), 0.5 * (b - d));
+                        let (or_, oi) = (0.5 * (b + d), -0.5 * (a - c));
+                        let (wr, wi) = tw[j];
+                        dst[2 * j] = er + wr * or_ - wi * oi;
+                        dst[2 * j + 1] = ei + wr * oi + wi * or_;
+                    }
+                } else {
+                    cin.resize(2 * n, 0.0);
+                    for (c, &x) in cin.chunks_exact_mut(2).zip(src) {
+                        c[0] = x;
+                        c[1] = 0.0;
+                    }
+                    cout.resize(2 * n, 0.0);
+                    plan.as_ref().unwrap().run(cin, cout, scratch);
+                    dst.copy_from_slice(&cout[..2 * k]);
+                }
+            };
+            let parallel = rows > 1 && rows * n >= 4096;
+            // groups of rows per task (a task per row was mostly scheduling for short transforms)
+            let group = if parallel { (16384 / n.max(1)).clamp(1, 64).min(rows.div_ceil(rayon::current_num_threads().max(1) * 2)).max(1) } else { rows };
+            if narrow_out {
+                // f32 result: each row is computed in f64 and narrowed straight into the output (no f64 result array)
+                let work = |gi: usize, dsts: &mut [f32], b: &mut (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>), tmp: &mut Vec<f64>| {
+                    tmp.resize(2 * k, 0.0);
+                    for (j, dst) in dsts.chunks_mut(2 * k).enumerate() {
+                        row(gi * group + j, tmp, b);
+                        for (d, &v) in dst.iter_mut().zip(tmp.iter()) {
+                            *d = v as f32;
+                        }
+                    }
+                };
+                if parallel {
+                    use rayon::prelude::*;
+                    out32.par_chunks_mut(2 * k * group).enumerate().for_each_init(
+                        || ((Vec::new(), Vec::new(), Vec::new(), Vec::new()), Vec::new()),
+                        |(b, tmp), (gi, dsts)| work(gi, dsts, b, tmp),
+                    );
+                } else {
+                    let (mut b, mut tmp) = ((Vec::new(), Vec::new(), Vec::new(), Vec::new()), Vec::new());
+                    work(0, &mut out32, &mut b, &mut tmp);
+                }
+            } else if parallel {
+                use rayon::prelude::*;
+                out.par_chunks_mut(2 * k * group).enumerate().for_each_init(
+                    || (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+                    |b, (gi, dsts)| {
+                        for (j, dst) in dsts.chunks_mut(2 * k).enumerate() {
+                            row(gi * group + j, dst, b);
+                        }
+                    },
+                );
+            } else {
+                let mut b = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for (ri, dst) in out.chunks_mut(2 * k).enumerate() {
+                    row(ri, dst, &mut b);
+                }
+            }
+        }
+        let mut shape = self.shape().to_vec();
+        shape.pop();
+        shape.extend([k, 2]);
+        let dtype = self.dtype();
+        let dev = self.device();
+        let value = if narrow_out {
+            Tensor::from_storage(Storage::new_cpu(CpuStorage::F32(out32)), Layout::contiguous(shape.clone()))
+        } else {
+            Tensor::from_slice_on(&out, &shape, &dev)?.to_dtype(dtype)?
+        };
+        let in_shape = self.shape().to_vec();
+        Ok(Tensor::from_op(value.storage().clone(), value.layout().clone(), "rfft_onesided", vec![self.clone()], move |g| {
+            if crate::tensor::is_grad_enabled() && g.requires_grad() {
+                // recorded form: pad the one-sided gradient to n bins, inverse transform, real part times n
+                let r = g.ndim();
+                let padded = if n > k {
+                    let mut zshape = g.shape().to_vec();
+                    zshape[r - 2] = n - k;
+                    Tensor::cat(&[g.clone(), Tensor::zeros(&zshape, g.dtype(), &g.device())?], (r - 2) as isize)?
+                } else {
+                    g.narrow((r - 2) as isize, 0, n)?
+                };
+                return Ok(vec![Some(padded.ifft()?.select(-1, 0)?.mul_scalar(n as f64)?)]);
+            }
+            let gv = g.to_vec::<f64>()?;
+            let mut dx = vec![0.0f64; rows * n];
+            if n > 0 && rows > 0 {
+                let plan = FftPlan::new(n, true);
+                let row = |src: &[f64], dst: &mut [f64], buf: &mut (Vec<f64>, Vec<f64>, Vec<f64>)| {
+                    let (cin, cout, scratch) = buf;
+                    cin.clear();
+                    cin.extend_from_slice(&src[..2 * k.min(n)]);
+                    cin.resize(2 * n, 0.0);
+                    cout.resize(2 * n, 0.0);
+                    plan.run(cin, cout, scratch);
+                    // the inverse plan divides by n; the gradient wants n * Re(ifft)
+                    for (d, c) in dst.iter_mut().zip(cout.chunks(2)) {
+                        *d = c[0] * n as f64;
+                    }
+                };
+                if rows > 1 && gv.len() >= 4096 {
+                    use rayon::prelude::*;
+                    dx.par_chunks_mut(n)
+                        .zip(gv.par_chunks(2 * k))
+                        .for_each_init(|| (Vec::new(), Vec::new(), Vec::new()), |b, (dst, src)| row(src, dst, b));
+                } else {
+                    let mut b = (Vec::new(), Vec::new(), Vec::new());
+                    for (dst, src) in dx.chunks_mut(n).zip(gv.chunks(2 * k)) {
+                        row(src, dst, &mut b);
+                    }
+                }
+            }
+            Ok(vec![Some(Tensor::from_slice_on(&dx, &in_shape, &dev)?.to_dtype(dtype)?)])
+        }))
     }
 
     /// Complex-to-real 1D IFFT: applies [`Tensor::ifft`] to `[..., N, 2]` and extracts the
@@ -204,18 +386,248 @@ impl Tensor {
     }
 }
 
-fn fft_1d_slice(src: &[f64], dst: &mut [f64], n: usize, inverse: bool) {
-    if n == 0 {
-        return;
+/// One transform length, planned once per call and shared by every row: a twiddle table for powers of two, Bluestein's
+/// chirp-z for other lengths (the length-`n` DFT as a circular convolution done with power-of-two transforms, O(n log n)),
+/// and the direct sum only for short odd lengths. Every other length used to take the O(n^2) direct sum: 64 rows of
+/// length 1000 took 0.8 s.
+struct FftPlan {
+    n: usize,
+    inverse: bool,
+    kind: PlanKind,
+}
+
+enum PlanKind {
+    Direct,
+    Pow2 { tw: Vec<(f64, f64)> },
+    Bluestein { m: usize, chirp: Vec<(f64, f64)>, fb: Vec<f64>, tw: Vec<(f64, f64)> },
+}
+
+/// `exp(-2 pi i k / n)` for `k < n / 2` (forward twiddles; the inverse conjugates them).
+fn pow2_twiddles(n: usize) -> Vec<(f64, f64)> {
+    (0..n / 2)
+        .map(|k| {
+            let a = -TAU * k as f64 / n as f64;
+            (a.cos(), a.sin())
+        })
+        .collect()
+}
+
+/// In-place radix-2 transform of `n` interleaved complex values with a precomputed twiddle table; `conj` gives the
+/// inverse direction. Unscaled.
+fn fft_pow2(buf: &mut [f64], n: usize, tw: &[(f64, f64)], conj: bool) {
+    if n >= 16 {
+        return fft_pow2_stockham(buf, n, tw, conj);
     }
-    if n.is_power_of_two() {
-        dst.copy_from_slice(src);
-        cooley_tukey_in_place(dst, n, inverse);
-    } else {
-        dft_direct(src, dst, n, inverse);
+    fft_pow2_small(buf, n, tw, conj)
+}
+
+thread_local! {
+    /// Split-format workspace of the Stockham transform (two real and two imaginary rows), reused between calls.
+    static FFT_WS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Stockham autosort radix-2 transform on split real / imaginary arrays: no bit reversal, and every stage's inner loop runs over
+/// contiguous elements with one twiddle, so it vectorizes (the in-place butterfly read the twiddle table with a stride and
+/// swapped interleaved pairs). Same result as [`fft_pow2_small`] up to rounding. Unscaled.
+fn fft_pow2_stockham(buf: &mut [f64], n: usize, tw: &[(f64, f64)], conj: bool) {
+    FFT_WS.with(|cell| {
+        let mut ws = cell.borrow_mut();
+        if ws.len() < 4 * n {
+            ws.resize(4 * n, 0.0);
+        }
+        let (x, y) = ws[..4 * n].split_at_mut(2 * n);
+        let (xr, xi) = x.split_at_mut(n);
+        let (yr, yi) = y.split_at_mut(n);
+        for k in 0..n {
+            xr[k] = buf[2 * k];
+            xi[k] = buf[2 * k + 1];
+        }
+        let (mut ar, mut ai, mut br, mut bi) = (xr, xi, yr, yi);
+        let sgn = if conj { -1.0 } else { 1.0 };
+        let (mut len, mut s) = (n, 1usize);
+        while len > 1 {
+            let m = len / 2;
+            let tstep = n / len;
+            if s < 16 {
+                // early stages: many short inner loops, so plain indexing (slicing per `p` cost more than the butterflies)
+                for p in 0..m {
+                    let (wr, wi0) = tw[p * tstep];
+                    let wi = wi0 * sgn;
+                    let (i0, i1, o0) = (s * p, s * (p + m), 2 * s * p);
+                    for q in 0..s {
+                        let (xr_, xi_, yr_, yi_) = (ar[i0 + q], ai[i0 + q], ar[i1 + q], ai[i1 + q]);
+                        br[o0 + q] = xr_ + yr_;
+                        bi[o0 + q] = xi_ + yi_;
+                        let (dr, di) = (xr_ - yr_, xi_ - yi_);
+                        br[o0 + s + q] = dr * wr - di * wi;
+                        bi[o0 + s + q] = dr * wi + di * wr;
+                    }
+                }
+                std::mem::swap(&mut ar, &mut br);
+                std::mem::swap(&mut ai, &mut bi);
+                len = m;
+                s *= 2;
+                continue;
+            }
+            for p in 0..m {
+                let (wr, wi0) = tw[p * tstep];
+                let wi = wi0 * sgn;
+                let (a0r, a1r) = (&ar[s * p..s * p + s], &ar[s * (p + m)..s * (p + m) + s]);
+                let (a0i, a1i) = (&ai[s * p..s * p + s], &ai[s * (p + m)..s * (p + m) + s]);
+                let (o0r, o1r) = br[2 * s * p..2 * s * p + 2 * s].split_at_mut(s);
+                let (o0i, o1i) = bi[2 * s * p..2 * s * p + 2 * s].split_at_mut(s);
+                for q in 0..s {
+                    let (xr_, xi_, yr_, yi_) = (a0r[q], a0i[q], a1r[q], a1i[q]);
+                    o0r[q] = xr_ + yr_;
+                    o0i[q] = xi_ + yi_;
+                    let (dr, di) = (xr_ - yr_, xi_ - yi_);
+                    o1r[q] = dr * wr - di * wi;
+                    o1i[q] = dr * wi + di * wr;
+                }
+            }
+            std::mem::swap(&mut ar, &mut br);
+            std::mem::swap(&mut ai, &mut bi);
+            len = m;
+            s *= 2;
+        }
+        for k in 0..n {
+            buf[2 * k] = ar[k];
+            buf[2 * k + 1] = ai[k];
+        }
+    });
+}
+
+/// In-place radix-2 butterflies with bit reversal (short transforms, where the split-format round trip is not worth it).
+fn fft_pow2_small(buf: &mut [f64], n: usize, tw: &[(f64, f64)], conj: bool) {
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(2 * i, 2 * j);
+            buf.swap(2 * i + 1, 2 * j + 1);
+        }
+    }
+    let sgn = if conj { -1.0 } else { 1.0 };
+    let mut len = 2usize;
+    while len <= n {
+        let half = len / 2;
+        let step = n / len;
+        let mut i = 0;
+        while i < n {
+            for k in 0..half {
+                let (wr, wi) = tw[k * step];
+                let wi = wi * sgn;
+                let (u, v) = (2 * (i + k), 2 * (i + k + half));
+                let (vr, vi) = (buf[v] * wr - buf[v + 1] * wi, buf[v] * wi + buf[v + 1] * wr);
+                let (ur, ui) = (buf[u], buf[u + 1]);
+                buf[u] = ur + vr;
+                buf[u + 1] = ui + vi;
+                buf[v] = ur - vr;
+                buf[v + 1] = ui - vi;
+            }
+            i += len;
+        }
+        len <<= 1;
     }
 }
 
+impl FftPlan {
+    fn new(n: usize, inverse: bool) -> Self {
+        let kind = if n.is_power_of_two() {
+            PlanKind::Pow2 { tw: pow2_twiddles(n) }
+        } else if n <= 16 {
+            PlanKind::Direct
+        } else {
+            let m = (2 * n - 1).next_power_of_two();
+            let sign = if inverse { 1.0 } else { -1.0 };
+            // k^2 reduced mod 2n before scaling keeps the chirp's angle exact for long transforms
+            let chirp: Vec<(f64, f64)> = (0..n)
+                .map(|k| {
+                    let a = sign * std::f64::consts::PI * ((k * k) % (2 * n)) as f64 / n as f64;
+                    (a.cos(), a.sin())
+                })
+                .collect();
+            let tw = pow2_twiddles(m);
+            let mut fb = vec![0.0f64; 2 * m];
+            for k in 0..n {
+                let (c, s) = chirp[k];
+                fb[2 * k] = c;
+                fb[2 * k + 1] = -s;
+                if k > 0 {
+                    fb[2 * (m - k)] = c;
+                    fb[2 * (m - k) + 1] = -s;
+                }
+            }
+            fft_pow2(&mut fb, m, &tw, false);
+            PlanKind::Bluestein { m, chirp, fb, tw }
+        };
+        Self { n, inverse, kind }
+    }
+
+    /// Transforms one row (`2n` interleaved values) into `dst`; `scratch` is reused between rows.
+    fn run(&self, src: &[f64], dst: &mut [f64], scratch: &mut Vec<f64>) {
+        let n = self.n;
+        if n == 0 {
+            return;
+        }
+        match &self.kind {
+            PlanKind::Direct => {
+                dft_direct(src, dst, n, self.inverse);
+                return;
+            }
+            PlanKind::Pow2 { tw } => {
+                dst.copy_from_slice(src);
+                fft_pow2(dst, n, tw, self.inverse);
+            }
+            PlanKind::Bluestein { m, chirp, fb, tw } => {
+                let m = *m;
+                scratch.clear();
+                scratch.resize(2 * m, 0.0);
+                for k in 0..n {
+                    let (c, s) = chirp[k];
+                    let (xr, xi) = (src[2 * k], src[2 * k + 1]);
+                    scratch[2 * k] = xr * c - xi * s;
+                    scratch[2 * k + 1] = xr * s + xi * c;
+                }
+                fft_pow2(scratch, m, tw, false);
+                for k in 0..m {
+                    let (ar, ai) = (scratch[2 * k], scratch[2 * k + 1]);
+                    let (br, bi) = (fb[2 * k], fb[2 * k + 1]);
+                    scratch[2 * k] = ar * br - ai * bi;
+                    scratch[2 * k + 1] = ar * bi + ai * br;
+                }
+                fft_pow2(scratch, m, tw, true);
+                let inv_m = 1.0 / m as f64;
+                for k in 0..n {
+                    let (c, s) = chirp[k];
+                    let (yr, yi) = (scratch[2 * k] * inv_m, scratch[2 * k + 1] * inv_m);
+                    dst[2 * k] = yr * c - yi * s;
+                    dst[2 * k + 1] = yr * s + yi * c;
+                }
+            }
+        }
+        if self.inverse {
+            let inv_n = 1.0 / n as f64;
+            for v in dst.iter_mut() {
+                *v *= inv_n;
+            }
+        }
+    }
+}
+
+/// One transform of one row (plans per call; the batched paths plan once and share it). Kept with the radix-2 routine
+/// below as reference implementations the plan is tested against.
+#[cfg_attr(not(test), allow(dead_code))]
+fn fft_1d_slice(src: &[f64], dst: &mut [f64], n: usize, inverse: bool) {
+    FftPlan::new(n, inverse).run(src, dst, &mut Vec::new());
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn cooley_tukey_in_place(buf: &mut [f64], n: usize, inverse: bool) {
     // Bit-reversal permutation
     let mut j = 0usize;
@@ -287,6 +699,39 @@ fn dft_direct(src: &[f64], dst: &mut [f64], n: usize, inverse: bool) {
         }
         dst[2 * k] = sum_r * scale;
         dst[2 * k + 1] = sum_i * scale;
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn planned_transforms_match_the_direct_sum_for_every_length() {
+        let mut state = 7u64;
+        let mut rnd = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        for n in (1..=70).chain([100, 127, 128, 400, 1000, 1023]) {
+            let src: Vec<f64> = (0..2 * n).map(|_| rnd()).collect();
+            for inverse in [false, true] {
+                let (mut want, mut got) = (vec![0.0; 2 * n], vec![0.0; 2 * n]);
+                dft_direct(&src, &mut want, n, inverse);
+                FftPlan::new(n, inverse).run(&src, &mut got, &mut Vec::new());
+                let scale = want.iter().fold(1.0f64, |a, v| a.max(v.abs()));
+                let err = want.iter().zip(&got).fold(0.0f64, |a, (w, g)| a.max((w - g).abs()));
+                assert!(err <= 1e-11 * scale, "n={n} inverse={inverse} err={err}");
+                let mut one = vec![0.0; 2 * n];
+                fft_1d_slice(&src, &mut one, n, inverse);
+                assert_eq!(one, got);
+                if n.is_power_of_two() {
+                    let mut ct = src.clone();
+                    cooley_tukey_in_place(&mut ct, n, inverse);
+                    assert!(want.iter().zip(&ct).all(|(w, c)| (w - c).abs() <= 1e-10 * scale));
+                }
+            }
+        }
     }
 }
 
@@ -670,5 +1115,29 @@ mod tests {
         // ...and irfft inverts it back to the real signal.
         let back = got.irfft().unwrap().to_vec::<f64>().unwrap();
         assert_close(&back, &[1.0, 2.0, 3.0, 4.0], 1e-12, "irfft");
+    }
+}
+
+#[cfg(test)]
+mod fft_bench {
+    // `cargo test --release fft_bench -- --ignored --nocapture`: microseconds per power-of-two transform
+    use super::*;
+    #[test]
+    #[ignore]
+    fn bench_pow2_row() {
+        for &n in &[256usize, 1024, 65536] {
+            let plan = FftPlan::new(n, false);
+            let src: Vec<f64> = (0..2 * n).map(|i| (i as f64 * 0.37).sin()).collect();
+            let mut dst = vec![0.0; 2 * n];
+            let mut sc = Vec::new();
+            let reps = (4_000_000 / n).max(4);
+            plan.run(&src, &mut dst, &mut sc);
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                plan.run(&src, &mut dst, &mut sc);
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            println!("n={n}: {us:.2} us per transform");
+        }
     }
 }

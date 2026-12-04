@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
+from .tensor_utils import _coerce_same_dtype
 from .nn import Module
 
 
@@ -142,8 +143,9 @@ class NPOLoss(Module):
         if not np.all(np.isfinite(logp)) or not np.all(np.isfinite(ref)):
             raise ValueError("policy/reference logps must be finite")
 
-        p_t = policy_logps if isinstance(policy_logps, _Tensor) else _from_numpy(np.ascontiguousarray(p_raw.astype(np.float32)))
-        r_t = reference_logps if isinstance(reference_logps, _Tensor) else _from_numpy(np.ascontiguousarray(r_raw.astype(np.float32)))
+        p_t, r_t = _coerce_same_dtype(
+            policy_logps if isinstance(policy_logps, _Tensor) else p_raw,
+            reference_logps if isinstance(reference_logps, _Tensor) else r_raw)
 
         z_t = (p_t - r_t) * (-self.beta)
         loss_t = (z_t * -1.0).softplus().mean()  # -log sigmoid(z), stable (the 1e-12 floor zeroed the gradient)
@@ -177,7 +179,7 @@ class GALoss(Module):
         if forget.shape[0] < 1 or not np.all(np.isfinite(forget)):
             raise ValueError("forget_logps must be a non-empty finite batch")
 
-        f_t = forget_logps if isinstance(forget_logps, _Tensor) else _from_numpy(np.ascontiguousarray(f_arr.astype(np.float32)))
+        (f_t,) = _coerce_same_dtype(forget_logps if isinstance(forget_logps, _Tensor) else f_arr)
         loss_t = f_t.mean()
         mean_forget = float(np.mean(forget))
         metrics: Dict[str, float] = {"ga_loss": mean_forget, "mean_forget_logp": mean_forget}
@@ -187,8 +189,8 @@ class GALoss(Module):
             retain = np.asarray(r_arr, dtype=np.float64).flatten()
             if retain.shape[0] < 1 or not np.all(np.isfinite(retain)):
                 raise ValueError("retain_logps must be a non-empty finite batch")
-            r_t = retain_logps if isinstance(retain_logps, _Tensor) else _from_numpy(np.ascontiguousarray(r_arr.astype(np.float32)))
-            loss_t = loss_t - r_t.mean() * self.retain_weight
+            f_t, r_t = _coerce_same_dtype(f_t, retain_logps if isinstance(retain_logps, _Tensor) else r_arr)
+            loss_t = f_t.mean() - r_t.mean() * self.retain_weight
             mean_retain = float(np.mean(retain))
             metrics["ga_loss"] = float(loss_t.to_numpy().item())
             metrics["mean_retain_logp"] = mean_retain

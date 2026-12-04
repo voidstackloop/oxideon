@@ -90,8 +90,9 @@ class ScriptModule(Module):
 
     @staticmethod
     def load(path: Union[str, os.PathLike]) -> "ScriptModule":
-        """Loads a saved traced module from disk."""
-        loaded = _ox_load(path)
+        """Loads a saved traced module from disk. The file is a full pickle of the module (it is not weights-only), so
+        load only files you trust."""
+        loaded = _ox_load(path, weights_only=False)
         if isinstance(loaded, ScriptModule):
             return loaded
         return ScriptModule(loaded)
@@ -109,11 +110,18 @@ def _outputs_match(a: Any, b: Any, rtol: float = 1e-4, atol: float = 1e-5) -> bo
 
 def trace(
     func_or_module: Any,
-    example_inputs: Union[_Tensor, Tuple[Any, ...], List[Any]],
+    example_inputs: Union[_Tensor, Tuple[Any, ...], List[Any], None] = None,
     check_trace: bool = True,
     optimize: bool = True,
 ) -> ScriptModule:
-    """Traces execution of func_or_module with example_inputs and constructs a ScriptModule."""
+    """Traces execution of func_or_module with example_inputs and constructs a ScriptModule.
+
+    `trace(matrix)` with a tensor and no example inputs is the matrix trace (the sum of the main diagonal), as the
+    reference library's top-level `trace` is: a tensor cannot be a traced function, so the two uses never collide."""
+    if isinstance(func_or_module, _Tensor) and example_inputs is None:
+        return func_or_module.trace()
+    if example_inputs is None:
+        raise TypeError("trace() missing 1 required positional argument: 'example_inputs'")
     inputs_tuple = example_inputs if isinstance(example_inputs, (tuple, list)) else (example_inputs,)
 
     # Run forward pass to construct graph and verify

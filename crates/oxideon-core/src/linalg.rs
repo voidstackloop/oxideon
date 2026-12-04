@@ -23,6 +23,9 @@ pub(crate) fn one_sided_jacobi_svd(a: &[f64], m: usize, n: usize) -> (Vec<f64>, 
         return (u, vec![f64::NAN; n], vec![f64::NAN; n * n]);
     }
     let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f64>();
+    if n >= 32 && m * n >= 8192 {
+        jacobi_sweeps_parallel(&mut cols, &mut vcols, m, n);
+    } else {
     for _sweep in 0..80 {
         let mut rotated = false;
         for i in 0..n {
@@ -61,6 +64,7 @@ pub(crate) fn one_sided_jacobi_svd(a: &[f64], m: usize, n: usize) -> (Vec<f64>, 
         if !rotated {
             break;
         }
+    }
     }
     let norms: Vec<f64> = cols.iter().map(|c| dot(c, c).sqrt()).collect();
     let mut order: Vec<usize> = (0..n).collect();
@@ -109,6 +113,94 @@ pub(crate) fn one_sided_jacobi_svd(a: &[f64], m: usize, n: usize) -> (Vec<f64>, 
         }
     }
     (u, s, v)
+}
+
+
+/// Raw pointer that may cross threads: the sweeps below only ever touch disjoint columns from different tasks.
+#[derive(Clone, Copy)]
+struct SendPtr(*mut f64);
+// SAFETY: every task of a round owns two distinct column indices (the pairs of a round-robin round are disjoint), so no two
+// tasks read or write the same memory.
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+impl SendPtr {
+    fn get(self) -> *mut f64 {
+        self.0
+    }
+}
+
+/// Hestenes sweeps for large matrices: the column pairs of one sweep are grouped into round-robin rounds of disjoint pairs, and
+/// the pairs of a round rotate in parallel. The squared column norms are carried through the rotations
+/// (`alpha - t gamma`, `beta + t gamma`) and recomputed at the start of every sweep, so a pair costs one dot product instead of
+/// three. Converges to the same decomposition as the cyclic order (up to the sign / order of equal singular values).
+fn jacobi_sweeps_parallel(cols: &mut [Vec<f64>], vcols: &mut [Vec<f64>], m: usize, n: usize) {
+    use rayon::prelude::*;
+    let mut cflat: Vec<f64> = Vec::with_capacity(n * m);
+    for c in cols.iter() {
+        cflat.extend_from_slice(c);
+    }
+    let mut vflat: Vec<f64> = Vec::with_capacity(n * n);
+    for c in vcols.iter() {
+        vflat.extend_from_slice(c);
+    }
+    let mut nrm2 = vec![0.0f64; n];
+    let n_even = n + n % 2;
+    let mut arr: Vec<usize> = (0..n_even).collect();
+    for _sweep in 0..80 {
+        cflat.par_chunks(m).zip(nrm2.par_iter_mut()).for_each(|(c, o)| *o = c.iter().map(|x| x * x).sum());
+        let mut rotated = false;
+        for _round in 0..n_even - 1 {
+            let pairs: Vec<(usize, usize)> = (0..n_even / 2)
+                .map(|k| (arr[k], arr[n_even - 1 - k]))
+                .filter(|&(a, b)| a < n && b < n)
+                .map(|(a, b)| (a.min(b), a.max(b)))
+                .collect();
+            let (cp, vp, np) = (SendPtr(cflat.as_mut_ptr()), SendPtr(vflat.as_mut_ptr()), SendPtr(nrm2.as_mut_ptr()));
+            let any = pairs
+                .par_iter()
+                .map(|&(i, j)| {
+                    // SAFETY: columns i != j of this pair belong to this task alone (see `SendPtr`); all indices are < n.
+                    unsafe {
+                        let (ci, cj) = (std::slice::from_raw_parts_mut(cp.get().add(i * m), m), std::slice::from_raw_parts_mut(cp.get().add(j * m), m));
+                        let (alpha, beta) = (*np.get().add(i), *np.get().add(j));
+                        let gamma: f64 = ci.iter().zip(cj.iter()).map(|(p, q)| p * q).sum();
+                        if gamma == 0.0 || gamma.abs() <= f64::EPSILON * (alpha * beta).sqrt() {
+                            return false;
+                        }
+                        let zeta = (beta - alpha) / (2.0 * gamma);
+                        let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
+                        let c = 1.0 / (1.0 + t * t).sqrt();
+                        let sn = c * t;
+                        for (x, y) in ci.iter_mut().zip(cj.iter_mut()) {
+                            let (p, q) = (*x, *y);
+                            *x = c * p - sn * q;
+                            *y = sn * p + c * q;
+                        }
+                        let (vi, vj) = (std::slice::from_raw_parts_mut(vp.get().add(i * n), n), std::slice::from_raw_parts_mut(vp.get().add(j * n), n));
+                        for (x, y) in vi.iter_mut().zip(vj.iter_mut()) {
+                            let (p, q) = (*x, *y);
+                            *x = c * p - sn * q;
+                            *y = sn * p + c * q;
+                        }
+                        *np.get().add(i) = (alpha - t * gamma).max(0.0);
+                        *np.get().add(j) = (beta + t * gamma).max(0.0);
+                        true
+                    }
+                })
+                .reduce(|| false, |a, b| a || b);
+            rotated |= any;
+            arr[1..].rotate_right(1);
+        }
+        if !rotated {
+            break;
+        }
+    }
+    for (j, c) in cols.iter_mut().enumerate() {
+        c.copy_from_slice(&cflat[j * m..(j + 1) * m]);
+    }
+    for (j, c) in vcols.iter_mut().enumerate() {
+        c.copy_from_slice(&vflat[j * n..(j + 1) * n]);
+    }
 }
 
 #[cfg(test)]
@@ -175,10 +267,18 @@ impl Tensor {
                 }
             }
         }
+        if p == 2.0
+            && axes.len() == 1
+            && self.ndim() > 0
+            && (axes[0] == -1 || axes[0] == self.ndim() as isize - 1)
+            && let Some(t) = self.l2_norm_last_host(keepdim)?
+        {
+            return Ok(t);
+        }
         if p == 2.0 {
-            // No epsilon floor: the norm of a zero vector is exactly 0
-            // (; the gradient there is NaN, also).
-            self.square()?.sum_axes(axes, keepdim)?.sqrt()
+            // No epsilon floor: the norm of a zero vector is exactly 0, and its gradient there is 0 (the reference
+            // subgradient; sqrt'(0) * 0 made it NaN)
+            Self::root_where_nonzero(&self.square()?.sum_axes(axes, keepdim)?, 0.5)
         } else if p == 1.0 {
             self.abs()?.sum_axes(axes, keepdim)
         } else if p.is_infinite() && p > 0.0 {
@@ -190,8 +290,120 @@ impl Tensor {
                 ))
             }
         } else {
-            self.abs()?.powf(p)?.sum_axes(axes, keepdim)?.powf(1.0 / p)
+            // |x|^p with x = 0 pinned to its limit (0 for p > 0, inf for p < 0) so the gradient there is 0, not NaN
+            let a = self.abs()?;
+            let nz = a.ne_tensor(&a.zeros_like()?)?;
+            let limit = a.full_like(if p > 0.0 { 0.0 } else { f64::INFINITY })?;
+            let ap = Tensor::where_cond(&nz, &Tensor::where_cond(&nz, &a, &a.ones_like()?)?.powf(p)?, &limit)?;
+            Self::root_where_nonzero(&ap.sum_axes(axes, keepdim)?, 1.0 / p)
         }
+    }
+
+    /// L2 norm of each row of contiguous f32 / f64 host data over the last dim, one pass per row (the composite
+    /// squared into a full-size tensor, summed it, then ran a compare, two `where`s and a sqrt: 6x the reference). f32
+    /// squares stay f32 (so they overflow / underflow exactly as before) and add up in f64, rounded once; the backward is
+    /// `g * x / norm`, 0 where the norm is 0, the composite's gradient. Under a recorded graph the backward runs through
+    /// the composite. `None` when the fast path does not apply.
+    fn l2_norm_last_host(&self, keepdim: bool) -> Result<Option<Tensor>> {
+        if !self.device().is_cpu() || self.numel() == 0 {
+            return Ok(None);
+        }
+        let n = self.shape()[self.ndim() - 1];
+        let rows = self.numel() / n;
+        #[cfg(feature = "rayon")]
+        use rayon::prelude::*;
+        let par = rows >= 16 && rows * n >= 1 << 15;
+        fn row_f32(r: &[f32]) -> f32 {
+            if r.len() == 1 {
+                return r[0].abs(); // a one-element row is its magnitude (the reference does not square it: no overflow)
+            }
+            let mut acc = [0.0f64; 8];
+            let mut c = r.chunks_exact(8);
+            for x in &mut c {
+                for k in 0..8 {
+                    acc[k] += (x[k] * x[k]) as f64;
+                }
+            }
+            let tail: f64 = c.remainder().iter().map(|&x| (x * x) as f64).sum();
+            let s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + tail;
+            (s as f32).sqrt()
+        }
+        fn row_f64(r: &[f64]) -> f64 {
+            if r.len() == 1 {
+                return r[0].abs();
+            }
+            let mut acc = [0.0f64; 4];
+            let mut c = r.chunks_exact(4);
+            for x in &mut c {
+                for k in 0..4 {
+                    acc[k] += x[k] * x[k];
+                }
+            }
+            let tail: f64 = c.remainder().iter().map(|&x| x * x).sum();
+            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + tail).sqrt()
+        }
+        let g = self.storage().cpu_ref()?;
+        macro_rules! rows_of {
+            ($v:expr, $t:ty, $f:expr, $variant:ident) => {{
+                let Some(r) = self.layout().contiguous_range_in($v.len()) else { return Ok(None) };
+                let src = &$v[r];
+                let mut out = vec![<$t>::default(); rows];
+                #[cfg(feature = "rayon")]
+                if par {
+                    out.par_iter_mut().enumerate().for_each(|(i, o)| *o = $f(&src[i * n..(i + 1) * n]));
+                    CpuStorage::$variant(out)
+                } else {
+                    out.iter_mut().enumerate().for_each(|(i, o)| *o = $f(&src[i * n..(i + 1) * n]));
+                    CpuStorage::$variant(out)
+                }
+                #[cfg(not(feature = "rayon"))]
+                {
+                    let _ = par;
+                    out.iter_mut().enumerate().for_each(|(i, o)| *o = $f(&src[i * n..(i + 1) * n]));
+                    CpuStorage::$variant(out)
+                }
+            }};
+        }
+        let cpu = match &*g {
+            CpuStorage::F32(v) => rows_of!(v, f32, row_f32, F32),
+            CpuStorage::F64(v) => rows_of!(v, f64, row_f64, F64),
+            _ => return Ok(None),
+        };
+        drop(g);
+        let mut shape = self.shape().to_vec();
+        let last = shape.len() - 1;
+        if keepdim {
+            shape[last] = 1;
+        } else {
+            shape.pop();
+        }
+        let value = Tensor::from_storage(Storage::new_cpu(cpu), Layout::contiguous(shape));
+        if !(crate::tensor::is_grad_enabled() && self.requires_grad()) {
+            return Ok(Some(value));
+        }
+        let (xs, nrm) = (self.clone(), value.clone());
+        Ok(Some(Tensor::from_op(value.storage().clone(), value.layout().clone(), "vector_norm", vec![self.clone()], move |g| {
+            let axis = xs.ndim() as isize - 1;
+            if crate::tensor::is_grad_enabled() {
+                let y = Self::root_where_nonzero(&xs.square()?.sum_axes(&[axis], keepdim)?, 0.5)?;
+                return crate::tensor::grad(&[y], std::slice::from_ref(&xs), Some(std::slice::from_ref(g)), true);
+            }
+            let (gk, nk) = if keepdim { (g.clone(), nrm.clone()) } else { (g.unsqueeze(-1)?, nrm.unsqueeze(-1)?) };
+            let zero = nk.zeros_like()?;
+            let pos = nk.ne_tensor(&zero)?;
+            let safe = Tensor::where_cond(&pos, &nk, &nk.ones_like()?)?;
+            let scale = Tensor::where_cond(&pos, &gk.div(&safe)?, &zero)?;
+            Ok(vec![Some(xs.detach().mul(&scale)?)])
+        })))
+    }
+
+    /// `s^e` that is 0 where `s == 0`, with a zero (not NaN) gradient there: the root never sees a zero.
+    pub(crate) fn root_where_nonzero(s: &Tensor, e: f64) -> Result<Tensor> {
+        let zero = s.zeros_like()?;
+        let pos = s.ne_tensor(&zero)?; // s >= 0 or NaN: NaN and inf pass through
+        let safe = Tensor::where_cond(&pos, s, &s.ones_like()?)?;
+        let root = if e == 0.5 { safe.sqrt()? } else { safe.powf(e)? };
+        Tensor::where_cond(&pos, &root, &zero)
     }
 
     /// Global Frobenius / L2 norm of all elements.
@@ -256,6 +468,9 @@ impl Tensor {
     /// Differentiable! Backward uses the closed-form SPD Cholesky adjoint:
     /// $\nabla A = L^{-T} \Phi(L^T \nabla L) L^{-1}$, where $\Phi(M) = \text{tril}(M) - \frac{1}{2}\text{diag}(M)$.
     pub fn cholesky(&self) -> Result<Tensor> {
+        if self.dtype().is_complex() {
+            return self.cholesky_complex();
+        }
         let (batch, n) = check_square_batch("cholesky", self.shape())?;
         let data = self.to_vec::<f64>()?;
         let mut out = vec![0.0f64; batch * n * n];
@@ -288,7 +503,8 @@ impl Tensor {
             CpuStorage::F64(out).to_dtype(&Layout::contiguous(shape.clone()), self.dtype())?;
         let storage =
             Storage::new_cpu(cpu).to_device(&Layout::contiguous(shape.clone()), &self.device())?;
-        let l_tensor = Tensor::from_storage(storage.clone(), Layout::contiguous(shape.clone()));
+        let l_saved = Tensor::from_storage(storage.clone(), Layout::contiguous(shape.clone()));
+        let a_in = self.clone();
 
         Ok(Tensor::from_op(
             storage,
@@ -296,6 +512,9 @@ impl Tensor {
             "cholesky",
             vec![self.clone()],
             move |g| {
+                // under create_graph L is recomputed with a recorded op (the saved copy is detached, which
+                // silently dropped the dL terms of second derivatives)
+                let l_tensor = if crate::tensor::is_grad_enabled() { a_in.cholesky()? } else { l_saved.clone() };
                 // Phi(M) = tril(M, -1) + 0.5 * diag(M) = tril(M, 0) - 0.5 * diag(M)
                 let lt_g = l_tensor.t()?.matmul(g)?;
                 let strict_lower = lt_g.tril(-1)?;
@@ -314,6 +533,9 @@ impl Tensor {
     /// `false`) and optionally transposed (`transpose_a = true` solves $L^T X = B$).
     /// Differentiable with respect to both `self` and `rhs`!
     pub fn triangular_solve(&self, rhs: &Tensor, lower: bool, transpose_a: bool) -> Result<Tensor> {
+        if self.dtype().is_complex() {
+            return Err(Error::Msg("triangular_solve: complex matrices are not supported".into()));
+        }
         let (batch, n) = check_square_batch("triangular_solve", self.shape())?;
         if rhs.ndim() < 2 || rhs.shape()[rhs.ndim() - 2] != n {
             return Err(Error::ShapeMismatch {
@@ -427,6 +649,9 @@ impl Tensor {
     /// Differentiable with respect to both $A$ and $B$:
     /// $\nabla B = A^{-T} \nabla X$, $\nabla A = -(\nabla B) X^T$.
     pub fn solve(&self, rhs: &Tensor) -> Result<Tensor> {
+        if self.dtype().is_complex() || rhs.dtype().is_complex() {
+            return self.solve_complex(rhs);
+        }
         let (batch, n) = check_square_batch("solve", self.shape())?;
         if rhs.ndim() < 2 || rhs.shape()[rhs.ndim() - 2] != n {
             return Err(Error::ShapeMismatch {
@@ -470,6 +695,8 @@ impl Tensor {
             "solve",
             vec![self.clone(), rhs.clone()],
             move |g| {
+                // under create_graph X is recomputed with a recorded op (the saved copy is detached)
+                let x_tensor = if crate::tensor::is_grad_enabled() { a_in.solve(&b_in)? } else { x_tensor.clone() };
                 let grad_b = a_in.t()?.solve(g)?;
                 let gb = if b_in.requires_grad() {
                     Some(grad_b.clone())
@@ -489,6 +716,9 @@ impl Tensor {
     /// Matrix inverse $A^{-1}$ for square (or batched square) $A: [..., n, n]$.
     /// Differentiable ($\nabla A = -A^{-T} (\nabla A^{-1}) A^{-T}$ via [`Tensor::solve`])!
     pub fn inv(&self) -> Result<Tensor> {
+        if self.dtype().is_complex() {
+            return self.inv_complex();
+        }
         let (_, n) = check_square_batch("inv", self.shape())?;
         let eye = Tensor::eye(n, self.dtype(), &self.device())?.broadcast_to(self.shape())?;
         self.solve(&eye)
@@ -497,6 +727,9 @@ impl Tensor {
     /// Sign and natural log of absolute determinant `(sign, logabsdet)` of `[..., n, n]`.
     /// `logabsdet` is differentiable ($\nabla_A \ln|\det A| = A^{-T}$)!
     pub fn slogdet(&self) -> Result<(Tensor, Tensor)> {
+        if self.dtype().is_complex() {
+            return self.slogdet_complex();
+        }
         let (batch, n) = check_square_batch("slogdet", self.shape())?;
         let a_data = self.to_vec::<f64>()?;
         let mut signs = vec![0.0f64; batch];
@@ -545,6 +778,9 @@ impl Tensor {
     /// Determinant $\det(A)$ of a square (or batched square) matrix `[..., n, n]`.
     /// Differentiable ($\nabla_A \det(A) = \det(A) A^{-T}$)!
     pub fn det(&self) -> Result<Tensor> {
+        if self.dtype().is_complex() {
+            return self.det_complex();
+        }
         let (sign, logabsdet) = no_grad(|| self.slogdet())?;
         let det_val = sign.mul(&logabsdet.exp()?)?;
         let a_in = self.clone();
@@ -559,7 +795,9 @@ impl Tensor {
                 let r = exp_shape.len();
                 exp_shape[r - 2] = 1;
                 exp_shape[r - 1] = 1;
-                let scale = g.mul(&det_for_bwd)?.reshape(&exp_shape)?;
+                // under create_graph det(A) is recomputed with a recorded op (the saved copy is detached)
+                let det_now = if crate::tensor::is_grad_enabled() { a_in.det()? } else { det_for_bwd.clone() };
+                let scale = g.mul(&det_now)?.reshape(&exp_shape)?;
                 let inv_t = a_in.inv()?.t()?;
                 Ok(vec![Some(inv_t.mul(&scale)?)])
             },
@@ -571,6 +809,9 @@ impl Tensor {
     /// to machine precision, including for rank-deficient inputs (whose `R`
     /// diagonal entries come out ~0 there).
     pub fn qr(&self) -> Result<(Tensor, Tensor)> {
+        if self.dtype().is_complex() {
+            return self.qr_complex(false);
+        }
         if self.ndim() > 2 {
             let mut v = self.batched_mats(|m| {
                 let (q, r) = m.qr()?;
@@ -667,12 +908,15 @@ impl Tensor {
         // Each output carries the branch with the other cotangent zeroed.
         let q_for_q = q_leaf.clone();
         let r_for_q = r_leaf.clone();
+        let a_q = self.clone();
         let qt = Tensor::from_op(
             q_leaf.storage().clone(),
             q_leaf.layout().clone(),
             "qr_Q",
             vec![self.clone()],
             move |gq| {
+                // under create_graph Q and R come from a recorded qr (the saved copies are detached)
+                let (q_for_q, r_for_q) = if crate::tensor::is_grad_enabled() { a_q.qr()? } else { (q_for_q.clone(), r_for_q.clone()) };
                 let c = gq.t()?.matmul(&q_for_q)?.neg()?;
                 let e = c.tril(0)?.add(&c.tril(-1)?.t()?)?;
                 let d = gq.add(&q_for_q.matmul(&e)?)?;
@@ -682,12 +926,14 @@ impl Tensor {
         );
         let q_for_r = q_leaf.clone();
         let r_for_r = r_leaf.clone();
+        let a_r = self.clone();
         let rt = Tensor::from_op(
             r_leaf.storage().clone(),
             r_leaf.layout().clone(),
             "qr_R",
             vec![self.clone()],
             move |gr| {
+                let (q_for_r, r_for_r) = if crate::tensor::is_grad_enabled() { a_r.qr()? } else { (q_for_r.clone(), r_for_r.clone()) };
                 // Giles (2008): dA = Q E R^{-T} with E = tril(C) + tril(C,-1)^T
                 // and C = R Gr^T (the Q cotangent is zero on this branch).
                 let c = r_for_r.matmul(&gr.t()?)?;
@@ -707,6 +953,9 @@ impl Tensor {
     /// `eigenvalues` are differentiable ($\nabla_A \lambda_k = v_k v_k^T$, i.e.
     /// $\nabla A = V \operatorname{diag}(\nabla \lambda) V^T$)!
     pub fn eigh(&self) -> Result<(Tensor, Tensor)> {
+        if self.dtype().is_complex() {
+            return self.eigh_complex();
+        }
         if self.ndim() > 2 {
             let mut v = self.batched_mats(|m| {
                 let (w, q) = m.eigh()?;
@@ -747,13 +996,29 @@ impl Tensor {
         let v_storage =
             Storage::new_cpu(vec_cpu).to_device(&Layout::contiguous(vec![n, n]), &self.device())?;
         let v_detached = Tensor::from_storage(v_storage.clone(), Layout::contiguous(vec![n, n]));
-        let v_for_vec_bwd = v_detached.clone();
+        let v_saved_vec = v_detached.clone();
+        let a_vec = self.clone();
         let v_tensor = Tensor::from_op(
             v_storage,
             Layout::contiguous(vec![n, n]),
             "eigh_vectors",
             vec![self.clone()],
             move |gv| {
+                // under create_graph V and F come from a recorded eigh (the saved copies are detached)
+                let (v_for_vec_bwd, f_tensor) = if crate::tensor::is_grad_enabled() {
+                    let (w, v) = a_vec.eigh()?;
+                    let diff = w.unsqueeze(0)?.sub(&w.unsqueeze(1)?)?; // [i, j] = w_j - w_i
+                    let dv = diff.to_vec::<f64>()?;
+                    let keep: Vec<f64> = dv.iter().enumerate()
+                        .map(|(idx, &d)| if idx / n != idx % n && d.abs() > 1e-12 { 1.0 } else { 0.0 }).collect();
+                    let keep = Tensor::from_slice_on(&keep, &[n, n], &diff.device())?;
+                    let keep = keep.gt(&keep.zeros_like()?)?;
+                    let safe = Tensor::where_cond(&keep, &diff, &diff.ones_like()?)?;
+                    let f = Tensor::where_cond(&keep, &safe.ones_like()?.div(&safe)?, &diff.zeros_like()?)?;
+                    (v, f)
+                } else {
+                    (v_saved_vec.clone(), f_tensor.clone())
+                };
                 // grad_A = 0.5 * V @ (F * (V^T @ gv) + (F * (V^T @ gv))^T) @ V^T
                 let vt_gv = v_for_vec_bwd.t()?.matmul(gv)?;
                 let m = f_tensor.mul(&vt_gv)?;
@@ -764,7 +1029,8 @@ impl Tensor {
         );
         let val_storage =
             Storage::new_cpu(val_cpu).to_device(&Layout::contiguous(vec![n]), &self.device())?;
-        let v_for_bwd = v_detached;
+        let v_saved_val = v_detached;
+        let a_val = self.clone();
 
         let val_tensor = Tensor::from_op(
             val_storage,
@@ -772,6 +1038,7 @@ impl Tensor {
             "eigh_values",
             vec![self.clone()],
             move |g| {
+                let v_for_bwd = if crate::tensor::is_grad_enabled() { a_val.eigh()?.1 } else { v_saved_val.clone() };
                 // grad_A = V @ diag(g) @ V^T = (V * g.unsqueeze(0)) @ V^T
                 let scaled_v = v_for_bwd.mul(&g.unsqueeze(0)?)?;
                 Ok(vec![Some(scaled_v.matmul(&v_for_bwd.t()?)?)])
@@ -788,6 +1055,9 @@ impl Tensor {
     /// standard (Townsend 2016) backward, valid for distinct nonzero singular values.
     /// NaN entries propagate into the outputs (the reference library raises on non-finite input instead).
     pub fn svd(&self) -> Result<(Tensor, Tensor, Tensor)> {
+        if self.dtype().is_complex() {
+            return self.svd_complex();
+        }
         if self.ndim() > 2 {
             let mut v = self.batched_mats(|m| {
                 let (u, s, vt) = m.svd()?;
@@ -843,14 +1113,34 @@ impl Tensor {
         let sinv_t = Tensor::from_slice_on(&s_vec.iter().map(|&v| 1.0 / v).collect::<Vec<_>>(), &[k], &dev)?
             .to_dtype(self.dtype())?;
 
+        // under create_graph every saved factor (U, S, Vt, F, 1/S) is recomputed from a recorded svd: the saved
+        // copies are detached, which silently dropped terms of second derivatives through singular values/vectors
+        let recorded = {
+            let a_in = self.clone();
+            move || -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor)> {
+                let (u, s, vt) = a_in.svd()?;
+                let s2 = s.mul(&s)?;
+                let d = s2.unsqueeze(0)?.sub(&s2.unsqueeze(1)?)?; // [i, j] = s_j^2 - s_i^2
+                let kk = s.shape()[0];
+                let off: Vec<f64> = (0..kk * kk).map(|idx| if idx / kk != idx % kk { 1.0 } else { 0.0 }).collect();
+                let off = Tensor::from_slice_on(&off, &[kk, kk], &d.device())?;
+                let off = off.gt(&off.zeros_like()?)?;
+                let safe = Tensor::where_cond(&off, &d, &d.ones_like()?)?;
+                let f = Tensor::where_cond(&off, &safe.ones_like()?.div(&safe)?, &d.zeros_like()?)?;
+                let sinv = s.ones_like()?.div(&s)?;
+                Ok((u, s, vt, f, sinv))
+            }
+        };
         let u_bwd = u_out.clone();
         let vt_bwd = vt_out.clone();
+        let rec_s = recorded.clone();
         let s_tensor = Tensor::from_op(
             s_storage,
             Layout::contiguous(vec![k]),
             "svd_s",
             vec![self.clone()],
             move |g| {
+                let (u_bwd, vt_bwd) = if crate::tensor::is_grad_enabled() { let r = rec_s()?; (r.0, r.2) } else { (u_bwd.clone(), vt_bwd.clone()) };
                 // grad_A = U @ diag(g) @ Vt
                 let scaled_u = u_bwd.mul(&g.unsqueeze(0)?)?;
                 Ok(vec![Some(scaled_u.matmul(&vt_bwd)?)])
@@ -858,12 +1148,16 @@ impl Tensor {
         );
 
         let (u_c, vt_c, f_c, s_c, sinv_c) = (u_out.clone(), vt_out.clone(), f_t.clone(), s_t.clone(), sinv_t.clone());
+        let rec_u = recorded.clone();
         let u_tensor = Tensor::from_op(
             u_out.storage().clone(),
             u_out.layout().clone(),
             "svd_u",
             vec![self.clone()],
             move |gu| {
+                let (u_c, s_c, vt_c, f_c, sinv_c) = if crate::tensor::is_grad_enabled() { rec_u()? } else {
+                    (u_c.clone(), s_c.clone(), vt_c.clone(), f_c.clone(), sinv_c.clone())
+                };
                 let utgu = u_c.t()?.matmul(gu)?;
                 let j = f_c.mul(&utgu)?;
                 let sym = j.add(&j.t()?)?.mul(&s_c.unsqueeze(0)?)?; // (J + J^T) S
@@ -875,12 +1169,16 @@ impl Tensor {
         );
 
         let (u_c, vt_c, f_c, s_c, sinv_c) = (u_out.clone(), vt_out.clone(), f_t, s_t, sinv_t);
+        let rec_vt = recorded;
         let vt_tensor = Tensor::from_op(
             vt_out.storage().clone(),
             vt_out.layout().clone(),
             "svd_vt",
             vec![self.clone()],
             move |gvt| {
+                let (u_c, s_c, vt_c, f_c, sinv_c) = if crate::tensor::is_grad_enabled() { rec_vt()? } else {
+                    (u_c.clone(), s_c.clone(), vt_c.clone(), f_c.clone(), sinv_c.clone())
+                };
                 // gvt: [k, n]; with V = Vt^T, gV = gvt^T and V^T gV = Vt gvt^T
                 let vtgv = vt_c.matmul(&gvt.t()?)?;
                 let kmat = f_c.mul(&vtgv)?;
@@ -898,6 +1196,9 @@ impl Tensor {
     /// equipped with the exact Golub-Pereyra analytical backward pass.
     /// NaN entries propagate into the outputs (the reference library raises on non-finite input instead).
     pub fn pinv(&self, rcond: f64) -> Result<Tensor> {
+        if self.dtype().is_complex() {
+            return self.pinv_complex(rcond);
+        }
         if self.ndim() > 2 {
             return Ok(self.batched_mats(|m| Ok(vec![m.pinv(rcond)?]))?.remove(0));
         }
@@ -926,12 +1227,17 @@ impl Tensor {
 
         let a_saved = self.detach();
         let pinv_saved = pinv_primal.detach();
+        let a_rec = self.clone();
         Ok(Tensor::from_op(
             storage,
             layout,
             "pinv",
             vec![self.clone()],
             move |g| {
+                // under create_graph A and A^+ are the recorded ones (the saved copies are detached)
+                let (a_saved, pinv_saved) = if crate::tensor::is_grad_enabled() { (a_rec.clone(), a_rec.pinv(rcond)?) } else {
+                    (a_saved.clone(), pinv_saved.clone())
+                };
                 // Golub & Pereyra (1973):
                 // dA = -(A^+)^T G (A^+)^T
                 //      + (I_m - A A^+) G^T A^+ (A^+)^T
@@ -967,6 +1273,9 @@ impl Tensor {
     /// Differentiable matrix exponential `exp(A)` via
     /// scaling-and-squaring with a 10th-order Taylor approximation.
     pub fn matrix_exp(&self) -> Result<Tensor> {
+        if self.dtype().is_complex() {
+            return self.matrix_exp_complex();
+        }
         if self.ndim() > 2 {
             return Ok(self.batched_mats(|m| Ok(vec![m.matrix_exp()?]))?.remove(0));
         }
@@ -1094,6 +1403,9 @@ impl Tensor {
     /// solves $A X = B$ (`self` = $B$) given Cholesky factor $L$ ($A = L L^T$, `upper = false`)
     /// or $U$ ($A = U^T U$, `upper = true`) via two chained differentiable triangular solves.
     pub fn cholesky_solve(&self, factor: &Tensor, upper: bool) -> Result<Tensor> {
+        if self.dtype().is_complex() {
+            return Err(Error::Msg("cholesky_solve: complex matrices are not supported".into()));
+        }
         if upper {
             // U^T (U X) = B -> solve U^T Y = B, then U X = Y
             let y = factor.triangular_solve(self, false, true)?;
@@ -1107,6 +1419,9 @@ impl Tensor {
 
     /// Computes the $P, L, U$ decomposition with partial pivoting such that $A = P L U$.
     pub fn lu(&self) -> Result<(Tensor, Tensor, Tensor)> {
+        if self.dtype().is_complex() {
+            return Err(Error::Msg("lu: complex matrices are not supported".into()));
+        }
         if self.ndim() > 2 {
             let mut v = self.batched_mats(|m| {
                 let (p, l, u) = m.lu()?;
@@ -1196,12 +1511,57 @@ impl Tensor {
                 d1, d2
             )));
         }
-        let diff = self.unsqueeze(-2)?.sub(&other.unsqueeze(-3)?)?;
-        if (p - 2.0).abs() < 1e-12 {
-            diff.square()?.sum_axis(-1, false)?.sqrt()
-        } else {
-            diff.norm_p(p, &[-1], false)
+        // p = 2 with more than 25 rows on either side: the reference's matrix-product form ||x||^2 + ||y||^2 - 2 x.y, so no
+        // [..., N, M, D] difference tensor is built (39x the reference's time for 512 x 512 x 64)
+        let nd = self.ndim();
+        let (n1, n2) = (self.shape()[nd - 2], other.shape()[other.ndim() - 2]);
+        if p == 2.0
+            && (n1 > 25 || n2 > 25)
+            && nd == other.ndim()
+            && self.shape()[..nd - 2] == other.shape()[..nd - 2]
+            && self.dtype() == other.dtype()
+            && self.dtype().is_floating_point()
+        {
+            return self.cdist_euclid_mm(other);
         }
+        // norm_p gives a zero distance a zero gradient (the reference subgradient; sqrt of the summed squares made it NaN)
+        self.unsqueeze(-2)?.sub(&other.unsqueeze(-3)?)?.norm_p(p, &[-1], false)
+    }
+
+    /// `sqrt(max(||x_i||^2 + ||y_j||^2 - 2 x_i . y_j, 0))` for `[..., N, D]` and `[..., M, D]` with equal batch dims.
+    fn euclid_mm_dist(x: &Tensor, y: &Tensor) -> Result<Tensor> {
+        let xn = x.square()?.sum_axis(-1, true)?;
+        let yn = y.square()?.sum_axis(-1, true)?.transpose(-2, -1)?;
+        let d2 = x.matmul(&y.transpose(-2, -1)?)?.mul_scalar(-2.0)?.add(&xn)?.add(&yn)?;
+        Self::root_where_nonzero(&d2.clamp(0.0, f64::INFINITY)?, 0.5)
+    }
+
+    /// Euclidean `cdist` through the matrix product, with the exact backward `dx_i = sum_j G_ij (x_i - y_j)` and
+    /// `dy_j = sum_i G_ij (y_j - x_i)`, `G = g / d` (0 where `d = 0`, the reference subgradient), as two matrix products.
+    /// While a graph is recorded (a higher-order gradient) the backward recomputes the distances from the inputs so it
+    /// stays differentiable.
+    fn cdist_euclid_mm(&self, other: &Tensor) -> Result<Tensor> {
+        let d = crate::tensor::no_grad(|| Self::euclid_mm_dist(&self.detach(), &other.detach()))?;
+        let (xs, ys, dd) = (self.clone(), other.clone(), d.clone());
+        let (rx, ry) = (self.requires_grad(), other.requires_grad());
+        Ok(Tensor::from_op(d.storage().clone(), d.layout().clone(), "cdist", vec![self.clone(), other.clone()], move |g| {
+            let (x, y, dist) = if crate::tensor::is_grad_enabled() {
+                (xs.clone(), ys.clone(), Self::euclid_mm_dist(&xs, &ys)?)
+            } else {
+                (xs.detach(), ys.detach(), dd.clone())
+            };
+            let zero = dist.zeros_like()?;
+            let pos = dist.gt(&zero)?;
+            let safe = Tensor::where_cond(&pos, &dist, &dist.ones_like()?)?;
+            let g2 = Tensor::where_cond(&pos, &g.div(&safe)?, &zero)?;
+            let dx = if rx { Some(x.mul(&g2.sum_axis(-1, true)?)?.sub(&g2.matmul(&y)?)?) } else { None };
+            let dy = if ry {
+                Some(y.mul(&g2.sum_axis(-2, true)?.transpose(-2, -1)?)?.sub(&g2.transpose(-2, -1)?.matmul(&x)?)?)
+            } else {
+                None
+            };
+            Ok(vec![dx, dy])
+        }))
     }
 
     /// Differentiable sample covariance matrix of a 1D or 2D `[variables, observations]` tensor.
@@ -1340,9 +1700,11 @@ fn check_square_batch(op: &'static str, shape: &[usize]) -> Result<(usize, usize
 }
 
 fn lu_solve_single(a: &[f64], b: &[f64], n: usize, k_cols: usize) -> Result<Vec<f64>> {
+    // PA = LU with partial pivoting (whole rows are swapped, so the stored L is the final one), then the right-hand side is
+    // permuted, forward-substituted with the unit L and back-substituted with U. The two substitutions work on contiguous
+    // rows, and a wide right-hand side (the identity of `inv`) is cut into column tiles solved in parallel.
     let mut lu = a.to_vec();
-    let mut x = b.to_vec();
-
+    let mut piv_rows = vec![0usize; n];
     for i in 0..n {
         let mut pivot_row = i;
         let mut max_val = lu[i * n + i].abs();
@@ -1356,37 +1718,93 @@ fn lu_solve_single(a: &[f64], b: &[f64], n: usize, k_cols: usize) -> Result<Vec<
         if max_val < 1e-14 {
             return Err(Error::Msg("solve: singular matrix encountered".into()));
         }
+        piv_rows[i] = pivot_row;
         if pivot_row != i {
             for col in 0..n {
                 lu.swap(i * n + col, pivot_row * n + col);
             }
-            for col in 0..k_cols {
-                x.swap(i * k_cols + col, pivot_row * k_cols + col);
-            }
         }
         let piv = lu[i * n + i];
+        let (head, tail) = lu.split_at_mut((i + 1) * n);
+        let row_i = &head[i * n..];
         for r in (i + 1)..n {
-            let factor = lu[r * n + i] / piv;
-            lu[r * n + i] = factor;
-            for c in (i + 1)..n {
-                lu[r * n + c] -= factor * lu[i * n + c];
-            }
-            for col in 0..k_cols {
-                x[r * k_cols + col] -= factor * x[i * k_cols + col];
+            let row_r = &mut tail[(r - i - 1) * n..(r - i) * n];
+            let factor = row_r[i] / piv;
+            row_r[i] = factor;
+            if factor != 0.0 {
+                for (x, &u) in row_r[i + 1..].iter_mut().zip(&row_i[i + 1..]) {
+                    *x -= factor * u;
+                }
             }
         }
     }
 
-    for i in (0..n).rev() {
-        let piv = lu[i * n + i];
-        for col in 0..k_cols {
-            let mut sum = x[i * k_cols + col];
-            for j in (i + 1)..n {
-                sum -= lu[i * n + j] * x[j * k_cols + col];
+    // solves the `w` right-hand-side columns held row-major in `x` (n rows of width w)
+    let solve_tile = |x: &mut [f64], w: usize| {
+        for i in 0..n {
+            if piv_rows[i] != i {
+                for c in 0..w {
+                    x.swap(i * w + c, piv_rows[i] * w + c);
+                }
             }
-            x[i * k_cols + col] = sum / piv;
         }
+        for i in 0..n {
+            let (head, tail) = x.split_at_mut((i + 1) * w);
+            let row_i = &head[i * w..];
+            for r in (i + 1)..n {
+                let l = lu[r * n + i];
+                if l != 0.0 {
+                    for (xr, &xi) in tail[(r - i - 1) * w..(r - i) * w].iter_mut().zip(row_i) {
+                        *xr -= l * xi;
+                    }
+                }
+            }
+        }
+        for i in (0..n).rev() {
+            let (head, tail) = x.split_at_mut((i + 1) * w);
+            let row_i = &mut head[i * w..];
+            for j in (i + 1)..n {
+                let u = lu[i * n + j];
+                if u != 0.0 {
+                    for (xi, &xj) in row_i.iter_mut().zip(&tail[(j - i - 1) * w..(j - i) * w]) {
+                        *xi -= u * xj;
+                    }
+                }
+            }
+            let piv = lu[i * n + i];
+            for xi in row_i.iter_mut() {
+                *xi /= piv;
+            }
+        }
+    };
+
+    const TILE: usize = 32;
+    if k_cols >= 2 * TILE && n >= 64 {
+        use rayon::prelude::*;
+        let tiles: Vec<(usize, usize)> = (0..k_cols).step_by(TILE).map(|c0| (c0, (c0 + TILE).min(k_cols))).collect();
+        let solved: Vec<Vec<f64>> = tiles
+            .par_iter()
+            .map(|&(c0, c1)| {
+                let w = c1 - c0;
+                let mut tile = vec![0.0f64; n * w];
+                for r in 0..n {
+                    tile[r * w..(r + 1) * w].copy_from_slice(&b[r * k_cols + c0..r * k_cols + c1]);
+                }
+                solve_tile(&mut tile, w);
+                tile
+            })
+            .collect();
+        let mut x = vec![0.0f64; n * k_cols];
+        for (&(c0, c1), tile) in tiles.iter().zip(&solved) {
+            let w = c1 - c0;
+            for r in 0..n {
+                x[r * k_cols + c0..r * k_cols + c1].copy_from_slice(&tile[r * w..(r + 1) * w]);
+            }
+        }
+        return Ok(x);
     }
+    let mut x = b.to_vec();
+    solve_tile(&mut x, k_cols);
     Ok(x)
 }
 

@@ -379,7 +379,7 @@ def test_loss_extensions():
     pos = ox.from_numpy(np.zeros((2, 4), dtype=np.float32))
     neg = ox.from_numpy(np.ones((2, 4), dtype=np.float32) * 2.0)
     loss_trip = triplet(a, pos, neg)
-    assert float(loss_trip.to_numpy()[0]) == 0.0
+    assert loss_trip.item() == 0.0
 
     # 28. RankNetLoss
     ranknet = ox.RankNetLoss()
@@ -563,7 +563,8 @@ def test_quant_compression():
     # Check that product X * W^T is approximately preserved
     orig_prod = np.matmul(x, w.T)
     sm_prod = np.matmul(x_sm.to_numpy(), w_sm.to_numpy().T)
-    np.testing.assert_allclose(orig_prod, sm_prod, rtol=1e-4)
+    # atol: near-zero float32 entries failed rtol alone on ~1.7% of unseeded runs (error ~1e-7 of the scale)
+    np.testing.assert_allclose(orig_prod, sm_prod, rtol=1e-4, atol=1e-5 * np.abs(orig_prod).max())
 
     # 43. GPTQQuantizer
     w_gptq = ox.GPTQQuantizer.quantize(w, num_bits=4)

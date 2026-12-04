@@ -264,11 +264,16 @@ impl Drop for Tracked {
             return;
         }
         crate::memory::on_free(self.bytes);
-        // large f32 buffers go back to the pool instead of to the operating system
-        if self.bytes >= crate::pool::MIN_LEN * 4
-            && let Ok(StorageInner::Cpu(CpuStorage::F32(v))) = self.lock.get_mut()
-        {
-            crate::pool::give(std::mem::take(v));
+        // large f32, f64, half-width and i64 (index) buffers go back to the pool instead of to the operating system
+        if self.bytes >= crate::pool::MIN_LEN * 4 {
+            match self.lock.get_mut() {
+                Ok(StorageInner::Cpu(CpuStorage::F32(v))) => crate::pool::give(std::mem::take(v)),
+                Ok(StorageInner::Cpu(CpuStorage::I64(v))) => crate::pool::give_typed(std::mem::take(v)),
+                Ok(StorageInner::Cpu(CpuStorage::F64(v))) => crate::pool::give_typed(std::mem::take(v)),
+                Ok(StorageInner::Cpu(CpuStorage::F16(v))) => crate::pool::give_typed(std::mem::take(v)),
+                Ok(StorageInner::Cpu(CpuStorage::BF16(v))) => crate::pool::give_typed(std::mem::take(v)),
+                _ => {}
+            }
         }
     }
 }
@@ -315,6 +320,52 @@ impl Storage {
     }
 
     /// Fused single-pass last-axis softmax on contiguous CPU storage (returns `None` to fall back).
+    /// im2col on a wgpu GPU (see `WgpuStorage::im2col`); `None` for other storages or unsupported cases.
+    #[allow(unused_variables)]
+    pub(crate) fn wgpu_im2col(&self, layout: &Layout, n: usize, geo: [usize; 13]) -> Result<Option<Self>> {
+        #[cfg(feature = "wgpu")]
+        if let StorageInner::Wgpu(s) = &*self.0.read().unwrap_or_else(|p| p.into_inner()) {
+            return Ok(s.im2col(layout, n, geo)?.map(Self::new_wgpu));
+        }
+        Ok(None)
+    }
+
+    /// 2-D max pooling on a wgpu GPU (see `WgpuStorage::max_pool2d`): pooled values and f32 winner positions.
+    #[allow(unused_variables)]
+    pub(crate) fn wgpu_max_pool2d(&self, layout: &Layout, planes: usize, geo: [usize; 10]) -> Result<Option<(Self, Self)>> {
+        #[cfg(feature = "wgpu")]
+        if let StorageInner::Wgpu(s) = &*self.0.read().unwrap_or_else(|p| p.into_inner()) {
+            return Ok(s.max_pool2d(layout, planes, geo)?.map(|(v, a)| (Self::new_wgpu(v), Self::new_wgpu(a))));
+        }
+        Ok(None)
+    }
+
+    /// Fused last-axis layer normalization on a wgpu GPU (see `WgpuStorage::layer_norm_last`); same outputs as
+    /// `cuda_layer_norm`. `None` unless every storage is on wgpu.
+    #[allow(unused_variables, clippy::type_complexity)]
+    pub(crate) fn wgpu_layer_norm(&self, layout: &Layout, w: Option<&Self>, b: Option<&Self>, eps: f64, keep_stats: bool) -> Result<Option<(Self, Option<Self>, Option<Self>)>> {
+        #[cfg(feature = "wgpu")]
+        {
+            let gx = self.0.read().unwrap_or_else(|p| p.into_inner());
+            let StorageInner::Wgpu(xs) = &*gx else { return Ok(None) };
+            let gw = w.map(|t| t.0.read().unwrap_or_else(|p| p.into_inner()));
+            let gb = b.map(|t| t.0.read().unwrap_or_else(|p| p.into_inner()));
+            let ws = match gw.as_deref() {
+                None => None,
+                Some(StorageInner::Wgpu(s)) => Some(s),
+                Some(_) => return Ok(None),
+            };
+            let bs = match gb.as_deref() {
+                None => None,
+                Some(StorageInner::Wgpu(s)) => Some(s),
+                Some(_) => return Ok(None),
+            };
+            return Ok(xs.layer_norm_last(layout, ws, bs, eps, keep_stats)?.map(|(y, h, r)| (Self::new_wgpu(y), h.map(Self::new_wgpu), r.map(Self::new_wgpu))));
+        }
+        #[allow(unreachable_code)]
+        Ok(None)
+    }
+
     pub(crate) fn try_softmax_last_axis(&self, layout: &Layout, needs_grad: bool) -> Option<Self> {
         // NVRTC-compiled kernel on CUDA tensors: rows with a non-finite maximum need the composed path when gradients are
         // recorded (its +inf rows have a zero gradient), so the kernel reports them and this returns `None` for those
@@ -487,7 +538,10 @@ impl Storage {
             return false;
         }
         {
-            // CUDA tensors: one fused kernel, updating the buffers in place
+            // CUDA tensors: one fused kernel, updating the buffers in place (each on a private buffer first)
+            if self.cuda_unshare().is_err() || m_stor.cuda_unshare().is_err() || v_stor.cuda_unshare().is_err() {
+                return false;
+            }
             let (rp, rg, rm, rv) = (self.read(), grad.read(), m_stor.read(), v_stor.read());
             if let (StorageInner::Cuda(p), StorageInner::Cuda(g), StorageInner::Cuda(m), StorageInner::Cuda(v)) = (&*rp, &*rg, &*rm, &*rv) {
                 return p.adam_step_gpu(p_layout, g, g_layout, m, v, lr, beta1, beta2, eps, weight_decay, decoupled, bc1, bc2).unwrap_or(false);
@@ -677,6 +731,11 @@ impl Storage {
         Self(Tracked::new(StorageInner::Cpu(s)))
     }
 
+    /// A new storage holding a copy of this one's buffer (an in-place op's snapshot of the previous value).
+    pub(crate) fn duplicate(&self) -> Self {
+        Self(Tracked::new(self.read().clone()))
+    }
+
     #[cfg(feature = "wgpu")]
     pub fn new_wgpu(s: WgpuStorage) -> Self {
         Self(Tracked::new(StorageInner::Wgpu(s)))
@@ -721,6 +780,11 @@ impl Storage {
         self.0
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether this storage lives on a CUDA device.
+    pub fn is_cuda_storage(&self) -> bool {
+        matches!(&*self.read(), StorageInner::Cuda(_))
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -857,6 +921,23 @@ impl Storage {
         }
     }
 
+    /// A one-element host storage beside a device operand, moved to that device: the reference library lets a 0-dim CPU
+    /// tensor join an op on any device, and the Python layer wraps scalars exactly that way (`x % 5`, `x // 4` and
+    /// `clamp(lo_tensor, hi)` on an integer or CUDA tensor failed with a device mismatch). `None` when neither side
+    /// qualifies. A 1-element storage is only ever read at offset 0, so the caller's broadcast layout stays valid.
+    // ponytail: a host scalar that requires grad gets its gradient on the device; move it explicitly if that matters
+    fn align_host_scalar(&self, other: &Self) -> Result<Option<(Self, Self)>> {
+        let one = Layout::contiguous(vec![1]);
+        let (da, db) = (self.device(), other.device());
+        if da.is_cpu() && !db.is_cpu() && !db.is_meta() && self.len() == 1 {
+            return Ok(Some((self.to_device(&one, &db)?, other.clone())));
+        }
+        if db.is_cpu() && !da.is_cpu() && !da.is_meta() && other.len() == 1 {
+            return Ok(Some((self.clone(), other.to_device(&one, &da)?)));
+        }
+        Ok(None)
+    }
+
     pub fn binary_op(
         &self,
         lhs_layout: &Layout,
@@ -866,6 +947,9 @@ impl Storage {
     ) -> Result<Self> {
         let _prof = crate::profiler::scope("binary_op", lhs_layout.shape());
         if self.device() != rhs.device() {
+            if let Some((a, b)) = self.align_host_scalar(rhs)? {
+                return a.binary_op(lhs_layout, &b, rhs_layout, op);
+            }
             return Err(Error::DeviceMismatch {
                 op: "binary_op",
                 lhs: self.device().to_string(),
@@ -934,6 +1018,9 @@ impl Storage {
     ) -> Result<Self> {
         let _prof = crate::profiler::scope("cmp_op", lhs_layout.shape());
         if self.device() != rhs.device() {
+            if let Some((a, b)) = self.align_host_scalar(rhs)? {
+                return a.cmp_op(lhs_layout, &b, rhs_layout, op);
+            }
             return Err(Error::DeviceMismatch {
                 op: "cmp_op",
                 lhs: self.device().to_string(),
@@ -1026,6 +1113,9 @@ impl Storage {
         f: impl Fn(&CpuStorage, &Layout, &CpuStorage, &Layout) -> Result<CpuStorage>,
     ) -> Result<Self> {
         if self.device() != rhs.device() {
+            if let Some((a, b)) = self.align_host_scalar(rhs)? {
+                return a.pair_op(lhs_layout, &b, rhs_layout, op_name, out_dtype, f);
+            }
             return Err(Error::DeviceMismatch {
                 op: op_name,
                 lhs: self.device().to_string(),
@@ -1182,6 +1272,21 @@ impl Storage {
     ) -> Result<Self> {
         let dev = t.device();
         if cond.device() != dev || f.device() != dev {
+            // one-element host operands (a scalar branch or condition) join the device of the others
+            let target = [cond, t, f].into_iter().map(Self::device).find(|d| !d.is_cpu() && !d.is_meta());
+            if let Some(target) = target {
+                let one = Layout::contiguous(vec![1]);
+                let lift = |s: &Self| -> Result<Option<Self>> {
+                    Ok(if s.device().is_cpu() && s.len() == 1 { Some(s.to_device(&one, &target)?) } else { None })
+                };
+                let (c2, t2, f2) = (lift(cond)?, lift(t)?, lift(f)?);
+                if c2.is_some() || t2.is_some() || f2.is_some() {
+                    let (c, tt, ff) = (c2.as_ref().unwrap_or(cond), t2.as_ref().unwrap_or(t), f2.as_ref().unwrap_or(f));
+                    if c.device() == target && tt.device() == target && ff.device() == target {
+                        return Self::where_cond(c, cond_l, tt, t_l, ff, f_l);
+                    }
+                }
+            }
             return Err(Error::DeviceMismatch {
                 op: "where_cond",
                 lhs: dev.to_string(),
@@ -1202,6 +1307,15 @@ impl Storage {
             && let Some(out) = cuda_kernels::CudaStorage::where_gpu(c, cond_l, a, t_l, b, f_l)?
         {
             return Ok(Self::new_cuda(out));
+        }
+        // a non-bool CUDA condition (an int64 mask, say): cast it to bool on the device (nonzero, NaN included, is true,
+        // as on the host) and select there; it was downloaded with both branches and the result uploaded
+        if cond.dtype() != DType::Bool
+            && let StorageInner::Cuda(c) = &*cond.read()
+            && let Some(cb) = c.cast_gpu(cond_l, DType::Bool)?
+        {
+            let cb = Self::new_cuda(cb);
+            return Self::where_cond(&cb, &Layout::contiguous(cond_l.shape().to_vec()), t, t_l, f, f_l);
         }
         let cc = cond.cpu_ref()?;
         let ct = t.cpu_ref()?;
@@ -1417,6 +1531,13 @@ impl Storage {
             return Err(Error::Msg(
                 "Cannot move Meta tensor to physical device without data materialization".into(),
             ));
+        }
+        // a CUDA view of part of its buffer: copy just the view on the device first (reading the storage downloaded all of
+        // it, so moving a 4-byte slice of a 64 MB tensor to the host took 23 ms)
+        if self.device().is_cuda() && layout.numel() < self.len() {
+            let dense = self.to_contiguous(layout)?;
+            let cpu = dense.cpu_ref()?.to_contiguous(&Layout::contiguous(layout.shape().to_vec()))?;
+            return Self::from_cpu_on_device(cpu, dst);
         }
         let cpu = self.cpu_ref()?.to_contiguous(layout)?;
         Self::from_cpu_on_device(cpu, dst)

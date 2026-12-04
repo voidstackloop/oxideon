@@ -480,6 +480,7 @@ impl CudaBuffer {
         let buf = Self::alloc(device_index, bytes)?;
         if bytes > 0 {
             let a = api()?;
+            note_transfer(true, bytes);
             check(
                 unsafe { (a.cu_memcpy_htod)(buf.ptr, data.as_ptr() as *const c_void, bytes) },
                 "cuMemcpyHtoD_v2",
@@ -497,6 +498,7 @@ impl CudaBuffer {
         let mut out = vec![0.0f32; len];
         if bytes > 0 {
             let a = api()?;
+            note_transfer(false, bytes);
             check(
                 unsafe { (a.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, self.ptr, bytes) },
                 "cuMemcpyDtoH_v2",
@@ -679,6 +681,23 @@ fn kernel_profile() -> &'static Mutex<std::collections::HashMap<String, (u64, f6
     P.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+static TRANSFERS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn note_transfer(to_device: bool, bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let i = if to_device { 0 } else { 2 };
+    TRANSFERS[i].fetch_add(1, Relaxed);
+    TRANSFERS[i + 1].fetch_add(bytes as u64, Relaxed);
+}
+
+/// Synchronous host <-> device copies since the process started (or the last reset):
+/// `[host_to_device copies, bytes, device_to_host copies, bytes]`. A CUDA op that falls back to the CPU shows up here
+/// as a download and an upload; so does every `.item()` / `.to_numpy()`.
+pub fn cuda_transfer_stats(reset: bool) -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| if reset { TRANSFERS[i].swap(0, Relaxed) } else { TRANSFERS[i].load(Relaxed) })
+}
+
 /// The kernel timings gathered since the last call, `(kernel, launches, seconds)` slowest first, and resets them.
 pub fn cuda_kernel_profile_take() -> Vec<(String, u64, f64)> {
     let mut p = kernel_profile().lock().unwrap_or_else(|e| e.into_inner());
@@ -832,6 +851,7 @@ impl CudaBuffer {
         let buf = Self::alloc(device_index, data.len())?;
         if !data.is_empty() {
             let a = api()?;
+            note_transfer(true, data.len());
             check(unsafe { (a.cu_memcpy_htod)(buf.ptr, data.as_ptr() as *const c_void, data.len()) }, "cuMemcpyHtoD_v2")?;
         }
         Ok(buf)
@@ -846,6 +866,7 @@ impl CudaBuffer {
         let mut out = vec![0u8; len];
         if len > 0 {
             let a = api()?;
+            note_transfer(false, len);
             check(unsafe { (a.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, self.ptr, len) }, "cuMemcpyDtoH_v2")?;
         }
         Ok(out)

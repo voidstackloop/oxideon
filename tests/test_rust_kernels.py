@@ -95,7 +95,9 @@ def test_lion_and_lamb_match_their_formulas():
         np.testing.assert_allclose(A(w), ref, rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("kw", [dict(lr=1e-2), dict(lr=1e-2, beta1=0.9, weight_decay=0.1)])
+# a fixed step (`scale_parameter=False`): with the reference parameter scaling the step of a zero-initialized weight is
+# 1e-3 * lr, as in transformers' Adafactor
+@pytest.mark.parametrize("kw", [dict(lr=1e-2, scale_parameter=False), dict(lr=1e-2, beta1=0.9, weight_decay=0.1, scale_parameter=False)])
 def test_adafactor_reduces_a_quadratic(kw):
     target = rng.standard_normal((5, 4)).astype(np.float32)
     w = T(np.zeros((5, 4), np.float32)).requires_grad_(True)
@@ -173,3 +175,187 @@ def test_lu_norm_pinv_eig():
     np.testing.assert_allclose(SQ @ vv, vv * wv, atol=1e-8)
     sym = SQ + SQ.T
     np.testing.assert_allclose(np.sort(A(ox.linalg.eigvals(T(sym)))), np.linalg.eigvalsh(sym), atol=1e-9)
+
+
+def _reference_adafactor(w, grads, lr=None, eps=(1e-30, 1e-3), clip_threshold=1.0, decay_rate=-0.8, beta1=None,
+                         weight_decay=0.0, scale_parameter=True, relative_step=True, warmup_init=False):
+    """A NumPy transcription of transformers.optimization.Adafactor.step (float64)."""
+    import math
+
+    def rms(x):
+        return float(np.sqrt(np.mean(x * x)))
+
+    w = w.astype(np.float64).copy()
+    factored = w.ndim >= 2
+    row, col = (np.zeros(w.shape[:-1]), np.zeros(w.shape[:-2] + w.shape[-1:])) if factored else (None, None)
+    sq = None if factored else np.zeros(w.shape)
+    m = np.zeros(w.shape) if beta1 is not None else None
+    for step, g in enumerate(grads, 1):
+        rel = min(1e-6 * step if warmup_init else 1e-2, 1.0 / math.sqrt(step)) if relative_step else lr
+        lr_t = rel * (max(eps[1], rms(w)) if scale_parameter else 1.0)
+        b2 = 1.0 - step ** decay_rate
+        upd = g * g + eps[0]
+        if factored:
+            row = b2 * row + (1 - b2) * upd.mean(axis=-1)
+            col = b2 * col + (1 - b2) * upd.mean(axis=-2)
+            u = g / np.sqrt(row / row.mean(axis=-1, keepdims=True))[..., :, None] / np.sqrt(col)[..., None, :]
+        else:
+            sq = b2 * sq + (1 - b2) * upd
+            u = g / np.sqrt(sq)
+        u = u / max(1.0, rms(u) / clip_threshold) * lr_t
+        if beta1 is not None:
+            m = beta1 * m + (1 - beta1) * u
+            u = m
+        w = w - w * weight_decay * lr_t - u
+    return w
+
+
+@pytest.mark.parametrize("shape", [(5, 4), (7,), (2, 3, 4)])
+@pytest.mark.parametrize("kw", [dict(), dict(warmup_init=True), dict(scale_parameter=False), dict(clip_threshold=0.5, beta1=0.8),
+                                dict(lr=1e-2, scale_parameter=False), dict(lr=1e-2, beta1=0.9, weight_decay=0.1)])
+def test_adafactor_matches_the_reference_algorithm(shape, kw):
+    """relative_step / scale_parameter / warmup_init are honoured, and the update is RMS-clipped and scaled before the
+    momentum, as in transformers' Adafactor (they were ignored and the update was L2-clipped)."""
+    r = np.random.default_rng(3)
+    w0 = r.standard_normal(shape)
+    grads = [r.standard_normal(shape) for _ in range(8)]
+    w = ox.tensor(w0, dtype=ox.float64).requires_grad_(True)
+    opt = ox.optim.Adafactor([w], **kw)
+    for g in grads:
+        w.set_grad(ox.tensor(g, dtype=ox.float64))
+        opt.step()
+    ref_kw = dict(kw)
+    ref_kw.setdefault("relative_step", "lr" not in kw)
+    np.testing.assert_allclose(w.detach().to_numpy(), _reference_adafactor(w0, grads, **ref_kw), rtol=1e-12, atol=1e-14)
+
+
+def test_adafactor_rejects_a_manual_lr_with_relative_step():
+    w = ox.tensor(np.zeros(3), dtype=ox.float64).requires_grad_(True)
+    with pytest.raises(ValueError):
+        ox.optim.Adafactor([w], lr=1e-3, relative_step=True)
+    with pytest.raises(ValueError):
+        ox.optim.Adafactor([w], lr=1e-3, warmup_init=True)
+
+
+def test_sgdr_scheduler_drives_param_groups():
+    """SGDRScheduler with a standard optimizer (read-only `lr`) used to raise; it now sets every group's lr from its own
+    initial value on the warm-restart cosine schedule."""
+    import math
+    from oxideon.optim_ext import SGDRScheduler
+
+    p, q = ox.nn.Parameter(ox.zeros(2)), ox.nn.Parameter(ox.zeros(2))
+    opt = ox.optim.SGD([{"params": [p]}, {"params": [q], "lr": 0.05}], lr=0.1)
+    sched = SGDRScheduler(opt, t_0=4, t_mult=2, eta_min=0.0)
+    t_cur, t_i = 0, 4
+    for _ in range(12):
+        sched.step()
+        t_cur += 1
+        if t_cur >= t_i:
+            t_cur, t_i = 0, t_i * 2
+        f = 0.5 * (1 + math.cos(math.pi * t_cur / t_i))
+        assert abs(opt.param_groups[0]["lr"] - 0.1 * f) < 1e-12 and abs(opt.param_groups[1]["lr"] - 0.05 * f) < 1e-12
+
+
+@pytest.mark.parametrize("kw", [dict(), dict(use_bias_correction=True), dict(safeguard_warmup=True), dict(weight_decay=0.01)])
+def test_prodigy_adapts_its_step_and_converges(kw):
+    """Prodigy (the reference algorithm): `d` grows from d_init and a linear regression converges with the default lr=1.
+    The old estimate (s divided by sqrt(v)) diverged on this problem."""
+    from oxideon.optim_ext import ProdigyOptimizer
+
+    r = np.random.default_rng(0)
+    X = r.standard_normal((64, 5)).astype(np.float32)
+    Y = X @ r.standard_normal((5, 3)).astype(np.float32)
+    m = ox.nn.Linear(5, 3)
+    opt = ProdigyOptimizer(list(m.parameters()), **kw)
+
+    def loss():
+        return ((m(ox.tensor(X)) - ox.tensor(Y)) ** 2).mean()
+
+    start = float(loss().item())
+    for _ in range(300):
+        opt.zero_grad()
+        loss().backward()
+        opt.step()
+    assert float(loss().item()) < 1e-3 * start
+    assert opt.d > 100 * opt.d0
+
+
+def test_gradient_clipping_split_api_and_torch_style_calls():
+    """`clip_grad_norm_(..., foreach=...)` is accepted and its result answers `.item()`; `get_total_norm` +
+    `clip_grads_with_norm_` reproduce `clip_grad_norm_` in two halves."""
+    r = np.random.default_rng(0)
+    gs = [r.standard_normal((3, 4)), r.standard_normal(5)]
+
+    def params():
+        ps = [ox.nn.Parameter(ox.zeros(*g.shape, dtype=ox.float64)) for g in gs]
+        for p, g in zip(ps, gs):
+            p.grad = ox.tensor(g, dtype=ox.float64)
+        return ps
+
+    a, b = params(), params()
+    n = ox.nn.utils.clip_grad_norm_(a, 1.0, norm_type=3.0, foreach=True)
+    assert abs(n.item() - float(n)) == 0.0
+    tot = ox.nn.utils.get_total_norm([p.grad for p in b], 3.0)
+    assert abs(float(tot) - float(n)) < 1e-12
+    ox.nn.utils.clip_grads_with_norm_(b, 1.0, tot)
+    for x, y in zip(a, b):
+        np.testing.assert_allclose(x.grad.to_numpy(), y.grad.to_numpy(), rtol=1e-12)
+    ox.nn.utils.clip_grad_value_(b, 0.1, foreach=False)
+    assert max(float(np.abs(p.grad.to_numpy()).max()) for p in b) <= 0.1 + 1e-12
+
+
+def _reference_sophiag(w, grads, hess_every, lr, b1, b2, rho, wd, bs):
+    """A NumPy transcription of the reference SophiaG: update_hessian() (h = b2 h + (1 - b2) g^2 from the current
+    gradient) every `hess_every` steps, then the clipped sign step with decoupled weight decay."""
+    m, h = np.zeros_like(w), np.zeros_like(w)
+    for k, g in enumerate(grads):
+        if k % hess_every == 0:
+            h = b2 * h + (1 - b2) * g * g
+        w = w * (1 - lr * wd)
+        m = b1 * m + (1 - b1) * g
+        w = w - lr * np.sign(m) * np.minimum(np.abs(m) / (rho * bs * h + 1e-15), 1.0)
+    return w
+
+
+def test_sophia_matches_the_reference_sophiag():
+    from oxideon.optim_ext import SophiaOptimizer
+
+    r = np.random.default_rng(5)
+    w0 = r.standard_normal((4, 3))
+    grads = [r.standard_normal((4, 3)) for _ in range(12)]
+    for kw, ref_kw in [(dict(), dict(lr=1e-4, b1=0.965, b2=0.99, rho=0.04, wd=0.1, bs=5120)),
+                       (dict(lr=1e-2, betas=(0.9, 0.95), rho=0.05, weight_decay=0.0, bs=8), dict(lr=1e-2, b1=0.9, b2=0.95, rho=0.05, wd=0.0, bs=8))]:
+        w = ox.tensor(w0, dtype=ox.float64).requires_grad_(True)
+        opt = SophiaOptimizer([w], hessian_update_interval=3, **kw)
+        for g in grads:
+            w.set_grad(ox.tensor(g, dtype=ox.float64))
+            opt.step()
+        np.testing.assert_allclose(w.detach().to_numpy(), _reference_sophiag(w0, grads, 3, **ref_kw), rtol=1e-12, atol=1e-15)
+    # explicit estimates are averaged in (they used to replace the average), and the Hessian is otherwise left alone
+    w = ox.tensor(w0, dtype=ox.float64).requires_grad_(True)
+    opt = SophiaOptimizer([w], lr=1e-2, bs=1)
+    opt.update_hessian({id(w): np.full((4, 3), 2.0)})
+    np.testing.assert_allclose(opt.h[id(w)], 0.01 * 2.0)
+    w.set_grad(ox.tensor(grads[0], dtype=ox.float64))
+    opt.step()
+    np.testing.assert_allclose(opt.h[id(w)], 0.01 * 2.0)
+
+
+def test_sophia_trains_with_periodic_hessian_updates():
+    from oxideon.optim_ext import SophiaOptimizer
+
+    r = np.random.default_rng(0)
+    X = r.standard_normal((64, 5)).astype(np.float32)
+    Y = X @ r.standard_normal((5, 3)).astype(np.float32)
+    m = ox.nn.Linear(5, 3)
+    opt = SophiaOptimizer(list(m.parameters()), lr=0.05, rho=0.05, weight_decay=0.0, bs=1, hessian_update_interval=5)
+
+    def loss():
+        return ((m(ox.tensor(X)) - ox.tensor(Y)) ** 2).mean()
+
+    start = float(loss().item())
+    for _ in range(300):
+        opt.zero_grad()
+        loss().backward()
+        opt.step()
+    assert float(loss().item()) < 0.05 * start

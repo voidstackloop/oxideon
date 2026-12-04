@@ -49,6 +49,22 @@ class windows:
         return windows._native("flat_top", M, sym, dtype)
 
     @staticmethod
+    def general_cosine(M: int, *, a: Sequence[float], sym: bool = True, dtype: Any = float32) -> _Tensor:
+        """`sum_k (-1)^k a_k cos(2 pi k n / N)` (the reference library's keyword-`a` spelling of `cosine_sum`)."""
+        return windows.cosine_sum(M, a, sym, dtype=dtype)
+
+    @staticmethod
+    def cosine(M: int, *, sym: bool = True, dtype: Any = float32, device: str = "cpu") -> _Tensor:
+        """Half-sine window `sin(pi (n + 1/2) / N)` with `N = M` (symmetric) or `M + 1` (periodic)."""
+        M = _check_non_negative("window_length", M)
+        if M == 0:
+            return tensor([], dtype=dtype, device=device)
+        if M == 1:
+            return tensor([1.0], dtype=dtype, device=device)
+        w = np.sin(np.pi * (np.arange(M, dtype=np.float64) + 0.5) / (M if sym else M + 1))
+        return tensor(w, dtype=dtype, device=device)
+
+    @staticmethod
     def sine(M: int, sym: bool = True, *, dtype: Any = float32) -> _Tensor:
         """`sin(pi n / N)`."""
         return windows._native("sine", M, sym, dtype)
@@ -220,6 +236,21 @@ def chebyshev_window(window_length: int, at: float = 100.0, periodic: bool = Tru
 chebwin = chebyshev_window
 
 
+def _stft_window(window: Optional[_Tensor], win_length: int, n_fft: int, real_dtype: Any, device: Any, what: str) -> _Tensor:
+    """The analysis / synthesis window, zero-padded (centered) to `n_fft`; None means a rectangular window."""
+    if window is None:
+        win = tensor(np.ones(win_length, dtype=np.float64), dtype=real_dtype, device=device)
+    else:
+        if tuple(window.shape) != (win_length,):
+            raise RuntimeError(f"{what}: expected a 1D window tensor of size equal to win_length={win_length}, but got window with size {tuple(window.shape)}")
+        win = window if str(window.dtype).startswith("c") else window.to_dtype(str(real_dtype) if not isinstance(real_dtype, str) else real_dtype)
+    if win_length < n_fft:
+        left = (n_fft - win_length) // 2
+        win = _Tensor.cat([_Tensor.zeros([left], dtype=win.dtype, device=win.device), win,
+                           _Tensor.zeros([n_fft - win_length - left], dtype=win.dtype, device=win.device)], dim=0)
+    return win
+
+
 def stft(
     input: _Tensor,
     n_fft: int,
@@ -232,51 +263,65 @@ def stft(
     onesided: Optional[bool] = None,
     return_complex: Optional[bool] = None,
 ) -> _Tensor:
-    """Short-time Fourier transform (STFT)."""
+    """Short-time Fourier transform, following the reference library's semantics: the window (rectangular when
+    omitted) is zero-padded centered to `n_fft`, `center=True` pads `n_fft // 2` per side with `pad_mode`, `onesided`
+    defaults to True for real input and a real window, and `normalized` scales by `n_fft ** -0.5`. It is built from
+    differentiable tensor ops (gradients flow to the signal and the window) and keeps float64. The result is
+    `[freq, frames]` (`[batch, freq, frames]` for 2-D input), a complex tensor with `return_complex=True`, else the
+    `[..., 2]` real / imaginary layout."""
+    if input.ndim not in (1, 2):
+        raise ValueError(f"stft: expected a 1D or 2D input, got {input.ndim}D")
+    if int(n_fft) < 1:
+        raise ValueError(f"stft: expected 0 < n_fft, but got n_fft={n_fft}")
+    n_fft = int(n_fft)
     if hop_length is None:
         hop_length = n_fft // 4
     if hop_length < 1:
         raise ValueError(f"hop_length must be >= 1, got {hop_length}")
     if win_length is None:
-        win_length = n_fft
+        win_length = window.shape[0] if window is not None else n_fft
+    if not 0 < win_length <= n_fft:
+        raise ValueError(f"stft: expected 0 < win_length <= n_fft, but got win_length={win_length}")
+    cx = str(input.dtype).startswith("c")
+    real_dtype = ("f64" if str(input.dtype) in ("f64", "c128") else str(input.dtype) if str(input.dtype) in ("f32", "f16", "bf16") else "f32")
+    x = input if (cx or str(input.dtype) in ("f32", "f64", "f16", "bf16")) else input.to_dtype("f32")
+    win = _stft_window(window, int(win_length), n_fft, real_dtype, input.device, "stft")
+    if onesided is None:
+        onesided = not cx and not str(win.dtype).startswith("c")
+    if onesided and (cx or str(win.dtype).startswith("c")):
+        raise ValueError("Cannot have onesided output if window or input is complex")
+    one_d = x.ndim == 1
+    if one_d:
+        x = x.unsqueeze(0)
+    if center:
+        from . import nn as _nn
 
-    arr = input.to_numpy()
-    orig_1d = (arr.ndim == 1)
-    if orig_1d:
-        arr = arr[np.newaxis, :]
+        pad = n_fft // 2
 
-    batch_size, length = arr.shape
-    if window is not None:
-        win = window.to_numpy().flatten()
-    else:
-        win = np.hanning(win_length).astype(np.float32)
+        def _pad(t: _Tensor) -> _Tensor:
+            return _nn.functional.pad(t.unsqueeze(1), (pad, pad), mode=pad_mode).squeeze(1)
 
-    pad_amount = n_fft // 2 if center else 0
-    if pad_amount > 0:
-        arr = np.pad(arr, ((0, 0), (pad_amount, pad_amount)), mode="reflect" if pad_mode == "reflect" else "constant")
+        if cx:
+            from .primitives import complex as _cplx
+            x = _cplx(_pad(x.real), _pad(x.imag))
+        else:
+            x = _pad(x)
+    if n_fft > x.shape[-1]:
+        raise RuntimeError(f"stft: expected 0 < n_fft <= {x.shape[-1]}, but got n_fft={n_fft}")
+    frames = x.unfold(1, n_fft, int(hop_length)) * win  # [batch, frames, n_fft]
+    from . import fft as _fft
 
-    length = arr.shape[1]
-    frames = []
-    start = 0
-    while start + win_length <= length:
-        frame = arr[:, start : start + win_length] * win
-        spec = np.fft.rfft(frame, n=n_fft, axis=-1)
-        frames.append(spec)
-        start += hop_length
-
-    if not frames:
-        frames.append(np.fft.rfft(arr[:, :min(length, n_fft)], n=n_fft, axis=-1))
-
-    # [batch, freq, time]
-    stacked = np.stack(frames, axis=-1)
+    spec = _fft.rfft(frames) if onesided else _fft.fft(frames)  # [batch, frames, freq, 2]
     if normalized:
-        stacked = stacked / math.sqrt(n_fft)
+        spec = spec * (float(n_fft) ** -0.5)
+    spec = spec.transpose(1, 2)  # [batch, freq, frames, 2]
+    if one_d:
+        spec = spec[0]
+    if return_complex:
+        from .primitives import complex as _cplx
 
-    # Return [batch, freq, time, 2] for real/imag
-    real_imag = np.stack([np.real(stacked), np.imag(stacked)], axis=-1)
-    if orig_1d:
-        real_imag = real_imag[0]
-    return tensor(real_imag, dtype=float32, device=input.device)
+        return _cplx(spec[..., 0], spec[..., 1])
+    return spec
 
 
 def istft(
@@ -291,70 +336,70 @@ def istft(
     length: Optional[int] = None,
     return_complex: bool = False,
 ) -> _Tensor:
-    """Inverse Short-time Fourier transform (ISTFT) via overlap-add synthesis."""
+    """Inverse short-time Fourier transform by windowed overlap-add, following the reference library: the window
+    (rectangular when omitted) is zero-padded centered to `n_fft`, the result is divided by the summed squared-window
+    envelope, `center=True` trims `n_fft // 2` per side, and `length` trims or zero-pads the end. `input` is a complex
+    tensor or the `[..., 2]` real / imaginary layout."""
+    n_fft = int(n_fft)
     if hop_length is None:
         hop_length = n_fft // 4
     if hop_length < 1:
         raise ValueError(f"hop_length must be >= 1, got {hop_length}")
     if win_length is None:
-        win_length = n_fft
+        win_length = window.shape[0] if window is not None else n_fft
+    if not 0 < win_length <= n_fft:
+        raise ValueError(f"istft: expected 0 < win_length <= n_fft, but got win_length={win_length}")
 
     arr = input.to_numpy()
-    orig_ndim = arr.ndim
-    # Check if last dim is 2 (real, imag)
-    if arr.shape[-1] == 2:
-        complex_spec = arr[..., 0] + 1j * arr[..., 1]
+    if np.iscomplexobj(arr):
+        spec = arr
+    elif arr.shape[-1] == 2:
+        spec = arr[..., 0] + 1j * arr[..., 1]
     else:
-        complex_spec = arr.astype(np.complex128)
-
-    if complex_spec.ndim == 2:
-        # [freq, time] -> add batch dim [1, freq, time]
-        complex_spec = complex_spec[np.newaxis, ...]
-        is_1d = True
-    else:
-        is_1d = False
-
-    batch_size, n_freqs, n_frames = complex_spec.shape
-
+        spec = arr.astype(np.complex128)
+    one_d = spec.ndim == 2
+    if one_d:
+        spec = spec[np.newaxis]
+    elif spec.ndim != 3:
+        raise ValueError(f"istft: expected a 2D or 3D spectrogram, got shape {tuple(spec.shape)}")
+    _, n_freqs, n_frames = spec.shape
+    if onesided is None:
+        onesided = n_freqs != n_fft
+    if onesided and n_freqs != n_fft // 2 + 1:
+        raise RuntimeError(f"istft: expected the frequency dimension (onesided) to be {n_fft // 2 + 1}, but got {n_freqs}")
+    if not onesided and n_freqs != n_fft:
+        raise RuntimeError(f"istft: expected the frequency dimension (two-sided) to be {n_fft}, but got {n_freqs}")
+    wide = str(input.dtype) in ("f64", "c128") or arr.dtype in (np.float64, np.complex128)
+    real_dtype = "f64" if wide else "f32"
     if normalized:
-        complex_spec = complex_spec * math.sqrt(n_fft)
+        spec = spec * math.sqrt(n_fft)
+    win = _stft_window(window, int(win_length), n_fft, real_dtype, input.device, "istft").to_numpy().astype(np.float64)
 
-    if window is not None:
-        win = window.to_numpy().flatten().astype(np.float64)
+    if onesided:
+        frames = np.fft.irfft(spec, n=n_fft, axis=1)
     else:
-        win = np.hanning(win_length).astype(np.float64)
-
-    expected_len = (n_frames - 1) * hop_length + win_length
-    out_sig = np.zeros((batch_size, expected_len), dtype=np.float64)
-    win_sum = np.zeros(expected_len, dtype=np.float64)
-    win_sq = win ** 2
-
+        frames = np.fft.ifft(spec, axis=1)
+        if not return_complex:
+            frames = frames.real
+    frames = frames * win[None, :, None]  # [batch, n_fft, frames]
+    expected_len = n_fft + hop_length * (n_frames - 1)
+    out = np.zeros((spec.shape[0], expected_len), dtype=frames.dtype)
+    env = np.zeros(expected_len, dtype=np.float64)
+    wsq = win * win
     for t in range(n_frames):
-        spec_frame = complex_spec[:, :, t]
-        time_frame = np.fft.irfft(spec_frame, n=n_fft, axis=-1)[:, :win_length]
-        start = t * hop_length
-        end = start + win_length
-        out_sig[:, start:end] += time_frame * win
-        win_sum[start:end] += win_sq
-
-    # Nonzero overlap-add normalization
-    win_sum = np.maximum(win_sum, 1e-11)
-    out_sig = out_sig / win_sum
-
-    if center:
-        pad = n_fft // 2
-        out_sig = out_sig[:, pad:-pad] if out_sig.shape[1] > 2 * pad else out_sig
-
-    if length is not None:
-        if out_sig.shape[1] > length:
-            out_sig = out_sig[:, :length]
-        elif out_sig.shape[1] < length:
-            out_sig = np.pad(out_sig, ((0, 0), (0, length - out_sig.shape[1])))
-
-    if is_1d:
-        out_sig = out_sig[0]
-
-    return _from_numpy(_contig(out_sig, dtype=np.float32))
+        s = t * hop_length
+        out[:, s : s + n_fft] += frames[:, :, t]
+        env[s : s + n_fft] += wsq
+    start = n_fft // 2 if center else 0
+    end = (expected_len - n_fft // 2 if center else expected_len) if length is None else start + int(length)
+    stop = min(end, expected_len)
+    out = out[:, start:stop] / np.maximum(env[start:stop], 1e-11)
+    if end > expected_len:
+        out = np.pad(out, ((0, 0), (0, end - expected_len)))
+    if one_d:
+        out = out[0]
+    dt = np.complex128 if np.iscomplexobj(out) and wide else np.complex64 if np.iscomplexobj(out) else (np.float64 if wide else np.float32)
+    return _from_numpy(_contig(out, dtype=dt))
 
 
 def hilbert(input: _Tensor, n: Optional[int] = None, axis: int = -1) -> _Tensor:
@@ -379,7 +424,7 @@ def hilbert(input: _Tensor, n: Optional[int] = None, axis: int = -1) -> _Tensor:
 
     analytic = np.fft.ifft(X * h, axis=axis)
     real_imag = np.stack([np.real(analytic), np.imag(analytic)], axis=-1)
-    return _from_numpy(_contig(real_imag, dtype=np.float32))
+    return _from_numpy(_contig(real_imag, dtype=np.float64 if arr.dtype == np.float64 else np.float32))
 
 
 def correlate(input: _Tensor, other: _Tensor, mode: str = "valid") -> _Tensor:

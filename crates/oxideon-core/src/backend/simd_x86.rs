@@ -100,6 +100,7 @@ unsafe fn exp_nonpos_ps_avx2(x: __m256) -> __m256 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
+#[cfg_attr(not(test), allow(dead_code))] // the kernels now use `exp_hilo_tab_ps_avx2`; this one stays as the tested reference
 unsafe fn exp_hilo_ps_avx2(x: __m256) -> (__m256, __m256) {
     let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
     let c1 = _mm256_set1_ps(0.693_359_4);
@@ -143,6 +144,55 @@ unsafe fn exp_hilo_ps_avx2(x: __m256) -> (__m256, __m256) {
     (_mm256_mul_ps(_mm256_mul_ps(y, sc1), sc2), _mm256_mul_ps(_mm256_mul_ps(ylo, sc1), sc2))
 }
 
+/// `2^(j/8)` for `j = 0..8` as float32 pairs `hi + lo` (the low halves carry the rest of the f64 value).
+#[cfg(target_arch = "x86_64")]
+const EXP2_EIGHTHS_HI: [f32; 8] = [1.0, 1.0905077, 1.1892071, 1.2968396, 1.4142135, 1.5422108, 1.6817929, 1.8340081];
+#[cfg(target_arch = "x86_64")]
+const EXP2_EIGHTHS_LO: [f32; 8] = [0.0, -1.307754e-08, 3.7976353e-08, -4.0189995e-08, 2.4203235e-08, 8.070905e-09, -2.4755327e-08, -1.1239278e-08];
+
+/// The `(hi, lo)` exponential of [`exp_hilo_ps_avx2`] with about a third fewer instructions and a tenth of its error, for `x` in
+/// `[-87, 88]` (callers clamp): `x = (8k + j) ln2/8 + r` with `|r| <= ln2/16`, `2^(j/8)` from an in-register table (one permute
+/// each for the high and low halves), and `e^r = 1 + rh + q` where `rh` is exact and only the small `q` (|q| < 0.001) is a
+/// rounded polynomial. One power-of-two scale covers the range. `hi + lo` is within about 0.003 ulp of `e^x` (above about
+/// `-83`, where `lo` is still a normal float).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn exp_hilo_tab_ps_avx2(x: __m256) -> (__m256, __m256) {
+    let round = _mm256_set1_ps(12_582_912.0);
+    let nf = _mm256_sub_ps(_mm256_fmadd_ps(x, _mm256_set1_ps(8.0 * std::f32::consts::LOG2_E), round), round);
+    // r = x - n ln2/8 as rh + rl with ln2 = c1 + c2 + c3 (Cody-Waite): c1 (9 significant bits) and c2 (12) times n (|n| < 1100)
+    // are exact and so are both subtractions (the results are small multiples of ulp(x)); only the last, tiny n c3 (< 3e-7) is
+    // rounded, so `r2 - rh` is exact up to ulp(n c3) and rl recovers the rounding error of rh. (A full-width c2 left that
+    // difference as large as 0.03 and its rounding cost 0.016 ulp near x = -80.)
+    let r1 = _mm256_fnmadd_ps(nf, _mm256_set1_ps(0.693_359_4 / 8.0), x);
+    let r2 = _mm256_fnmadd_ps(nf, _mm256_set1_ps(-2.121_925_4e-4 / 8.0), r1);
+    let c3 = _mm256_set1_ps(-1.904_654_2e-9 / 8.0);
+    let rh = _mm256_fnmadd_ps(nf, c3, r2);
+    let rl = _mm256_fnmadd_ps(nf, c3, _mm256_sub_ps(r2, rh));
+    let ni = _mm256_cvtps_epi32(nf);
+    let j = _mm256_and_si256(ni, _mm256_set1_epi32(7));
+    let k = _mm256_srai_epi32(ni, 3);
+    let th = _mm256_permutevar8x32_ps(unsafe { _mm256_loadu_ps(EXP2_EIGHTHS_HI.as_ptr()) }, j);
+    let tl = _mm256_permutevar8x32_ps(unsafe { _mm256_loadu_ps(EXP2_EIGHTHS_LO.as_ptr()) }, j);
+    // q = rl + rh^2 (1/2 + rh/6 + rh^2/24 + rh^3/120): truncation below 1e-11
+    let mut p = _mm256_fmadd_ps(_mm256_set1_ps(1.0 / 120.0), rh, _mm256_set1_ps(1.0 / 24.0));
+    p = _mm256_fmadd_ps(p, rh, _mm256_set1_ps(1.0 / 6.0));
+    p = _mm256_fmadd_ps(p, rh, _mm256_set1_ps(0.5));
+    let q = _mm256_fmadd_ps(_mm256_mul_ps(rh, rh), p, rl);
+    // (th + tl)(1 + rh + q): the leading th (1 + rh) is rounded once and its rounding error recovered by an FMA (th - hi is exact,
+    // the two are within 5% of each other); the rest is below 0.2% of the result, so its own rounding is about 2^-33 of it
+    let hi = _mm256_fmadd_ps(th, rh, th);
+    let e1 = _mm256_fmadd_ps(th, rh, _mm256_sub_ps(th, hi));
+    let lo = _mm256_fmadd_ps(th, q, _mm256_add_ps(_mm256_fmadd_ps(tl, rh, tl), e1));
+    // renormalised (Fast2Sum, |hi| >= |lo|): the consumers correct a quotient to first order in lo / hi
+    let h2 = _mm256_add_ps(hi, lo);
+    let lo = _mm256_add_ps(_mm256_sub_ps(hi, h2), lo);
+    let hi = h2;
+    let sc = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k, _mm256_set1_epi32(127)), 23));
+    (_mm256_mul_ps(hi, sc), _mm256_mul_ps(lo, sc))
+}
+
 /// `num / (1 + e)` for `e = eh + el` and a numerator `num` (itself exact), as `(q, corr)` with `q + corr` correct to well below a
 /// half-ulp: one quotient, then a correction from the exact residual that also carries the rounding error of `1 + eh` and `el`.
 #[cfg(target_arch = "x86_64")]
@@ -165,11 +215,15 @@ unsafe fn div_one_plus_hilo(num: __m256, eh: __m256, el: __m256) -> (__m256, __m
 unsafe fn sigmoid_hilo_ps_avx2(x: __m256) -> (__m256, __m256) {
     let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
     let neg_abs = _mm256_xor_ps(_mm256_and_ps(x, abs_mask), _mm256_set1_ps(-0.0));
-    let (eh0, el0) = unsafe { exp_hilo_ps_avx2(neg_abs) };
-    // below -87 the exponential is subnormal: the plain kernel (whose clamp reaches the subnormal range) takes over, without a low part
+    let (eh0, el0) = unsafe { exp_hilo_tab_ps_avx2(_mm256_max_ps(neg_abs, _mm256_set1_ps(-87.0))) };
+    // below -87 the exponential is subnormal: the plain kernel (whose clamp reaches the subnormal range) takes over, without a low
+    // part. It runs only for the (rare) vectors that have such a lane.
     let deep = _mm256_cmp_ps(neg_abs, _mm256_set1_ps(-87.0), _CMP_LT_OQ);
-    let eh = _mm256_blendv_ps(eh0, unsafe { exp_ps_avx2(neg_abs) }, deep);
-    let el = _mm256_andnot_ps(deep, el0);
+    let (eh, el) = if _mm256_movemask_ps(deep) == 0 {
+        (eh0, el0)
+    } else {
+        (_mm256_blendv_ps(eh0, unsafe { exp_ps_avx2(neg_abs) }, deep), _mm256_andnot_ps(deep, el0))
+    };
     let one = _mm256_set1_ps(1.0);
     // x >= 0: 1 / (1 + e^-x); x < 0: e^x / (1 + e^x) with the numerator e = eh + el carried as two terms
     let is_neg = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LT_OQ);
@@ -596,6 +650,21 @@ pub fn layer_norm_row_f32(src: &[f32], w: &[f32], b: &[f32], dst: &mut [f32], ep
     false
 }
 
+/// The lanes `i` of an 8-wide load at input column `c + i` (`c` may be negative) that fall inside a row of `w` columns.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+fn conv_row_mask(c: isize, w: usize) -> __m256i {
+    let idx = _mm256_add_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(c as i32));
+    _mm256_and_si256(_mm256_cmpgt_epi32(idx, _mm256_set1_epi32(-1)), _mm256_cmpgt_epi32(_mm256_set1_epi32(w as i32), idx))
+}
+
+/// Four output channels of one image of a stride-1, dilation-1 convolution (`src`: `[c_in, h, w]`, `w_block`:
+/// `[4, c_in, kh, kw]`, `out_block`: `[4, out_h, out_w]`). Every output is one FMA chain: the bias, then the taps in (channel,
+/// row, column) order. Each output row is cut into column chunks: 24 or 16 columns with plain loads where the whole window
+/// lies inside the input row, 16 columns with masked loads (lanes outside the row read as zero) and masked stores elsewhere;
+/// kernel rows above or below the input are skipped. (The border columns used to be scalar: with a 5 x 5 kernel on 32
+/// columns that was a quarter of the columns at about ten times the cost each, and most of the layer's time.)
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -614,183 +683,112 @@ unsafe fn conv2d_oc_block4_s1d1_avx2_impl(
     out_h: usize,
     out_w: usize,
 ) {
-    let l = out_h * out_w;
-    let hw = h * w;
-    let kdim = c_in * kh * kw;
-    let sp = src.as_ptr();
-    let wp = w_block.as_ptr();
-    let op = out_block.as_mut_ptr();
-
-    let w0 = wp;
-    let w1 = unsafe { wp.add(kdim) };
-    let w2 = unsafe { wp.add(2 * kdim) };
-    let w3 = unsafe { wp.add(3 * kdim) };
-    let (b0, b1, b2, b3) = (b_block[0], b_block[1], b_block[2], b_block[3]);
-    let vb0 = _mm256_set1_ps(b0);
-    let vb1 = _mm256_set1_ps(b1);
-    let vb2 = _mm256_set1_ps(b2);
-    let vb3 = _mm256_set1_ps(b3);
-
-    let ow_safe_lo = pw;
+    let (l, hw, khw) = (out_h * out_w, h * w, kh * kw);
+    let kdim = c_in * khw;
+    assert!(kh > 0 && kw > 0 && src.len() >= c_in * hw && w_block.len() >= 4 * kdim && out_block.len() >= 4 * l);
+    // stride-1 windows start at most `ph` / `pw` before the input and end at most that far after it; the masks count columns
+    // in i32
+    assert!(out_h + kh <= h + 2 * ph + 1 && out_w + kw <= w + 2 * pw + 1 && w + 2 * pw + 32 < i32::MAX as usize);
+    const MAXK: usize = 32; // kernel widths whose load masks are computed once per chunk (wider ones per tap)
+    let (sp, op) = (src.as_ptr(), out_block.as_mut_ptr());
+    let wk: [*const f32; 4] = std::array::from_fn(|k| w_block.as_ptr().wrapping_add(k * kdim));
+    // (no closure around the intrinsics: a closure does not get the function's target features)
+    let vb = [_mm256_set1_ps(b_block[0]), _mm256_set1_ps(b_block[1]), _mm256_set1_ps(b_block[2]), _mm256_set1_ps(b_block[3])];
+    let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    // the columns whose whole window lies inside the input row: [pw, ow_safe_hi)
     let ow_safe_hi = (w + pw).saturating_sub(kw - 1).min(out_w);
-    let left_end = ow_safe_lo.min(out_w);
-
-    for oh in 0..out_h {
-        let out_row_off = oh * out_w;
-
-        // Left border (scalar)
-        for ow in 0..left_end {
-            let (mut s0, mut s1, mut s2, mut s3) = (b0, b1, b2, b3);
-            for ic in 0..c_in {
-                let in_plane = unsafe { sp.add(ic * hw) };
-                let k_off = ic * kh * kw;
-                for r in 0..kh {
-                    let ih = (oh + r) as isize - ph as isize;
-                    if ih < 0 || ih as usize >= h {
-                        continue;
+    let mut masks = [[_mm256_setzero_si256(); 2]; MAXK];
+    // SAFETY (whole body): taps `kr + s < kdim` of the four filter rows are inside `w_block`; input rows `oh + r - ph` are in
+    // [0, h) (r_lo..r_hi); the plain loads read columns `ow - pw + s + j <= ow_safe_hi - pw + kw - 2 < w` of their row and the
+    // masked ones only lanes inside [0, w) (`conv_row_mask`); plain stores write columns below `ow_safe_hi <= out_w` and the
+    // others are masked to `out_w`. All checked against the slice lengths above.
+    unsafe {
+        for oh in 0..out_h {
+            // kernel rows whose input row exists: 0 <= oh + r - ph < h
+            let (r_lo, r_hi) = (ph.saturating_sub(oh).min(kh), (h + ph).saturating_sub(oh).min(kh));
+            let row_off = oh * out_w;
+            let mut ow = 0;
+            while ow < out_w {
+                if ow >= pw && ow + 24 <= ow_safe_hi {
+                    let mut a = [[vb[0]; 3], [vb[1]; 3], [vb[2]; 3], [vb[3]; 3]];
+                    for ic in 0..c_in {
+                        for r in r_lo..r_hi {
+                            let x = sp.add(ic * hw + (oh + r - ph) * w + ow - pw);
+                            let kr = ic * khw + r * kw;
+                            for s in 0..kw {
+                                let xs = [_mm256_loadu_ps(x.add(s)), _mm256_loadu_ps(x.add(s + 8)), _mm256_loadu_ps(x.add(s + 16))];
+                                for (ak, wp) in a.iter_mut().zip(&wk) {
+                                    let wv = _mm256_broadcast_ss(&*wp.add(kr + s));
+                                    for (acc, xv) in ak.iter_mut().zip(&xs) {
+                                        *acc = _mm256_fmadd_ps(*xv, wv, *acc);
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let in_row = unsafe { in_plane.add(ih as usize * w) };
-                    for s in 0..kw {
-                        let iw = (ow + s) as isize - pw as isize;
-                        if iw >= 0 && (iw as usize) < w {
-                            let x = unsafe { *in_row.add(iw as usize) };
-                            let ki = k_off + r * kw + s;
-                            s0 += x * unsafe { *w0.add(ki) };
-                            s1 += x * unsafe { *w1.add(ki) };
-                            s2 += x * unsafe { *w2.add(ki) };
-                            s3 += x * unsafe { *w3.add(ki) };
+                    for (k, ak) in a.iter().enumerate() {
+                        let d = op.add(k * l + row_off + ow);
+                        for (j, v) in ak.iter().enumerate() {
+                            _mm256_storeu_ps(d.add(8 * j), *v);
+                        }
+                    }
+                    ow += 24;
+                    continue;
+                }
+                // 16 columns, 8 accumulators: enough independent chains to keep both FMA units busy
+                let mut a = [[vb[0]; 2], [vb[1]; 2], [vb[2]; 2], [vb[3]; 2]];
+                if ow >= pw && ow + 16 <= ow_safe_hi {
+                    for ic in 0..c_in {
+                        for r in r_lo..r_hi {
+                            let x = sp.add(ic * hw + (oh + r - ph) * w + ow - pw);
+                            let kr = ic * khw + r * kw;
+                            for s in 0..kw {
+                                let xs = [_mm256_loadu_ps(x.add(s)), _mm256_loadu_ps(x.add(s + 8))];
+                                for (ak, wp) in a.iter_mut().zip(&wk) {
+                                    let wv = _mm256_broadcast_ss(&*wp.add(kr + s));
+                                    for (acc, xv) in ak.iter_mut().zip(&xs) {
+                                        *acc = _mm256_fmadd_ps(*xv, wv, *acc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let c0 = ow as isize - pw as isize; // input column of tap 0, lane 0
+                    for (s, m) in masks.iter_mut().enumerate().take(kw.min(MAXK)) {
+                        *m = [conv_row_mask(c0 + s as isize, w), conv_row_mask(c0 + s as isize + 8, w)];
+                    }
+                    for ic in 0..c_in {
+                        for r in r_lo..r_hi {
+                            let x = sp.add(ic * hw + (oh + r - ph) * w);
+                            let kr = ic * khw + r * kw;
+                            for s in 0..kw {
+                                let c = c0 + s as isize;
+                                let m = if s < MAXK { masks[s] } else { [conv_row_mask(c, w), conv_row_mask(c + 8, w)] };
+                                let xs = [_mm256_maskload_ps(x.wrapping_offset(c), m[0]), _mm256_maskload_ps(x.wrapping_offset(c + 8), m[1])];
+                                for (ak, wp) in a.iter_mut().zip(&wk) {
+                                    let wv = _mm256_broadcast_ss(&*wp.add(kr + s));
+                                    for (acc, xv) in ak.iter_mut().zip(&xs) {
+                                        *acc = _mm256_fmadd_ps(*xv, wv, *acc);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-            unsafe {
-                *op.add(out_row_off + ow) = s0;
-                *op.add(l + out_row_off + ow) = s1;
-                *op.add(2 * l + out_row_off + ow) = s2;
-                *op.add(3 * l + out_row_off + ow) = s3;
-            }
-        }
-
-        // Vectorized interior
-        let mut ow = left_end;
-        let row_inside = oh >= ph && oh + kh - 1 - ph < h;
-        if kh == 3 && kw == 3 && row_inside {
-            let ih0 = oh - ph;
-            while ow + 24 <= ow_safe_hi {
-                let (mut a00, mut a01, mut a02) = (vb0, vb0, vb0);
-                let (mut a10, mut a11, mut a12) = (vb1, vb1, vb1);
-                let (mut a20, mut a21, mut a22) = (vb2, vb2, vb2);
-                let (mut a30, mut a31, mut a32) = (vb3, vb3, vb3);
-                let iw_base = ow - pw;
-                for ic in 0..c_in {
-                    let in_plane = unsafe { sp.add(ic * hw + ih0 * w + iw_base) };
-                    let k_off = ic * 9;
-                    for r in 0..3 {
-                        let in_row = unsafe { in_plane.add(r * w) };
-                        for s in 0..3 {
-                            let x0 = unsafe { _mm256_loadu_ps(in_row.add(s)) };
-                            let x1 = unsafe { _mm256_loadu_ps(in_row.add(s + 8)) };
-                            let x2 = unsafe { _mm256_loadu_ps(in_row.add(s + 16)) };
-                            let ki = k_off + r * 3 + s;
-                            let vw0 = _mm256_set1_ps(unsafe { *w0.add(ki) });
-                            a00 = _mm256_fmadd_ps(x0, vw0, a00);
-                            a01 = _mm256_fmadd_ps(x1, vw0, a01);
-                            a02 = _mm256_fmadd_ps(x2, vw0, a02);
-                            let vw1 = _mm256_set1_ps(unsafe { *w1.add(ki) });
-                            a10 = _mm256_fmadd_ps(x0, vw1, a10);
-                            a11 = _mm256_fmadd_ps(x1, vw1, a11);
-                            a12 = _mm256_fmadd_ps(x2, vw1, a12);
-                            let vw2 = _mm256_set1_ps(unsafe { *w2.add(ki) });
-                            a20 = _mm256_fmadd_ps(x0, vw2, a20);
-                            a21 = _mm256_fmadd_ps(x1, vw2, a21);
-                            a22 = _mm256_fmadd_ps(x2, vw2, a22);
-                            let vw3 = _mm256_set1_ps(unsafe { *w3.add(ki) });
-                            a30 = _mm256_fmadd_ps(x0, vw3, a30);
-                            a31 = _mm256_fmadd_ps(x1, vw3, a31);
-                            a32 = _mm256_fmadd_ps(x2, vw3, a32);
+                let left = out_w - ow;
+                for (k, ak) in a.iter().enumerate() {
+                    let d = op.add(k * l + row_off + ow);
+                    for (j, v) in ak.iter().enumerate() {
+                        match left.saturating_sub(8 * j).min(8) {
+                            8 => _mm256_storeu_ps(d.add(8 * j), *v),
+                            0 => {}
+                            n => _mm256_maskstore_ps(d.wrapping_add(8 * j), _mm256_cmpgt_epi32(_mm256_set1_epi32(n as i32), lane), *v),
                         }
                     }
                 }
-                unsafe {
-                    _mm256_storeu_ps(op.add(out_row_off + ow), a00);
-                    _mm256_storeu_ps(op.add(out_row_off + ow + 8), a01);
-                    _mm256_storeu_ps(op.add(out_row_off + ow + 16), a02);
-                    _mm256_storeu_ps(op.add(l + out_row_off + ow), a10);
-                    _mm256_storeu_ps(op.add(l + out_row_off + ow + 8), a11);
-                    _mm256_storeu_ps(op.add(l + out_row_off + ow + 16), a12);
-                    _mm256_storeu_ps(op.add(2 * l + out_row_off + ow), a20);
-                    _mm256_storeu_ps(op.add(2 * l + out_row_off + ow + 8), a21);
-                    _mm256_storeu_ps(op.add(2 * l + out_row_off + ow + 16), a22);
-                    _mm256_storeu_ps(op.add(3 * l + out_row_off + ow), a30);
-                    _mm256_storeu_ps(op.add(3 * l + out_row_off + ow + 8), a31);
-                    _mm256_storeu_ps(op.add(3 * l + out_row_off + ow + 16), a32);
-                }
-                ow += 24;
+                ow += 16;
             }
-        }
-        while ow + 8 <= ow_safe_hi {
-            let (mut acc0, mut acc1, mut acc2, mut acc3) = (vb0, vb1, vb2, vb3);
-            let iw_base = ow - pw;
-            for ic in 0..c_in {
-                let in_plane = unsafe { sp.add(ic * hw) };
-                let k_off = ic * kh * kw;
-                for r in 0..kh {
-                    let ih = (oh + r) as isize - ph as isize;
-                    if ih < 0 || ih as usize >= h {
-                        continue;
-                    }
-                    let in_row = unsafe { in_plane.add(ih as usize * w + iw_base) };
-                    for s in 0..kw {
-                        let xv = unsafe { _mm256_loadu_ps(in_row.add(s)) };
-                        let ki = k_off + r * kw + s;
-                        acc0 = _mm256_fmadd_ps(xv, _mm256_set1_ps(unsafe { *w0.add(ki) }), acc0);
-                        acc1 = _mm256_fmadd_ps(xv, _mm256_set1_ps(unsafe { *w1.add(ki) }), acc1);
-                        acc2 = _mm256_fmadd_ps(xv, _mm256_set1_ps(unsafe { *w2.add(ki) }), acc2);
-                        acc3 = _mm256_fmadd_ps(xv, _mm256_set1_ps(unsafe { *w3.add(ki) }), acc3);
-                    }
-                }
-            }
-            unsafe {
-                _mm256_storeu_ps(op.add(out_row_off + ow), acc0);
-                _mm256_storeu_ps(op.add(l + out_row_off + ow), acc1);
-                _mm256_storeu_ps(op.add(2 * l + out_row_off + ow), acc2);
-                _mm256_storeu_ps(op.add(3 * l + out_row_off + ow), acc3);
-            }
-            ow += 8;
-        }
-
-        // Right tail (scalar)
-        while ow < out_w {
-            let (mut s0, mut s1, mut s2, mut s3) = (b0, b1, b2, b3);
-            for ic in 0..c_in {
-                let in_plane = unsafe { sp.add(ic * hw) };
-                let k_off = ic * kh * kw;
-                for r in 0..kh {
-                    let ih = (oh + r) as isize - ph as isize;
-                    if ih < 0 || ih as usize >= h {
-                        continue;
-                    }
-                    let in_row = unsafe { in_plane.add(ih as usize * w) };
-                    for s in 0..kw {
-                        let iw = (ow + s) as isize - pw as isize;
-                        if iw >= 0 && (iw as usize) < w {
-                            let x = unsafe { *in_row.add(iw as usize) };
-                            let ki = k_off + r * kw + s;
-                            s0 += x * unsafe { *w0.add(ki) };
-                            s1 += x * unsafe { *w1.add(ki) };
-                            s2 += x * unsafe { *w2.add(ki) };
-                            s3 += x * unsafe { *w3.add(ki) };
-                        }
-                    }
-                }
-            }
-            unsafe {
-                *op.add(out_row_off + ow) = s0;
-                *op.add(l + out_row_off + ow) = s1;
-                *op.add(2 * l + out_row_off + ow) = s2;
-                *op.add(3 * l + out_row_off + ow) = s3;
-            }
-            ow += 1;
         }
     }
 }
@@ -1279,7 +1277,7 @@ unsafe fn tanh_ps_avx2(x: __m256) -> __m256 {
     // neither loses bits, and the quotient is corrected by its residual, so the result is rounded once. The clamp makes E finite
     // and the result exactly 1 where tanh rounds to 1.
     let z = _mm256_min_ps(ax, _mm256_set1_ps(9.1));
-    let (eh, el) = unsafe { exp_hilo_ps_avx2(_mm256_add_ps(z, z)) };
+    let (eh, el) = unsafe { exp_hilo_tab_ps_avx2(_mm256_add_ps(z, z)) };
     let one = _mm256_set1_ps(1.0);
     let neg_one = _mm256_set1_ps(-1.0);
     let two_sum = |a: __m256, b: __m256| {
@@ -1665,6 +1663,37 @@ mod exp_hilo_tests {
                 mean += e / n as f64;
             }
             assert!(worst < 0.06, "exp_hilo [{lo},{hi}): worst {worst:.4} ulp(hi), mean {mean:.4}");
+        }
+    }
+
+    #[test]
+    fn table_exp_hilo_pair_is_accurate() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // the ranges tanh (2|x| up to 18.2) and sigmoid (-|x| down to -87) feed it; below about -80 the low half is subnormal and
+        // the pair degrades towards a plain float32 (as for the two-scale kernel)
+        for (lo, hi) in [(-80.0f32, -20.0f32), (-20.0, -4.0), (-4.0, -0.5), (-0.5, 0.0), (0.0, 0.5), (0.5, 2.0), (2.0, 9.0), (9.0, 18.5)] {
+            let (mut worst, mut wx) = (0f64, 0f32);
+            let n = 200_000;
+            for i in 0..n {
+                let x = lo + (hi - lo) * (i as f32) / (n as f32);
+                let (h, l) = unsafe {
+                    let (h, l) = exp_hilo_tab_ps_avx2(_mm256_set1_ps(x));
+                    let mut a = [0f32; 8];
+                    let mut b = [0f32; 8];
+                    _mm256_storeu_ps(a.as_mut_ptr(), h);
+                    _mm256_storeu_ps(b.as_mut_ptr(), l);
+                    (a[0], b[0])
+                };
+                let r = (x as f64).exp();
+                let ulp = (h - f32::from_bits(h.to_bits() - 1)) as f64;
+                let e = ((h as f64 + l as f64) - r).abs() / ulp;
+                if e > worst {
+                    (worst, wx) = (e, x);
+                }
+            }
+            assert!(worst < 0.005, "table exp_hilo [{lo},{hi}): worst {worst:.4} ulp(hi) at {wx}");
         }
     }
 }

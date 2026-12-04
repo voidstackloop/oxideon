@@ -4,7 +4,7 @@
 //
 // The mask is either absent, causal (key j visible to query i when j <= i, top-left aligned like the CPU path), an additive
 // float mask given by element strides over (batch, head, L, S) - stride 0 broadcasts - or both. Rows whose scores are all -inf produce
-// NaN, as the composed softmax does.
+// zeros, as the composed path does.
 #include "common.cuh"
 
 #if IS_FLOAT
@@ -85,7 +85,9 @@ extern "C" __global__ void __launch_bounds__(128) attn_fwd(const T* q, const T* 
     }
     if (!active) return;
     T* orow = out + (bh * L + row) * Dv;
-    const C inv = running_sum > (C)0 ? (C)1 / running_sum : (C)(__int_as_float(0x7fc00000));  // all keys masked -> NaN
+    // all keys masked: the row attends to nothing and gives zeros, like the composed path and the reference library's
+    // safe softmax (it gave NaN; the backward already treats such rows as constant through lse = +inf)
+    const C inv = running_sum > (C)0 ? (C)1 / running_sum : (C)0;
 #pragma unroll
     for (int t = 0; t < ATT_MAXD / 32; ++t) {
         const int d = lane + 32 * t;

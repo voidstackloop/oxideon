@@ -87,11 +87,20 @@ class Optimizer:
         return format_string
 
     def state_dict(self) -> Dict[str, Any]:
-        """Returns the state of the optimizer as a dict (copies, not aliases)."""
-        return {
-            "state": {k: _copy_optim_state(dict(v)) for k, v in self.state.items()},
-            "param_groups": [{**g, "params": list(g["params"])} for g in self.param_groups],
-        }
+        """Returns the state of the optimizer as a dict (copies, not aliases), in the reference layout: each group's
+        `params` are integer positions (in group order) and `state` is keyed by those positions. (It stored the
+        parameter tensors and keyed the state by `id(param)`, so a checkpoint loaded in a new process, or onto new
+        parameter objects, found no state and silently restarted the moment estimates.)"""
+        index: Dict[int, int] = {}
+        groups = []
+        for g in self.param_groups:
+            ids = []
+            for p in g["params"]:
+                index.setdefault(id(p), len(index))
+                ids.append(index[id(p)])
+            groups.append({**{k: _copy_optim_state(v) for k, v in g.items() if k != "params"}, "params": ids})
+        state = {index[k]: _copy_optim_state(dict(v)) for k, v in self.state.items() if k in index}
+        return {"state": state, "param_groups": groups}
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         """Loads the optimizer state (copies, not aliases).
@@ -167,6 +176,13 @@ class Optimizer:
             if not isinstance(p, Tensor):
                 raise TypeError(f"optimizer can only optimize Tensors, but one of the params is {type(p).__name__}")
 
+        def _key(p):
+            return p._identity() if hasattr(p, "_identity") else id(p)
+
+        existing = {_key(p) for g in self.param_groups for p in g["params"]}
+        if any(_key(p) in existing for p in param_group["params"]):
+            raise ValueError("some parameters appear in more than one parameter group")
+
         for name, default in self.defaults.items():
             param_group.setdefault(name, default)
 
@@ -178,6 +194,64 @@ class Optimizer:
         raise NotImplementedError
 
 
+_IMPL_SWITCHES = ("foreach", "fused", "capturable", "differentiable")
+
+
+def _reference_kwargs(negate: bool):
+    """Class decorator: accepts the reference library's implementation switches (`foreach`, `fused`, `capturable`:
+    the update already runs in one Rust kernel, so they change nothing; `differentiable=True` is rejected because
+    the step is not recorded) and, with `negate`, a `maximize` flag that ascends by stepping on the negated
+    gradient. These keywords used to raise TypeError, and these optimizers had no `maximize`."""
+    def wrap(cls):
+        init, step = cls.__init__, cls.step
+
+        def __init__(self, params, *args, maximize: bool = False, **kwargs):
+            switches = {k: kwargs.pop(k) for k in _IMPL_SWITCHES if k in kwargs}
+            if switches.get("differentiable"):
+                raise NotImplementedError(f"{cls.__name__}: differentiable=True is not supported (the step is not recorded by autograd)")
+            if negate:
+                init(self, params, *args, **kwargs)
+                self.defaults["maximize"] = bool(maximize)
+                for g in self.param_groups:
+                    g.setdefault("maximize", bool(maximize))
+            else:
+                init(self, params, *args, maximize=maximize, **kwargs)
+
+        def step_(self, closure=None):
+            if not negate or not any(g.get("maximize") for g in self.param_groups):
+                return step(self, closure)
+            loss = None
+            if closure is not None:  # evaluate first, so the negation applies to the gradients the closure produced
+                from .. import enable_grad
+                with enable_grad():
+                    loss = closure()
+            flipped = []
+            for g in self.param_groups:
+                if g.get("maximize"):
+                    for p in g["params"]:
+                        if p.grad is not None:
+                            flipped.append((p, p.grad))
+                            p.grad = p.grad * -1.0
+            try:
+                step(self, None)
+            finally:
+                for p, grad in flipped:
+                    p.grad = grad
+            return loss
+
+        __init__.__doc__, step_.__doc__ = init.__doc__, step.__doc__
+        import inspect
+        sig = inspect.signature(init)
+        extra = [inspect.Parameter("maximize", inspect.Parameter.KEYWORD_ONLY, default=False, annotation=bool)] if negate else []
+        extra += [inspect.Parameter(k, inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Optional[bool]) for k in _IMPL_SWITCHES]
+        __init__.__signature__ = sig.replace(parameters=list(sig.parameters.values()) + extra)  # typed stubs and help()
+        step_.__signature__ = inspect.signature(step)
+        cls.__init__, cls.step = __init__, step_
+        return cls
+    return wrap
+
+
+@_reference_kwargs(negate=True)
 class RMSprop(Optimizer):
     """Implements RMSprop algorithm."""
 
@@ -221,6 +295,7 @@ class RMSprop(Optimizer):
         return loss
 
 
+@_reference_kwargs(negate=True)
 class Adagrad(Optimizer):
     """Implements Adagrad algorithm."""
 
@@ -268,6 +343,7 @@ class Adagrad(Optimizer):
         return loss
 
 
+@_reference_kwargs(negate=True)
 class Adadelta(Optimizer):
     """Implements Adadelta algorithm."""
 
@@ -305,6 +381,7 @@ class Adadelta(Optimizer):
         return loss
 
 
+@_reference_kwargs(negate=True)
 class Adamax(Optimizer):
     """Implements Adamax algorithm (a variant of Adam based on the infinity norm)."""
 
@@ -347,6 +424,7 @@ class Adamax(Optimizer):
         return loss
 
 
+@_reference_kwargs(negate=True)
 class NAdam(Optimizer):
     """Implements NAdam algorithm (Nesterov-accelerated Adaptive Moment Estimation)."""
 
@@ -405,6 +483,7 @@ class NAdam(Optimizer):
         return loss
 
 
+@_reference_kwargs(negate=True)
 class RAdam(Optimizer):
     """Implements Rectified Adam (RAdam) algorithm."""
 
@@ -452,6 +531,7 @@ class RAdam(Optimizer):
         return loss
 
 
+@_reference_kwargs(negate=True)
 class ASGD(Optimizer):
     """Implements Averaged Stochastic Gradient Descent (ASGD)."""
 
@@ -496,8 +576,99 @@ class ASGD(Optimizer):
         return loss
 
 
+def _cubic_interpolate(x1: float, f1: float, g1: float, x2: float, f2: float, g2: float,
+                       bounds: Optional[Tuple[float, float]] = None) -> float:
+    """Minimiser of the cubic through (x1, f1, g1) and (x2, f2, g2), clipped to `bounds` (Nocedal & Wright eq. 3.59);
+    the middle of the bounds when the cubic has no real minimiser."""
+    lo, hi = bounds if bounds is not None else ((x1, x2) if x1 <= x2 else (x2, x1))
+    d1 = g1 + g2 - 3 * (f1 - f2) / (x1 - x2)
+    d2_square = d1 * d1 - g1 * g2
+    if d2_square >= 0:
+        d2 = math.sqrt(d2_square)
+        if x1 <= x2:
+            pos = x2 - (x2 - x1) * ((g2 + d2 - d1) / (g2 - g1 + 2 * d2))
+        else:
+            pos = x1 - (x1 - x2) * ((g1 + d2 - d1) / (g1 - g2 + 2 * d2))
+        return min(max(pos, lo), hi)
+    return (lo + hi) / 2.0
+
+
+def _strong_wolfe(obj_func: Callable, x: Tensor, t: float, d: Tensor, f: float, g: Tensor, gtd: float,
+                  c1: float = 1e-4, c2: float = 0.9, tolerance_change: float = 1e-9, max_ls: int = 25):
+    """Line search for a step `t` along `d` satisfying the strong Wolfe conditions (bracketing, then zoom with cubic
+    interpolation; Nocedal & Wright algorithms 3.5 / 3.6). `obj_func(x, t, d)` returns (loss, flat_grad) at x + t d.
+    Returns (loss, flat_grad, t, function evaluations)."""
+    d_norm = float(d.abs().max().item())
+    g = g * 1.0
+    f_new, g_new = obj_func(x, t, d)
+    ls_func_evals = 1
+    gtd_new = float((g_new * d).sum().item())
+    t_prev, f_prev, g_prev, gtd_prev = 0.0, f, g, gtd
+    done = False
+    ls_iter = 0
+    while ls_iter < max_ls:
+        if f_new > (f + c1 * t * gtd) or (ls_iter > 1 and f_new >= f_prev):
+            bracket, bracket_f, bracket_g, bracket_gtd = [t_prev, t], [f_prev, f_new], [g_prev, g_new * 1.0], [gtd_prev, gtd_new]
+            break
+        if abs(gtd_new) <= -c2 * gtd:
+            bracket, bracket_f, bracket_g = [t], [f_new], [g_new]
+            done = True
+            break
+        if gtd_new >= 0:
+            bracket, bracket_f, bracket_g, bracket_gtd = [t_prev, t], [f_prev, f_new], [g_prev, g_new * 1.0], [gtd_prev, gtd_new]
+            break
+        min_step = t + 0.01 * (t - t_prev)
+        max_step = t * 10
+        tmp = t
+        t = _cubic_interpolate(t_prev, f_prev, gtd_prev, t, f_new, gtd_new, bounds=(min_step, max_step))
+        t_prev, f_prev, g_prev, gtd_prev = tmp, f_new, g_new * 1.0, gtd_new
+        f_new, g_new = obj_func(x, t, d)
+        ls_func_evals += 1
+        gtd_new = float((g_new * d).sum().item())
+        ls_iter += 1
+    if ls_iter == max_ls:
+        bracket, bracket_f, bracket_g = [0.0, t], [f, f_new], [g, g_new]
+
+    insuf_progress = False
+    low_pos, high_pos = (0, 1) if bracket_f[0] <= bracket_f[-1] else (1, 0)
+    while not done and ls_iter < max_ls:
+        if abs(bracket[1] - bracket[0]) * d_norm < tolerance_change:
+            break
+        t = _cubic_interpolate(bracket[0], bracket_f[0], bracket_gtd[0], bracket[1], bracket_f[1], bracket_gtd[1])
+        # keep the trial away from the bracket ends, or the interval can stall without shrinking
+        eps = 0.1 * (max(bracket) - min(bracket))
+        if min(max(bracket) - t, t - min(bracket)) < eps:
+            if insuf_progress or t >= max(bracket) or t <= min(bracket):
+                t = max(bracket) - eps if abs(t - max(bracket)) < abs(t - min(bracket)) else min(bracket) + eps
+                insuf_progress = False
+            else:
+                insuf_progress = True
+        else:
+            insuf_progress = False
+        f_new, g_new = obj_func(x, t, d)
+        ls_func_evals += 1
+        gtd_new = float((g_new * d).sum().item())
+        ls_iter += 1
+        if f_new > (f + c1 * t * gtd) or f_new >= bracket_f[low_pos]:
+            bracket[high_pos], bracket_f[high_pos], bracket_g[high_pos], bracket_gtd[high_pos] = t, f_new, g_new * 1.0, gtd_new
+            low_pos, high_pos = (0, 1) if bracket_f[0] <= bracket_f[1] else (1, 0)
+        else:
+            if abs(gtd_new) <= -c2 * gtd:
+                done = True
+            elif gtd_new * (bracket[high_pos] - bracket[low_pos]) >= 0:
+                bracket[high_pos], bracket_f[high_pos], bracket_g[high_pos], bracket_gtd[high_pos] = (
+                    bracket[low_pos], bracket_f[low_pos], bracket_g[low_pos], bracket_gtd[low_pos])
+            bracket[low_pos], bracket_f[low_pos], bracket_g[low_pos], bracket_gtd[low_pos] = t, f_new, g_new * 1.0, gtd_new
+    t = bracket[low_pos]
+    return bracket_f[low_pos], bracket_g[low_pos], t, ls_func_evals
+
+
 class LBFGS(Optimizer):
-    """Implements L-BFGS algorithm with two-loop recursion (fixed step size; no line search)."""
+    """L-BFGS with the reference library's iteration: two-loop recursion scaled by the latest curvature pair, a first
+    step of min(1, 1/|g|_1) * lr, the `max_eval` budget, optional `line_search_fn="strong_wolfe"`, and direction,
+    step and history carried across `step()` calls. `step(closure)` returns the loss from the closure's first
+    evaluation. (It used to take a fixed first step, ignore `max_eval`, restart its direction every call, reject the
+    line search, and return the last loss.) Vector work runs on oxideon tensors, i.e. in Rust."""
 
     def __init__(
         self,
@@ -516,25 +687,16 @@ class LBFGS(Optimizer):
             raise ValueError(f"LBFGS: max_iter must be a positive integer, got {max_iter!r}")
         if isinstance(history_size, bool) or not isinstance(history_size, int) or history_size < 1:
             raise ValueError(f"LBFGS: history_size must be a positive integer, got {history_size!r}")
-        if line_search_fn is not None:
-            raise ValueError(f"LBFGS: line_search_fn={line_search_fn!r} is not supported (fixed step size; no line search)")
+        if line_search_fn not in (None, "strong_wolfe"):
+            raise ValueError(f"LBFGS: only 'strong_wolfe' is supported as line_search_fn, got {line_search_fn!r}")
         if max_eval is None:
             max_eval = max_iter * 5 // 4
-        defaults = dict(
-            lr=lr,
-            max_iter=max_iter,
-            max_eval=max_eval,
-            tolerance_grad=tolerance_grad,
-            tolerance_change=tolerance_change,
-            history_size=history_size,
-            line_search_fn=line_search_fn,
-        )
+        defaults = dict(lr=lr, max_iter=max_iter, max_eval=max_eval, tolerance_grad=tolerance_grad,
+                        tolerance_change=tolerance_change, history_size=history_size, line_search_fn=line_search_fn)
         super().__init__(params, defaults)
         if len(self.param_groups) != 1:
             raise ValueError("LBFGS doesn't support per-parameter options (parameter groups)")
 
-    # The flattened parameters, gradients and history vectors are oxideon tensors, so every vector operation of the
-    # two-loop recursion (dot products, axpy updates, norms) runs in Rust.
     def _params(self) -> List[Tensor]:
         return [p for group in self.param_groups for p in group["params"]]
 
@@ -543,6 +705,10 @@ class LBFGS(Optimizer):
         views = [(p.grad.detach() if p.grad is not None else p.detach() * 0.0).reshape([-1]) for p in self._params()]
         return cat(views, 0)
 
+    def _gather_flat_params(self) -> Tensor:
+        from ..oxideon import cat
+        return cat([p.detach().reshape([-1]) for p in self._params()], 0)
+
     def _set_flat_params(self, flat_params: Tensor) -> None:
         offset = 0
         for p in self._params():
@@ -550,9 +716,15 @@ class LBFGS(Optimizer):
             p.assign(flat_params.narrow(0, offset, numel).reshape(list(p.shape)).to_dtype(p.dtype))
             offset += numel
 
-    def _gather_flat_params(self) -> Tensor:
-        from ..oxideon import cat
-        return cat([p.detach().reshape([-1]) for p in self._params()], 0)
+    def _add_grad(self, t: float, d: Tensor) -> None:
+        self._set_flat_params(self._gather_flat_params() + d * t)
+
+    def _directional_evaluate(self, closure: Callable, x: Tensor, t: float, d: Tensor):
+        self._set_flat_params(x + d * t)
+        loss = float(closure())
+        flat_grad = self._gather_flat_grad()
+        self._set_flat_params(x)
+        return loss, flat_grad
 
     @staticmethod
     def _dot(a: Tensor, b: Tensor) -> float:
@@ -562,81 +734,105 @@ class LBFGS(Optimizer):
     def _max_abs(a: Tensor) -> float:
         return float(a.abs().max().item()) if a.numel() else 0.0
 
+    def _state(self) -> Dict[str, Any]:
+        # keyed by the first parameter (as the reference does), so state_dict() carries it
+        key = id(self._params()[0])
+        if "lbfgs" in self.state and key not in self.state:  # state from the earlier string-keyed layout
+            self.state[key] = self.state.pop("lbfgs")
+        return self.state[key]
+
     def step(self, closure: Callable[[], float]) -> float:
         if closure is None:
             raise RuntimeError("L-BFGS requires a closure that clears gradients and re-evaluates the loss")
-
         group = self.param_groups[0]
-        lr = group["lr"]
-        max_iter = group["max_iter"]
-        history_size = group["history_size"]
-        tolerance_grad = group["tolerance_grad"]
-        tolerance_change = group["tolerance_change"]
+        lr, max_iter, max_eval = group["lr"], group["max_iter"], group["max_eval"]
+        tolerance_grad, tolerance_change = group["tolerance_grad"], group["tolerance_change"]
+        history_size, line_search_fn = group["history_size"], group["line_search_fn"]
 
-        # Global (flat) L-BFGS history: string key so _prune_state never drops it.
-        state = self.state["lbfgs"]
-        if len(state) == 0:
-            state["s_history"] = []
-            state["y_history"] = []
-            state["rho_history"] = []
-        # histories saved by the NumPy-based version
-        for key in ("s_history", "y_history"):
-            state[key] = [from_numpy(np.ascontiguousarray(v)) if isinstance(v, np.ndarray) else v for v in state[key]]
-
-        s_history = state["s_history"]
-        y_history = state["y_history"]
-        rho_history = state["rho_history"]
-
-        loss = closure()
+        state = self._state()
+        state.setdefault("func_evals", 0)
+        state.setdefault("n_iter", 0)
+        orig_loss = closure()
+        loss = float(orig_loss)
+        current_evals = 1
+        state["func_evals"] += 1
         flat_grad = self._gather_flat_grad()
         if self._max_abs(flat_grad) <= tolerance_grad:
-            return loss
+            return orig_loss
 
-        for _ in range(max_iter):
-            # Two-loop recursion to compute direction d = -H * g
-            q = flat_grad * 1.0
-            k = len(s_history)
-            alphas = [0.0] * k
-            for i in reversed(range(k)):
-                alpha = rho_history[i] * self._dot(s_history[i], q)
-                alphas[i] = alpha
-                q = q - y_history[i] * alpha
-            if k > 0:
-                gamma = self._dot(s_history[-1], y_history[-1]) / (self._dot(y_history[-1], y_history[-1]) + 1e-12)
-                r = q * gamma
+        d, t = state.get("d"), state.get("t")
+        old_dirs, old_stps, ro = state.get("old_dirs"), state.get("old_stps"), state.get("ro")
+        h_diag = state.get("H_diag")
+        prev_flat_grad, prev_loss = state.get("prev_flat_grad"), state.get("prev_loss")
+
+        n_iter = 0
+        while n_iter < max_iter:
+            n_iter += 1
+            state["n_iter"] += 1
+            if state["n_iter"] == 1:
+                d = flat_grad * -1.0
+                old_dirs, old_stps, ro = [], [], []
+                h_diag = 1.0
             else:
-                r = q
-            for i in range(k):
-                beta = rho_history[i] * self._dot(y_history[i], r)
-                r = r + s_history[i] * (alphas[i] - beta)
-            direction = r * -1.0
+                y = flat_grad - prev_flat_grad
+                s_vec = d * t
+                ys = self._dot(y, s_vec)
+                if ys > 1e-10:
+                    if len(old_dirs) == history_size:
+                        old_dirs.pop(0)
+                        old_stps.pop(0)
+                        ro.pop(0)
+                    old_dirs.append(y)
+                    old_stps.append(s_vec)
+                    ro.append(1.0 / ys)
+                    h_diag = ys / self._dot(y, y)
+                al = [0.0] * len(old_dirs)
+                q = flat_grad * -1.0
+                for i in range(len(old_dirs) - 1, -1, -1):
+                    al[i] = self._dot(old_stps[i], q) * ro[i]
+                    q = q - old_dirs[i] * al[i]
+                r = q * h_diag
+                for i in range(len(old_dirs)):
+                    be_i = self._dot(old_dirs[i], r) * ro[i]
+                    r = r + old_stps[i] * (al[i] - be_i)
+                d = r
+            prev_flat_grad = flat_grad * 1.0
+            prev_loss = loss
+            if state["n_iter"] == 1:
+                t = min(1.0, 1.0 / float(flat_grad.abs().sum().item())) * lr
+            else:
+                t = lr
+            gtd = self._dot(flat_grad, d)
+            if gtd > -tolerance_change:  # not a descent direction
+                break
 
-            prev_flat_params = self._gather_flat_params()
-            new_flat_params = prev_flat_params + direction * lr
-            self._set_flat_params(new_flat_params)
+            ls_func_evals = 0
+            if line_search_fn is not None:
+                x_init = self._gather_flat_params()
+                loss, flat_grad, t, ls_func_evals = _strong_wolfe(
+                    lambda x, step, direction: self._directional_evaluate(closure, x, step, direction),
+                    x_init, t, d, loss, flat_grad, gtd)
+                self._add_grad(t, d)
+                opt_cond = self._max_abs(flat_grad) <= tolerance_grad
+            else:
+                self._add_grad(t, d)
+                opt_cond = False
+                if n_iter != max_iter:  # the last iteration's loss is the next call's first evaluation
+                    loss = float(closure())
+                    flat_grad = self._gather_flat_grad()
+                    opt_cond = self._max_abs(flat_grad) <= tolerance_grad
+                    ls_func_evals = 1
+            current_evals += ls_func_evals
+            state["func_evals"] += ls_func_evals
 
-            new_loss = closure()
-            new_flat_grad = self._gather_flat_grad()
+            if n_iter == max_iter or current_evals >= max_eval or opt_cond:
+                break
+            if self._max_abs(d * t) <= tolerance_change or abs(loss - prev_loss) < tolerance_change:
+                break
 
-            s_k = new_flat_params - prev_flat_params
-            y_k = new_flat_grad - flat_grad
-            sy = self._dot(s_k, y_k)
-            if sy > 1e-10:
-                if len(s_history) >= history_size:
-                    s_history.pop(0)
-                    y_history.pop(0)
-                    rho_history.pop(0)
-                s_history.append(s_k)
-                y_history.append(y_k)
-                rho_history.append(1.0 / sy)
-
-            if abs(new_loss - loss) < tolerance_change:
-                return new_loss
-            loss, flat_grad = new_loss, new_flat_grad
-            if self._max_abs(flat_grad) <= tolerance_grad:
-                return loss
-
-        return loss
+        state.update(d=d, t=t, old_dirs=old_dirs, old_stps=old_stps, ro=ro, H_diag=h_diag,
+                     prev_flat_grad=prev_flat_grad, prev_loss=prev_loss)
+        return orig_loss
 
 
 class Lion(Optimizer):
@@ -722,7 +918,13 @@ class Lamb(Optimizer):
 
 
 class Adafactor(Optimizer):
-    """Implements Adafactor algorithm (Shazeer & Stern 2018)."""
+    """Implements Adafactor algorithm (Shazeer & Stern 2018), with the semantics of `transformers.optimization.Adafactor`:
+    the step size is `rho_t * max(eps[1], RMS(p))` with `rho_t = min(1e-2, 1 / sqrt(t))` (`1e-6 * t` instead of `1e-2`
+    with `warmup_init`) when `relative_step`, or `lr` (times the same parameter scale when `scale_parameter`) otherwise;
+    the update `g / sqrt(v)` is clipped by its RMS to `clip_threshold`, then scaled and averaged by the momentum `beta1`.
+    `relative_step` defaults to True without `lr` and to False with one (the reference raises for `lr` with
+    `relative_step=True`, which is still an error when both are given explicitly). The flags were accepted but ignored,
+    and the update used an L2-norm clip with `eps[1]` in its denominator."""
 
     def __init__(
         self,
@@ -734,13 +936,19 @@ class Adafactor(Optimizer):
         beta1: Optional[float] = None,
         weight_decay: float = 0.0,
         scale_parameter: bool = True,
-        relative_step: bool = True,
+        relative_step: Optional[bool] = None,
         warmup_init: bool = False,
     ):
         if lr is not None and lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
         if weight_decay < 0.0:
             raise ValueError(f"Invalid weight_decay value: {weight_decay}")
+        if relative_step is None:
+            relative_step = lr is None
+        if lr is not None and relative_step:
+            raise ValueError("Cannot combine manual `lr` and `relative_step=True` options")
+        if warmup_init and not relative_step:
+            raise ValueError("`warmup_init=True` requires `relative_step=True`")
 
         actual_lr = 1e-2 if lr is None else lr
         defaults = dict(
@@ -779,13 +987,22 @@ class Adafactor(Optimizer):
                 names = ("exp_avg_sq_row", "exp_avg_sq_col") if len(shape) > 1 else ("exp_avg_sq",)
                 if beta1 is not None:
                     names = names + ("exp_avg",)
+                step_t = state["step"]
+                rel = group["lr"]
+                if group["relative_step"]:
+                    rel = min(1e-6 * step_t if group["warmup_init"] else 1e-2, 1.0 / math.sqrt(step_t))
+                scale = 1.0
+                if group["scale_parameter"]:
+                    pd = p.detach()
+                    scale = max(eps2, float((pd * pd).mean().sqrt().item()) if int(pd.numel()) > 0 else 0.0)
                 _kernel(self, "adafactor", p, state, names,
-                        dict(lr=group["lr"], beta2=1.0 - state["step"] ** group["decay_rate"], eps1=eps1, eps2=eps2,
+                        dict(lr=rel * scale, beta2=1.0 - step_t ** group["decay_rate"], eps1=eps1, eps2=eps2,
                              clip_threshold=group["clip_threshold"], beta1=-1.0 if beta1 is None else beta1,
                              weight_decay=group["weight_decay"]))
         return loss
 
 
+@_reference_kwargs(negate=True)
 class Rprop(Optimizer):
     """Implements the resilient backpropagation algorithm."""
     def __init__(
@@ -912,13 +1129,58 @@ class _GroupedNative(Optimizer):
         for g in self.param_groups:
             g["lr"] = float(lr)
 
+    _STATE_ORDER = ("step", "momentum_buffer", "exp_avg", "exp_avg_sq", "max_exp_avg_sq")
+
     def state_dict(self) -> Dict[str, Any]:
+        """The reference library's layout, as every other oxideon optimizer: `state` keyed by parameter position
+        across groups ("step" a 0-d tensor, then the moment buffers), and `param_groups` with the hyper-parameters
+        and those positions. (These native-backed optimizers returned their own {"tensors", "scalars"} layout, so a
+        checkpoint written by the reference library was not understood.)"""
+        from ..primitives import tensor as _tensor
         self._sync()
-        if len(self._opts) == 1:
-            return self._opts[0].state_dict()  # the single-group layout of earlier releases
-        return {"groups": [o.state_dict() for o in self._opts]}
+        state: Dict[int, Dict[str, Any]] = {}
+        groups = []
+        offset = 0
+        for g, o in zip(self.param_groups, self._opts):
+            native = o.state_dict()
+            tensors, scalars = native.get("tensors", {}), native.get("scalars", {})
+            n = len(g["params"])
+            for i in range(n):
+                entry = {name: tensors[f"{i}.{name}"] for name in self._STATE_ORDER if f"{i}.{name}" in tensors}
+                step = scalars.get(f"{i}.step")
+                if step is not None and (step > 0 or entry):
+                    entry = {"step": _tensor(float(step)), **entry}
+                if entry:
+                    state[offset + i] = entry
+            groups.append({**{k: _copy_optim_state(v) for k, v in g.items() if k != "params"}, "params": list(range(offset, offset + n))})
+            offset += n
+        return {"state": state, "param_groups": groups}
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        """Loads the reference library's layout (from `state_dict()` here or a converted reference checkpoint), or
+        the {"tensors", "scalars"} / {"groups": [...]} layouts earlier releases wrote."""
+        if "state" in state_dict and "param_groups" in state_dict:
+            saved_groups = state_dict["param_groups"]
+            if len(saved_groups) != len(self._opts):
+                raise ValueError(f"loaded state dict has {len(saved_groups)} parameter groups, but the optimizer has {len(self._opts)}")
+            for g, sg in zip(self.param_groups, saved_groups):
+                if len(sg["params"]) != len(g["params"]):
+                    raise ValueError(f"loaded state dict group has a different number of parameters ({len(sg['params'])} vs {len(g['params'])})")
+            saved_state = state_dict["state"]
+            for g, o, sg in zip(self.param_groups, self._opts, saved_groups):
+                for k in self.defaults:
+                    if k in sg:
+                        g[k] = tuple(sg[k]) if k == "betas" else _copy_optim_state(sg[k])
+                tensors, scalars = {}, {"lr": float(g["lr"])}
+                for i, pid in enumerate(sg["params"]):
+                    for name, v in (saved_state.get(pid) or saved_state.get(str(pid)) or {}).items():
+                        if name == "step":
+                            scalars[f"{i}.step"] = float(v.item() if hasattr(v, "item") else v)
+                        elif name in self._STATE_ORDER:
+                            tensors[f"{i}.{name}"] = v
+                o.load_state_dict({"tensors": tensors, "scalars": scalars})
+            self._sync()
+            return
         groups = state_dict["groups"] if "groups" in state_dict else [state_dict]
         if len(groups) != len(self._opts):
             raise ValueError(f"loaded state dict has {len(groups)} parameter groups, but the optimizer has {len(self._opts)}")
@@ -927,6 +1189,7 @@ class _GroupedNative(Optimizer):
             g["lr"] = float(o.lr)
 
 
+@_reference_kwargs(negate=False)
 class SGD(_GroupedNative):
     """Stochastic gradient descent with momentum, Nesterov momentum, dampening, weight decay, and parameter groups."""
     _native_name = "SGD"
@@ -938,16 +1201,21 @@ class SGD(_GroupedNative):
                                       nesterov=nesterov, maximize=maximize))
 
 
+@_reference_kwargs(negate=False)
 class Adam(_GroupedNative):
     """Adam (coupled L2 weight decay, optional AMSGrad, and parameter groups)."""
     _native_name = "Adam"
     _hyper_keys = ("betas", "eps", "weight_decay", "amsgrad", "maximize")
 
     def __init__(self, params, lr: float = 1e-3, betas: Tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
-                 weight_decay: float = 0.0, amsgrad: bool = False, maximize: bool = False):
+                 weight_decay: float = 0.0, amsgrad: bool = False, maximize: bool = False, decoupled_weight_decay: bool = False):
+        self.decoupled_weight_decay = bool(decoupled_weight_decay)
+        if self.decoupled_weight_decay:  # the reference's switch: the AdamW update
+            self._native_name = "AdamW"
         super().__init__(params, dict(lr=lr, betas=tuple(betas), eps=eps, weight_decay=weight_decay, amsgrad=amsgrad, maximize=maximize))
 
 
+@_reference_kwargs(negate=False)
 class AdamW(_GroupedNative):
     """AdamW (decoupled weight decay, optional AMSGrad, and parameter groups)."""
     _native_name = "AdamW"

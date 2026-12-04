@@ -120,6 +120,20 @@ def murmurhash3_32(key: str, seed: int = 0) -> int:
     return h1
 
 
+def _normalize_csr_rows(indptr: np.ndarray, values: np.ndarray, norm: Optional[str]) -> np.ndarray:
+    """Row-normalise CSR values without densifying (a 2**20-feature hashing matrix densified to GBs)."""
+    v = np.asarray(values, dtype=np.float64)
+    if norm not in ("l1", "l2") or v.size == 0:
+        return v
+    n_rows = len(indptr) - 1
+    rows = np.repeat(np.arange(n_rows), np.diff(np.asarray(indptr)))
+    if norm == "l2":
+        norms = np.sqrt(np.bincount(rows, weights=v * v, minlength=n_rows))
+    else:
+        norms = np.bincount(rows, weights=np.abs(v), minlength=n_rows)
+    return v / np.maximum(norms, 1e-12)[rows]
+
+
 class CountVectorizer:
     """Convert a collection of text documents to a matrix of token counts.
 
@@ -204,8 +218,11 @@ class CountVectorizer:
             self.vocabulary_ = {}
             return self
 
-        max_doc_count = self.max_df if isinstance(self.max_df, int) else int(self.max_df * n_docs)
-        min_doc_count = self.min_df if isinstance(self.min_df, int) else int(self.min_df * n_docs)
+        # float = proportion of documents, compared un-truncated like sklearn (int(0.5 * 3) = 1 kept df=1 terms)
+        max_doc_count = self.max_df if isinstance(self.max_df, int) else self.max_df * n_docs
+        min_doc_count = self.min_df if isinstance(self.min_df, int) else self.min_df * n_docs
+        if max_doc_count < min_doc_count:
+            raise ValueError("max_df corresponds to < documents than min_df")
 
         # Filter by document frequencies
         candidates = [
@@ -348,19 +365,9 @@ class TfidfTransformer:
             if self.use_idf and self.idf_ is not None:
                 vals = vals * self.idf_[X.indices]
 
+            vals = _normalize_csr_rows(X.indptr, vals, self.norm)
             csr = CSRTensor(X.indptr, X.indices, vals, shape=(n_samples, n_features))
-            dense = csr.to_dense().to_numpy()
-            if self.norm == "l2":
-                norms = np.linalg.norm(dense, axis=1, keepdims=True)
-                dense = dense / np.maximum(norms, 1e-12)
-            elif self.norm == "l1":
-                norms = np.sum(np.abs(dense), axis=1, keepdims=True)
-                dense = dense / np.maximum(norms, 1e-12)
-
-            if return_sparse:
-                from .sparse import coo_matrix_from_dense
-                return coo_matrix_from_dense(_from_numpy(dense)).to_csr()
-            return _from_numpy(np.ascontiguousarray(dense, dtype=np.float32))
+            return csr if return_sparse else csr.to_dense()
 
         arr = X.to_numpy() if hasattr(X, "to_numpy") else np.asarray(X, dtype=np.float32)
         arr = arr.astype(np.float64).copy()
@@ -558,21 +565,8 @@ class HashingVectorizer:
                 values.append(val)
             indptr.append(len(indices))
 
+        values = _normalize_csr_rows(np.asarray(indptr), values, self.norm)
         csr = CSRTensor(indptr, indices, values, shape=(n_docs, n_feat))
-        if self.norm is not None:
-            # Normalize rows
-            dense = csr.to_dense().to_numpy()
-            if self.norm == "l2":
-                norms = np.linalg.norm(dense, axis=1, keepdims=True)
-                dense = dense / np.maximum(norms, 1e-12)
-            elif self.norm == "l1":
-                norms = np.sum(np.abs(dense), axis=1, keepdims=True)
-                dense = dense / np.maximum(norms, 1e-12)
-            if return_sparse:
-                from .sparse import coo_matrix_from_dense
-                return coo_matrix_from_dense(_from_numpy(dense)).to_csr()
-            return _from_numpy(np.ascontiguousarray(dense, dtype=np.float32))
-
         if return_sparse:
             return csr
         return csr.to_dense()
@@ -620,8 +614,10 @@ class BM25Vectorizer:
     def _resolve_stop_words(self) -> Set[str]:
         if self.stop_words is None:
             return set()
-        if isinstance(self.stop_words, str) and self.stop_words == "english":
-            return set(ENGLISH_STOP_WORDS)
+        if isinstance(self.stop_words, str):
+            if self.stop_words == "english":
+                return set(ENGLISH_STOP_WORDS)
+            raise ValueError(f"Unknown stop words specification '{self.stop_words}'")
         return set(self.stop_words)
 
     def build_analyzer(self) -> Callable[[str], List[str]]:

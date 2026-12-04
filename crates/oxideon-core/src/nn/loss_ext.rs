@@ -60,19 +60,34 @@ pub fn huber_loss_r(pred: &Tensor, target: &Tensor, delta: f64, r: Reduction) ->
         .and_then(|l| reduce(l, r))
 }
 
-/// Binary cross-entropy on probabilities, with the log terms clamped at -100.
+/// Binary cross-entropy on probabilities, with the log terms clamped at -100 (the reference values). Probabilities a
+/// rounding error outside `[0, 1]` are read as the nearest bound instead of giving NaN. The gradient is the reference's
+/// `(p - y) / max(p (1 - p), 1e-12)` for `probs` and `log(1 - p) - log(p)` for `target`: finite for saturated
+/// predictions, where differentiating `log` then `clamp` gave NaN at 0 and 1.
 pub fn binary_cross_entropy(
     probs: &Tensor,
     target: &Tensor,
     weight: Option<&Tensor>,
     r: Reduction,
 ) -> Result<Tensor> {
-    let log_p = probs.ln()?.clamp(-100.0, f64::INFINITY)?;
-    let log_1mp = probs.neg()?.add_scalar(1.0)?.ln()?.clamp(-100.0, f64::INFINITY)?;
-    let mut loss = target
-        .mul(&log_p)?
-        .add(&target.neg()?.add_scalar(1.0)?.mul(&log_1mp)?)?
-        .neg()?;
+    let (p, y) = (probs.detach().clamp(0.0, 1.0)?, target.detach());
+    let log_p = p.ln()?.clamp(-100.0, f64::INFINITY)?;
+    let log_1mp = p.neg()?.add_scalar(1.0)?.ln()?.clamp(-100.0, f64::INFINITY)?;
+    let value = y.mul(&log_p)?.add(&y.neg()?.add_scalar(1.0)?.mul(&log_1mp)?)?.neg()?;
+    let (sp, sy) = (probs.shape().to_vec(), target.shape().to_vec());
+    let (rp, ry) = (probs.requires_grad(), target.requires_grad());
+    let inputs = vec![probs.clone(), target.clone()];
+    let mut loss = Tensor::from_op(value.storage().clone(), value.layout().clone(), "binary_cross_entropy", inputs, move |g| {
+        let dp = if rp {
+            // the reference's epsilon is the f32 literal 1e-12 widened, so f64 results agree to the last digit
+            let denom = p.mul(&p.neg()?.add_scalar(1.0)?)?.clamp(1e-12f32 as f64, f64::INFINITY)?;
+            Some(g.mul(&p.sub(&y)?)?.div(&denom)?.sum_to_shape(&sp)?)
+        } else {
+            None
+        };
+        let dy = if ry { Some(g.mul(&log_1mp.sub(&log_p)?)?.sum_to_shape(&sy)?) } else { None };
+        Ok(vec![dp, dy])
+    });
     if let Some(w) = weight {
         loss = loss.mul(w)?;
     }
@@ -451,6 +466,17 @@ mod tests {
         near(&vals(&smooth_l1_loss(&p, &t, 1.0, Reduction::None).unwrap()), &[0.125, 0.0, 3.5]);
         near(&vals(&smooth_l1_loss(&p, &t, 0.0, Reduction::Sum).unwrap()), &[4.5]);
         near(&vals(&huber_loss_r(&p, &t, 2.0, Reduction::None).unwrap()), &[0.125, 0.0, 6.0]);
+    }
+
+    #[test]
+    fn bce_saturated_gradient_is_finite() {
+        // reference: d/dp = (p - y) / max(p (1 - p), 1e-12), values clamped at -100
+        let p = f(&[0.0, 1.0, 0.5], &[3]).requires_grad_(true);
+        let t = f(&[1.0, 1.0, 0.0], &[3]);
+        let l = binary_cross_entropy(&p, &t, None, Reduction::Sum).unwrap();
+        near(&vals(&l), &[100.0 + 2f64.ln()]);
+        l.backward().unwrap();
+        near(&vals(&p.grad().unwrap()), &[-1.0 / (1e-12f32 as f64), 0.0, 2.0]);
     }
 
     #[test]

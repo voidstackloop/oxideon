@@ -130,7 +130,9 @@ def total_norm(
 
     if error_if_nonfinite and (math.isnan(val) or math.isinf(val)):
         raise RuntimeError(f"Total norm of order {norm_type} is non-finite ({val}).")
-    return _make_tensor(val, dtype="float32")
+    # the norm is accumulated in Python floats; report it in float64 when the tensors are float64 (like torch)
+    f64 = any(str(t.dtype) == "f64" for t in tensor_list)
+    return _make_tensor(val, dtype="float64" if f64 else "float32")
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +188,8 @@ def weight_norm(module: Any, name: str = "weight", dim: Optional[int] = 0) -> An
     weight = getattr(module, name)
     with _no_grad():
         g_init = _norm_except_dim(weight.detach(), dim)
+        if dim is None:  # the reference stores a 0-d magnitude here (it was (1, 1, ...), so checkpoints did not load)
+            g_init = g_init.reshape([])
         v_init = weight.detach().clone()
 
     delattr(module, name)
@@ -250,6 +254,8 @@ class _SpectralNormHook:
         u = getattr(module, f"{self.name}_u")
         v = getattr(module, f"{self.name}_v")
         weight_mat = self._reshape_weight_to_matrix(weight)
+        if u.dtype != weight_mat.dtype:  # e.g. after the weight was cast without the buffers
+            u, v = u.to_dtype(weight_mat.dtype), v.to_dtype(weight_mat.dtype)
 
         if do_power_iteration:
             with _no_grad():
@@ -312,8 +318,9 @@ def spectral_norm(
         w_mat = fn._reshape_weight_to_matrix(weight.detach())
         h, w_cols = int(w_mat.shape[0]), int(w_mat.shape[1])
         rng = np.random.default_rng(0)
-        u_init = _l2_normalize_1d(_from_numpy(rng.standard_normal(h).astype(np.float32)), eps)
-        v_init = _l2_normalize_1d(_from_numpy(rng.standard_normal(w_cols).astype(np.float32)), eps)
+        # in the weight's dtype: float32 vectors made a float64 module fail with a dtype mismatch
+        u_init = _l2_normalize_1d(_from_numpy(rng.standard_normal(h)).to_dtype(w_mat.dtype), eps)
+        v_init = _l2_normalize_1d(_from_numpy(rng.standard_normal(w_cols)).to_dtype(w_mat.dtype), eps)
         orig = weight.detach().clone()
 
     delattr(module, name)
@@ -570,7 +577,8 @@ _REPARAM_CACHE: Dict[Tuple[int, str], _Tensor] = {}
 
 @contextmanager
 def cache_reparam():
-    """Context manager caching reparameterized tensor outputs within a forward block."""
+    """Within the block each reparameterized tensor is computed once per module and reused (for a forward that reads
+    the same weight many times, e.g. an RNN step loop)."""
     global _REPARAM_CACHE_DEPTH
     _REPARAM_CACHE_DEPTH += 1
     try:
@@ -581,35 +589,135 @@ def cache_reparam():
             _REPARAM_CACHE.clear()
 
 
-class _ReparamHook:
-    def __init__(self, tensor_name: str) -> None:
-        self.tensor_name = tensor_name
+def _parametrization_list_cls():
+    from .nn import ModuleList
 
-    def evaluate(self, module: Any) -> _Tensor:
-        key = (id(module), self.tensor_name)
-        if _REPARAM_CACHE_DEPTH > 0 and key in _REPARAM_CACHE:
-            return _REPARAM_CACHE[key]
-        val = getattr(module, f"_reparam_orig_{self.tensor_name}")
-        plist = module.reparams[self.tensor_name]
-        for p_mod in plist:
-            val = p_mod(val)
-        if _REPARAM_CACHE_DEPTH > 0:
-            _REPARAM_CACHE[key] = val
-        return val
+    class ParametrizationList(ModuleList):
+        """The transforms bound to one tensor, applied in order to `original` (a Parameter when the tensor was a
+        parameter, a buffer otherwise). `right_inverse(value)` maps a value back through the transforms that define
+        `right_inverse` and stores it in `original`, in place."""
 
-    def __call__(self, module: Any, inputs: Any) -> None:
-        del inputs
-        _set_computed_attr(module, self.tensor_name, self.evaluate(module))
+        def __init__(self, modules: Sequence[Any], original: _Tensor, is_param: bool, unsafe: bool = False) -> None:
+            super().__init__(modules)
+            self.unsafe = unsafe
+            with _no_grad():
+                new = original.detach()
+                for m in reversed(list(self)):
+                    if hasattr(m, "right_inverse"):
+                        new = m.right_inverse(new)
+            self.is_param = is_param
+            if isinstance(new, (tuple, list)):
+                # several stored tensors (`original0`, `original1`, ...), fed together to the first transform
+                self.is_tensor, self.ntensors = False, len(new)
+                for i, t in enumerate(new):
+                    t = t.detach().clone()
+                    if is_param:
+                        setattr(self, f"original{i}", t.requires_grad_(bool(getattr(original, "requires_grad", True))))
+                    else:
+                        self.register_buffer(f"original{i}", t)
+                return
+            self.is_tensor, self.ntensors = True, 1
+            if list(new.shape) == list(original.shape) and str(new.dtype) == str(original.dtype):
+                with _no_grad():
+                    original.copy_(new)  # in place: an optimizer holding the tensor keeps optimizing it
+            else:
+                if not unsafe:
+                    raise ValueError(f"right_inverse changed shape/dtype ({list(original.shape)} {original.dtype} -> "
+                                     f"{list(new.shape)} {new.dtype}); pass unsafe=True to allow it")
+                original = new.detach().clone().requires_grad_(is_param)
+            if is_param:
+                self.original = original  # the same tensor object, so earlier optimizer handles stay valid
+            else:
+                self.register_buffer("original", original)
+
+        def right_inverse(self, value: _Tensor) -> None:
+            with _no_grad():
+                for m in reversed(list(self)):
+                    if not hasattr(m, "right_inverse"):
+                        raise RuntimeError(f"parametrization {type(m).__name__} does not implement right_inverse")
+                    value = m.right_inverse(value)
+                if not self.is_tensor:
+                    if not isinstance(value, (tuple, list)) or len(value) != self.ntensors:
+                        raise ValueError(f"right_inverse must return {self.ntensors} tensors")
+                    for i, t in enumerate(value):
+                        getattr(self, f"original{i}").copy_(t)
+                    return
+                if not self.unsafe and (list(value.shape) != list(self.original.shape) or str(value.dtype) != str(self.original.dtype)):
+                    raise ValueError(f"right_inverse returned shape {list(value.shape)} {value.dtype}, expected "
+                                     f"{list(self.original.shape)} {self.original.dtype}")
+                self.original.copy_(value)
+
+        def forward(self) -> _Tensor:
+            mods = list(self)
+            if self.is_tensor:
+                x = mods[0](self.original)
+            else:
+                x = mods[0](*(getattr(self, f"original{i}") for i in range(self.ntensors)))
+            for m in mods[1:]:
+                x = m(x)
+            return x
+
+    return ParametrizationList
+
+
+_PLIST = None
+
+
+def _plist():
+    global _PLIST
+    if _PLIST is None:
+        _PLIST = _parametrization_list_cls()
+    return _PLIST
+
+
+def _evaluate(module: Any, tensor_name: str) -> _Tensor:
+    key = (id(module), tensor_name)
+    if _REPARAM_CACHE_DEPTH > 0 and key in _REPARAM_CACHE:
+        return _REPARAM_CACHE[key]
+    val = module.__dict__["parametrizations"][tensor_name]()
+    if _REPARAM_CACHE_DEPTH > 0:
+        _REPARAM_CACHE[key] = val
+    return val
+
+
+def _inject_class(module: Any) -> None:
+    """Gives `module` its own subclass, so properties for its reparameterized tensors touch no other instance."""
+    cls = type(module)
+
+    def __setattr__(self, name, value):
+        prop = type(self).__dict__.get(name)
+        if isinstance(prop, property):
+            prop.__set__(self, value)  # through right_inverse, not into _parameters
+        else:
+            cls.__setattr__(self, name, value)
+
+    def __getstate__(self):
+        raise RuntimeError("serializing a reparameterized module is not supported; save its state_dict() instead")
+
+    module.__class__ = type(f"Parametrized{cls.__name__}", (cls,), {"__setattr__": __setattr__, "__getstate__": __getstate__,
+                                                                      "_reparam_base_class": cls})
+
+
+def _inject_property(module: Any, tensor_name: str) -> None:
+    def getter(self):
+        return _evaluate(self, tensor_name)
+
+    def setter(self, value):
+        self.parametrizations[tensor_name].right_inverse(value)
+    setattr(type(module), tensor_name, property(getter, setter))
 
 
 def has_reparam(module: Any, tensor_name: Optional[str] = None) -> bool:
     """Returns True if `module` (or `tensor_name` on `module`) has an active reparameterization."""
-    rdict = getattr(module, "reparams", None)
-    if rdict is None or len(rdict) == 0:
+    pz = getattr(module, "__dict__", {}).get("parametrizations")
+    if pz is None or len(pz) == 0:
         return False
-    if tensor_name is None:
-        return True
-    return tensor_name in rdict and len(rdict[tensor_name]) > 0
+    return True if tensor_name is None else tensor_name in pz
+
+
+def _is_native(module: Any) -> bool:
+    from .nn import Module
+    return not isinstance(module, Module)
 
 
 def bind_reparam(
@@ -619,45 +727,54 @@ def bind_reparam(
     *,
     unsafe: bool = False,
 ) -> Any:
-    """Binds a differentiable reparameterization module `transform` onto `module.<tensor_name>`."""
-    from .nn import ModuleDict, ModuleList, Parameter
+    """Reparameterizes `module.<tensor_name>` as `transform(original)` in place, with the reference library's
+    layout: the stored tensor becomes `module.parametrizations.<tensor_name>.original` (state_dict key
+    `parametrizations.<tensor_name>.original`), reading `module.<tensor_name>` computes the transform, assigning to
+    it goes through `right_inverse`, and binding again stacks the new transform on top of the existing ones.
+    Native layers (Linear, Conv2d, ...) are reparameterized in place too, through a forward pre-hook. (Earlier
+    versions stored `_reparam_orig_<name>`, ignored assignments, re-inverted the value when stacking, and left a
+    native layer untouched, returning a wrapper the caller had to use instead.)"""
+    from .nn import ModuleDict
 
-    del unsafe
-    module = _ensure_hookable(module)
-    if not has_reparam(module, tensor_name):
-        if not hasattr(module, tensor_name) or getattr(module, tensor_name) is None:
-            raise ValueError(f"Module {type(module).__name__} has no parameter or buffer '{tensor_name}'")
-        orig = getattr(module, tensor_name)
-        if hasattr(transform, "right_inverse"):
+    if has_reparam(module, tensor_name):
+        plist = module.parametrizations[tensor_name]
+        if not unsafe:
             with _no_grad():
-                orig_val = transform.right_inverse(orig.detach())
-        else:
-            orig_val = orig.detach().clone()
-
-        delattr(module, tensor_name)
-        module.register_parameter(f"_reparam_orig_{tensor_name}", Parameter(orig_val))
-        if not hasattr(module, "reparams"):
-            module.reparams = ModuleDict()
-        module.reparams[tensor_name] = ModuleList([transform])
-        hook = _ReparamHook(tensor_name)
-        _set_computed_attr(module, tensor_name, hook.evaluate(module))
-        module.register_forward_pre_hook(hook)
-    else:
-        plist = module.reparams[tensor_name]
-        if hasattr(transform, "right_inverse"):
-            orig_param = getattr(module, f"_reparam_orig_{tensor_name}")
-            with _no_grad():
-                current_eval = orig_param.detach()
-                for p_mod in plist:
-                    current_eval = p_mod(current_eval)
-                inv = transform.right_inverse(current_eval)
-                module.register_parameter(f"_reparam_orig_{tensor_name}", Parameter(inv))
+                y = getattr(module, tensor_name) if not _is_native(module) else _evaluate(module, tensor_name)
+                x = transform(y)
+            if list(x.shape) != list(y.shape) or str(x.dtype) != str(y.dtype):
+                raise ValueError(f"transform changes shape/dtype ({list(y.shape)} {y.dtype} -> {list(x.shape)} {x.dtype}); "
+                                 "pass unsafe=True to allow it")
         plist.append(transform)
-        for h in module._forward_pre_hooks.values():
-            if isinstance(h, _ReparamHook) and h.tensor_name == tensor_name:
-                _set_computed_attr(module, tensor_name, h.evaluate(module))
-                break
+        plist.unsafe = plist.unsafe or unsafe
+        if _is_native(module):
+            _native_sync(module)
+        return module
 
+    orig = getattr(module, tensor_name, None)
+    if orig is None or not isinstance(orig, _Tensor):
+        raise ValueError(f"Module {type(module).__name__} has no parameter or buffer '{tensor_name}'")
+    if _is_native(module):
+        _native_reparam_api(type(module))
+        _native_reparam_attr(type(module), tensor_name)
+        plist = _plist()([transform], orig, bool(getattr(orig, "requires_grad", True)), unsafe=unsafe)
+        d = module.__dict__
+        if "parametrizations" not in d:
+            d["parametrizations"] = ModuleDict()
+            d["_reparam_hook"] = module.register_forward_pre_hook(_native_sync)
+        d["parametrizations"][tensor_name] = plist
+        _native_sync(module)
+        return module
+    is_param = tensor_name in module._parameters
+    if not is_param and tensor_name not in module._buffers:
+        raise ValueError(f"Module {type(module).__name__} has no parameter or buffer '{tensor_name}'")
+    plist = _plist()([transform], orig, is_param, unsafe=unsafe)
+    delattr(module, tensor_name)
+    if not has_reparam(module):
+        _inject_class(module)
+        module.parametrizations = ModuleDict()
+    _inject_property(module, tensor_name)
+    module.parametrizations[tensor_name] = plist
     return module
 
 
@@ -666,34 +783,388 @@ def unbind_reparam(
     tensor_name: str,
     leave_transformed: bool = True,
 ) -> Any:
-    """Removes active reparameterizations on `tensor_name`, baking either the transformed or raw parameter."""
-    from .nn import Parameter
-
+    """Removes the reparameterization of `tensor_name`. With `leave_transformed` the tensor keeps its current
+    transformed value, otherwise its stored `original` value; either way it is the same tensor object as
+    `original`, so optimizers built on the reparameterized module keep working."""
     if not has_reparam(module, tensor_name):
         raise ValueError(f"Module {type(module).__name__} does not have a reparameterization on '{tensor_name}'")
-
-    hook_key = None
-    hook_obj = None
-    for k, h in module._forward_pre_hooks.items():
-        if isinstance(h, _ReparamHook) and h.tensor_name == tensor_name:
-            hook_key = k
-            hook_obj = h
-            break
-
-    with _no_grad():
-        if leave_transformed and hook_obj is not None:
-            final_t = hook_obj.evaluate(module).detach().clone()
-        else:
-            final_t = getattr(module, f"_reparam_orig_{tensor_name}").detach().clone()
-
-    if hook_key is not None:
-        del module._forward_pre_hooks[hook_key]
-    delattr(module, f"_reparam_orig_{tensor_name}")
-    del module.reparams[tensor_name]
-    if len(module.reparams) == 0:
-        delattr(module, "reparams")
-    module.register_parameter(tensor_name, Parameter(final_t))
+    pz = module.__dict__["parametrizations"]
+    plist_ = pz[tensor_name]
+    is_param = plist_.is_param
+    if not plist_.is_tensor:
+        if not leave_transformed:
+            raise ValueError("Cannot leave unparametrized (`leave_transformed=False`) a tensor that is parametrized in terms of a sequence of tensors")
+        with _no_grad():
+            t = _evaluate(module, tensor_name).detach().clone()
+        original = t.requires_grad_(bool(is_param))
+        leave_transformed = False  # the value is already the transformed one
+    else:
+        original = plist_.original
+    if leave_transformed:
+        with _no_grad():
+            t = _evaluate(module, tensor_name).detach()
+            if list(t.shape) == list(original.shape) and str(t.dtype) == str(original.dtype):
+                original.copy_(t)
+            else:
+                original = t.clone().requires_grad_(getattr(original, "requires_grad", False))
+    del pz[tensor_name]
+    _REPARAM_CACHE.pop((id(module), tensor_name), None)
+    if _is_native(module):
+        setattr(module, tensor_name, original)
+        if len(pz) == 0:
+            module.__dict__.pop("_reparam_hook").remove()
+            del module.__dict__["parametrizations"]
+        return module
+    delattr(type(module), tensor_name)
+    if is_param:
+        module._parameters[tensor_name] = original
+        object.__setattr__(module, tensor_name, original)
+    else:
+        module.register_buffer(tensor_name, original)
+    if len(pz) == 0:
+        del module._modules["parametrizations"]
+        module.__dict__.pop("parametrizations", None)
+        module.__class__ = type(module)._reparam_base_class
     return module
+
+
+_PATCHED_NATIVE: set = set()
+
+
+def _native_reparam_api(cls: type) -> None:
+    """Makes a native layer class report a reparameterized tensor the way the reference does:
+    `parametrizations.<name>.original` (plus any transform parameters) in place of `<name>`, so parameters(),
+    state_dict() and optimizers see the stored tensor rather than the transformed one written into the native slot.
+    Done once per class, on the first reparameterization of one of its instances."""
+    if cls in _PATCHED_NATIVE:
+        return
+    _PATCHED_NATIVE.add(cls)
+    if True:
+        native_np = cls.named_parameters
+
+        def named_parameters(self, prefix="", recurse=True, remove_duplicate=True, _np=native_np):
+            pz = getattr(self, "__dict__", {}).get("parametrizations")
+            if not pz:
+                yield from _np(self, prefix=prefix)
+                return
+            for n, p in _np(self, prefix=""):
+                if n not in pz:
+                    yield prefix + n, p
+            for n, p in pz.named_parameters():
+                yield f"{prefix}parametrizations.{n}", p
+
+        def parameters(self, recurse=True):
+            return [p for _, p in self.named_parameters()]
+
+        def state_dict(self, *args, destination=None, prefix="", keep_vars=False, _sd=cls.state_dict):
+            pz = getattr(self, "__dict__", {}).get("parametrizations")
+            if not pz:
+                return _sd(self, *args, destination=destination, prefix=prefix, keep_vars=keep_vars)
+            from collections import OrderedDict
+            from .nn import _state_dict_args
+            destination, prefix, keep_vars = _state_dict_args(args, destination, prefix, keep_vars)
+            if destination is None:
+                destination = OrderedDict()
+            for n, p in self.named_parameters():
+                if not n.startswith("parametrizations."):
+                    destination[prefix + n] = p if keep_vars else p.detach().clone()
+            pz.state_dict(destination=destination, prefix=f"{prefix}parametrizations.", keep_vars=keep_vars)
+            return destination
+
+        def load_state_dict(self, state_dict, strict=True, _ld=cls.load_state_dict):
+            if not getattr(self, "__dict__", {}).get("parametrizations"):
+                return _ld(self, state_dict, strict=strict)
+            from .nn import _IncompatibleKeys
+            current = self.state_dict(keep_vars=True)
+            missing = [k for k in current if k not in state_dict]
+            unexpected = [k for k in state_dict if k not in current]
+            if strict and (missing or unexpected):
+                raise RuntimeError(f"Error(s) in loading state_dict for {type(self).__name__}: Missing key(s): {missing}. Unexpected key(s): {unexpected}.")
+            with _no_grad():
+                for k, t in current.items():
+                    if k in state_dict:
+                        v = state_dict[k]
+                        if list(v.shape) != list(t.shape):
+                            raise RuntimeError(f"size mismatch for {k}: copying a param with shape {list(v.shape)}, the current shape is {list(t.shape)}")
+                        t.copy_(v)
+            return _IncompatibleKeys(missing, unexpected)
+
+        cls.named_parameters, cls.parameters, cls.load_state_dict, cls.state_dict = named_parameters, parameters, load_state_dict, state_dict
+
+
+_NATIVE_SYNCING = [False]
+
+
+def _native_reparam_attr(cls: type, name: str) -> None:
+    """Wraps the native attribute `name` of `cls` so that, on a reparameterized instance, reading it recomputes the
+    transform (as the reference's property does; the native slot alone goes stale after an optimizer step) and
+    assigning to it goes through `right_inverse`. Other instances read and write the native slot as before."""
+    native = cls.__dict__.get(name)
+    if native is None or isinstance(native, property):
+        return
+
+    def getter(self):
+        pz = self.__dict__.get("parametrizations")
+        if pz is not None and name in pz and not _NATIVE_SYNCING[0]:
+            return _evaluate(self, name)
+        return native.__get__(self, cls)
+
+    def setter(self, value):
+        pz = self.__dict__.get("parametrizations")
+        if pz is not None and name in pz and not _NATIVE_SYNCING[0]:
+            pz[name].right_inverse(value)  # an assignment updates `original`, as in the reference
+            _native_sync(self)
+        else:
+            native.__set__(self, value)
+    setattr(cls, name, property(getter, setter, doc=getattr(native, "__doc__", None)))
+
+
+def _native_sync(module: Any, inputs: Any = None) -> None:
+    """Forward pre-hook of a reparameterized native layer: writes the transformed tensors into the native slots
+    (as recorded, non-leaf tensors, so the gradient reaches `original`)."""
+    _NATIVE_SYNCING[0] = True
+    try:
+        for name in module.__dict__["parametrizations"].keys():
+            setattr(module, name, _evaluate(module, name))
+    finally:
+        _NATIVE_SYNCING[0] = False
+
+
+def _reparam_transform_classes():
+    """The transform modules behind `reparam.orthogonal` / `weight_norm` / `spectral_norm` (built on first use: they
+    subclass `nn.Module`, which imports this file)."""
+    from .nn import Module
+
+    class _Orthogonal(Module):
+        """Q = base @ map(X) with map one of matrix_exp / cayley (of the skew-symmetric part of tril(X)) or householder
+        (product of reflectors below the diagonal of X), as the reference's `_Orthogonal`."""
+
+        def __init__(self, weight: _Tensor, orthogonal_map: str, *, use_trivialization: bool = True) -> None:
+            super().__init__()
+            self.shape = tuple(int(v) for v in weight.shape)
+            self.orthogonal_map = orthogonal_map
+            self.use_trivialization = use_trivialization
+
+        def forward(self, X: _Tensor) -> _Tensor:
+            from . import linalg as L
+            n, k = int(X.shape[-2]), int(X.shape[-1])
+            transposed = n < k
+            if transposed:
+                X = X.mT
+                n, k = k, n
+            if self.orthogonal_map in ("matrix_exp", "cayley"):
+                X = X.tril()
+                if n != k:
+                    zeros = _from_numpy(np.zeros(tuple(int(v) for v in X.shape[:-2]) + (n, n - k))).to_dtype(str(X.dtype))
+                    X = _cat([X, zeros], -1)
+                A = X - X.mT
+                if self.orthogonal_map == "matrix_exp":
+                    Q = L.matrix_exp(A)
+                else:
+                    eye = _from_numpy(np.eye(n)).to_dtype(str(A.dtype))
+                    Q = L.solve(eye - A * 0.5, eye + A * 0.5)
+                if n != k:
+                    Q = Q.narrow(-1, 0, k)
+            else:
+                A = X.tril(-1)
+                tau = ((A * A).sum(dim=-2) + 1.0).pow(-1.0) * 2.0
+                Q = L.householder_product(A, tau)
+                diag = np.trunc(np.diagonal(X.detach().to_numpy(), axis1=-2, axis2=-1))  # the reference's .int(): not differentiated
+                Q = Q * _from_numpy(np.ascontiguousarray(diag[..., None, :])).to_dtype(str(Q.dtype))
+            base = self._buffers.get("base")
+            if base is not None:
+                Q = base.matmul(Q)
+            return Q.mT if transposed else Q
+
+        def right_inverse(self, Q: _Tensor) -> _Tensor:
+            from . import linalg as L
+            if tuple(int(v) for v in Q.shape) != self.shape:
+                raise ValueError(f"Expected a matrix or batch of matrices of shape {self.shape}. Got a tensor of shape {tuple(Q.shape)}.")
+            Q_init = Q
+            n, k = int(Q.shape[-2]), int(Q.shape[-1])
+            transpose = n < k
+            if transpose:
+                Q = Q.mT
+                n, k = k, n
+            if not self.use_trivialization:
+                if self.orthogonal_map in ("matrix_exp", "cayley"):
+                    raise NotImplementedError("It is not possible to assign to the matrix exponential or the Cayley "
+                                              "parametrizations when use_trivialization=False.")
+                # the householder vectors of Q (geqrf), with the diagonal holding the signs of R's diagonal
+                A = _householder_vectors(Q.detach())
+                return A.mT if transpose else A
+            if n == k:
+                Q = Q.detach().clone() if _is_orthogonal(Q) else _make_orthogonal(Q)
+            else:
+                rng = np.random.default_rng()
+                N = _from_numpy(rng.standard_normal(tuple(int(v) for v in Q.shape[:-2]) + (n, n - k))).to_dtype(str(Q.dtype))
+                Q = _make_orthogonal(_cat([Q.detach(), N], -1))
+            self.register_buffer("base", Q.detach())
+            neg_id = np.zeros(tuple(int(v) for v in Q_init.shape))
+            idx = np.arange(min(neg_id.shape[-2:]))
+            neg_id[..., idx, idx] = -1.0
+            return _from_numpy(neg_id).to_dtype(str(Q_init.dtype))
+
+    class _WeightNorm(Module):
+        """weight = g * v / ||v|| with the norm over every dimension except `dim` (all of them for dim=-1)."""
+
+        def __init__(self, dim: Optional[int] = 0) -> None:
+            super().__init__()
+            self.dim = -1 if dim is None else dim
+
+        def forward(self, weight_g: _Tensor, weight_v: _Tensor) -> _Tensor:
+            return weight_v * (weight_g / _norm_except(weight_v, self.dim))
+
+        def right_inverse(self, weight: _Tensor):
+            return _norm_except(weight, self.dim), weight
+
+    class _SpectralNorm(Module):
+        """weight / sigma_max(weight), sigma from power iteration with persistent `_u` / `_v` buffers (iterated on
+        each read in training mode, frozen in eval), as the reference's `_SpectralNorm`."""
+
+        def __init__(self, weight: _Tensor, n_power_iterations: int = 1, dim: int = 0, eps: float = 1e-12) -> None:
+            super().__init__()
+            ndim = len(weight.shape)
+            if dim >= ndim or dim < -ndim:
+                raise IndexError(f"Dimension out of range (expected to be in range of [-{ndim}, {ndim - 1}] but got {dim})")
+            if n_power_iterations <= 0:
+                raise ValueError(f"Expected n_power_iterations to be positive, but got n_power_iterations={n_power_iterations}")
+            self.dim = dim if dim >= 0 else dim + ndim
+            self.eps = eps
+            if ndim > 1:
+                self.n_power_iterations = n_power_iterations
+                wm = self._reshape_weight_to_matrix(weight.detach())
+                h, w = int(wm.shape[0]), int(wm.shape[1])
+                rng = np.random.default_rng()
+                dt = str(wm.dtype)
+                self.register_buffer("_u", _l2n(_from_numpy(rng.standard_normal(h)).to_dtype(dt), eps))
+                self.register_buffer("_v", _l2n(_from_numpy(rng.standard_normal(w)).to_dtype(dt), eps))
+                self._power_method(wm, 15)
+
+        def _reshape_weight_to_matrix(self, weight: _Tensor) -> _Tensor:
+            if self.dim != 0:
+                weight = weight.permute([self.dim] + [d for d in range(len(weight.shape)) if d != self.dim])
+            return weight.reshape([int(weight.shape[0]), -1])
+
+        def _power_method(self, weight_mat: _Tensor, n_power_iterations: int) -> None:
+            with _no_grad():
+                wm = weight_mat.detach()
+                for _ in range(n_power_iterations):
+                    self._u.copy_(_l2n(wm.matmul(self._v), self.eps))
+                    self._v.copy_(_l2n(wm.mT.matmul(self._u), self.eps))
+
+        def forward(self, weight: _Tensor) -> _Tensor:
+            if len(weight.shape) == 1:
+                return weight / (weight.square().sum().sqrt().clamp_min(self.eps) if hasattr(weight, "clamp_min") else weight.square().sum().sqrt())
+            weight_mat = self._reshape_weight_to_matrix(weight)
+            if self.training:
+                self._power_method(weight_mat, self.n_power_iterations)
+            u, v = self._u.detach().clone(), self._v.detach().clone()
+            sigma = (u * weight_mat.matmul(v)).sum()
+            return weight / sigma
+
+        def right_inverse(self, value: _Tensor) -> _Tensor:
+            return value
+
+    return _Orthogonal, _WeightNorm, _SpectralNorm
+
+
+_TRANSFORMS = None
+
+
+def _transforms():
+    global _TRANSFORMS
+    if _TRANSFORMS is None:
+        _TRANSFORMS = _reparam_transform_classes()
+    return _TRANSFORMS
+
+
+def _cat(parts: Sequence[_Tensor], dim: int) -> _Tensor:
+    from .oxideon import cat
+    return cat(list(parts), dim)
+
+
+def _l2n(v: _Tensor, eps: float) -> _Tensor:
+    """v / max(||v||, eps), as the reference's F.normalize on a vector."""
+    n = float(np.sqrt(np.sum(np.square(v.detach().to_numpy().astype(np.float64)))))
+    return v / max(n, eps)
+
+
+def _norm_except(v: _Tensor, dim: int) -> _Tensor:
+    """The 2-norm of `v` over every dimension except `dim`, kept broadcastable (the whole norm, 0-d, for dim=-1)."""
+    if dim == -1:
+        return v.square().sum().sqrt()
+    nd = len(v.shape)
+    d = dim if dim >= 0 else dim + nd
+    out = v.square()
+    for ax in sorted((a for a in range(nd) if a != d), reverse=True):
+        out = out.sum(dim=ax, keepdim=True)
+    return out.sqrt()
+
+
+def _is_orthogonal(Q: _Tensor) -> bool:
+    n, k = int(Q.shape[-2]), int(Q.shape[-1])
+    q = Q.detach().to_numpy().astype(np.float64)
+    eps = 10 * n * float(np.finfo(Q.detach().to_numpy().dtype).eps)
+    return bool(np.allclose(np.swapaxes(q, -1, -2) @ q, np.eye(k), atol=eps))
+
+
+def _make_orthogonal(A: _Tensor) -> _Tensor:
+    """The Q of A's QR decomposition with the signs chosen so R has a positive diagonal."""
+    from . import linalg as L
+    Q, R = L.qr(A.detach())
+    sgn = np.sign(np.diagonal(R.detach().to_numpy(), axis1=-2, axis2=-1))
+    return Q * _from_numpy(np.ascontiguousarray(sgn[..., None, :])).to_dtype(str(Q.dtype))
+
+
+def _householder_vectors(Q: _Tensor) -> _Tensor:
+    """geqrf-style packed reflectors of Q below the diagonal, with the diagonal set to the signs the reference's
+    non-trivialized householder map needs (sign of R's diagonal; flipped where a reflection is skipped)."""
+    from .oxideon import _householder_qr
+    packed, tau = _householder_qr(Q.detach())
+    A = packed.detach().to_numpy().copy()
+    t = tau.detach().to_numpy()
+    d = np.sign(np.diagonal(A, axis1=-2, axis2=-1)).copy()
+    d[t == 0.0] *= -1
+    idx = np.arange(min(A.shape[-2:]))
+    A[..., idx, idx] = d
+    return _from_numpy(np.ascontiguousarray(A)).to_dtype(str(Q.dtype))
+
+
+def _orthogonal(module: Any, name: str = "weight", orthogonal_map: Optional[str] = None, *, use_trivialization: bool = True) -> Any:
+    """Constrains `module.<name>` (a matrix or batch of matrices) to be orthogonal, as the reference's
+    `parametrizations.orthogonal`: `orthogonal_map` is "matrix_exp", "cayley" or "householder" (default matrix_exp for
+    square matrices, householder otherwise); with `use_trivialization` the current value is orthogonalised into a
+    `base` buffer and the trainable `original` starts at -I."""
+    weight = getattr(module, name, None)
+    if not isinstance(weight, _Tensor):
+        raise ValueError(f"Module '{module}' has no parameter or buffer with name '{name}'")
+    if len(weight.shape) < 2:
+        raise ValueError(f"Expected a matrix or batch of matrices. Got a tensor of {len(weight.shape)} dimensions.")
+    n, k = int(weight.shape[-2]), int(weight.shape[-1])
+    if orthogonal_map is None:
+        orthogonal_map = "matrix_exp" if n == k else "householder"
+    if orthogonal_map not in ("matrix_exp", "cayley", "householder"):
+        raise ValueError(f'orthogonal_map has to be one of "matrix_exp", "cayley", "householder". Got: {orthogonal_map}')
+    orth = _transforms()[0](weight, orthogonal_map, use_trivialization=use_trivialization)
+    return bind_reparam(module, name, orth, unsafe=True)
+
+
+def _weight_norm(module: Any, name: str = "weight", dim: Optional[int] = 0) -> Any:
+    """`module.<name>` = g * v / ||v|| (norm over all dimensions except `dim`; whole tensor for dim=None / -1), stored as
+    `parametrizations.<name>.original0` (g) and `original1` (v), as the reference's `parametrizations.weight_norm`."""
+    return bind_reparam(module, name, _transforms()[1](dim), unsafe=True)
+
+
+def _spectral_norm(module: Any, name: str = "weight", n_power_iterations: int = 1, eps: float = 1e-12, dim: Optional[int] = None) -> Any:
+    """`module.<name>` divided by its largest singular value (power iteration), as the reference's
+    `parametrizations.spectral_norm`; `dim` defaults to 1 for transposed convolutions and 0 otherwise."""
+    weight = getattr(module, name, None)
+    if not isinstance(weight, _Tensor):
+        raise ValueError(f"Module '{module}' has no parameter or buffer with name '{name}'")
+    if dim is None:
+        dim = 1 if "ConvTranspose" in type(module).__name__ else 0
+    return bind_reparam(module, name, _transforms()[2](weight, n_power_iterations, dim, eps))
 
 
 reparam = types.ModuleType("oxideon.nn.utils.reparam")
@@ -701,11 +1172,17 @@ reparam.bind_reparam = bind_reparam  # type: ignore[attr-defined]
 reparam.unbind_reparam = unbind_reparam  # type: ignore[attr-defined]
 reparam.has_reparam = has_reparam  # type: ignore[attr-defined]
 reparam.cache_reparam = cache_reparam  # type: ignore[attr-defined]
+reparam.orthogonal = _orthogonal  # type: ignore[attr-defined]
+reparam.weight_norm = _weight_norm  # type: ignore[attr-defined]
+reparam.spectral_norm = _spectral_norm  # type: ignore[attr-defined]
 reparam.__all__ = [  # type: ignore[attr-defined]
     "bind_reparam",
     "unbind_reparam",
     "has_reparam",
     "cache_reparam",
+    "orthogonal",
+    "weight_norm",
+    "spectral_norm",
 ]
 
 

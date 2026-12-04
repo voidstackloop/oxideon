@@ -49,40 +49,9 @@ def norm(
     *,
     out: Optional[Tensor] = None,
 ) -> Tensor:
-    """Computes a matrix or vector norm."""
-    if isinstance(A, Tensor) and A.requires_grad:
-        if ord is None or ord == "fro" or ord == 2:
-            sq = A * A
-            if dim is None:
-                s = sq.sum()
-                res = (s + 1e-12).sqrt()
-                if keepdim:
-                    res = res.reshape([1] * len(A.shape))
-            elif isinstance(dim, int):
-                res = (sq.sum(dim=dim, keepdim=keepdim) + 1e-12).sqrt()
-            else:
-                s = sq
-                dims = sorted([d if d >= 0 else len(A.shape) + d for d in dim], reverse=True)
-                for d in dims:
-                    s = s.sum(dim=d, keepdim=keepdim)
-                res = (s + 1e-12).sqrt()
-            if out is not None:
-                out.zero_()
-                out.add_(res)
-                return out
-            return res
-        elif ord == 1 and (dim is None or isinstance(dim, int)):
-            if dim is None:
-                s = A.abs().sum()
-                res = s.reshape([1] * len(A.shape)) if keepdim else s
-            else:
-                res = A.abs().sum(dim=dim, keepdim=keepdim)
-            if out is not None:
-                out.zero_()
-                out.add_(res)
-                return out
-            return res
-
+    """Computes a matrix or vector norm. Differentiable through the native vector / matrix norms. (A separate
+    gradient path took sqrt(sum + 1e-12), so a zero input gave 1e-6, and it treated ord=2 on a matrix as the Frobenius
+    norm instead of the spectral norm.)"""
     A = _as_t(A)
     nd = len(A.shape)
     if dim is None and ord is None:
@@ -169,7 +138,26 @@ def matrix_norm(
                 out.add_(res)
                 return out
             return res
-    return norm(A, ord=ord, dim=dim, keepdim=keepdim, out=out)
+        raise RuntimeError(f"matrix_norm: unknown ord {ord!r}")
+    # any other pair of dims: move them last (in the given order, so (1, 0) is the transpose) and reduce there; this
+    # used to call linalg.norm, which called back here (infinite recursion)
+    A = _as_t(A)
+    nd = len(A.shape)
+    if len(tuple(dim)) != 2:
+        raise RuntimeError(f"matrix_norm: dim must be a pair, got {dim}")
+    d0, d1 = (int(d) % nd for d in dim)
+    if d0 == d1:
+        raise RuntimeError(f"matrix_norm: dims must be different, got {dim}")
+    rest = [i for i in range(nd) if i not in (d0, d1)]
+    res = matrix_norm(A.permute(rest + [d0, d1]), ord, (-2, -1), False)
+    if keepdim:
+        for d in sorted((d0, d1)):
+            res = res.unsqueeze(d)
+    if out is not None:
+        out.zero_()
+        out.add_(res)
+        return out
+    return res
 
 
 def inv(A: Tensor, *, out: Optional[Tensor] = None) -> Tensor:
@@ -212,12 +200,12 @@ def pinv(
         mag = w.abs()
         cut = (mag.max(len(mag.shape) - 1, keepdim=True).values * float(rtol)).clamp_min(atol)
         inv = where(mag > cut, 1.0 / w, w * 0.0)
-        res = (v * inv.unsqueeze(-2)).matmul(v.transpose(-2, -1))
+        res = (v * inv.unsqueeze(-2)).matmul(v.conj().transpose(-2, -1))
     else:
         u, s, vh = A.svd()
         cut = (s.max(len(s.shape) - 1, keepdim=True).values * float(rtol)).clamp_min(atol)
         inv = where(s > cut, 1.0 / s, s * 0.0)
-        res = (vh.transpose(-2, -1) * inv.unsqueeze(-2)).matmul(u.transpose(-2, -1))
+        res = (vh.conj().transpose(-2, -1) * inv.unsqueeze(-2)).matmul(u.conj().transpose(-2, -1))
     if out is not None:
         out.zero_()
         out.add_(res)
@@ -303,6 +291,7 @@ def cholesky_inverse(L: Tensor, upper: bool = False, *, out: Optional[Tensor] = 
         res = L.cholesky_inverse(upper=upper)
     else:
         l_np = _to_np(L)
+        l_np = np.triu(l_np) if upper else np.tril(l_np)  # only the factor's triangle is read
         l_inv = np.linalg.inv(l_np)
         if upper:
             inv_a = np.matmul(l_inv, np.swapaxes(l_inv, -2, -1))
@@ -320,14 +309,41 @@ def qr(A: Tensor, mode: str = "reduced", *, out: Optional[Tuple[Tensor, Tensor]]
     """QR decomposition of a matrix or batch of matrices (`mode` "reduced" or "complete"). Computed in Rust: by the
     differentiable Householder QR when `A` requires grad (reduced, m >= n), otherwise by LAPACK-convention Householder
     reflections (any shape)."""
+    if mode == "r":
+        # only R, with an empty Q, as in the reference library
+        r = qr(A, "reduced").R
+        return QRResult(from_numpy(np.empty((0,), dtype=r.to_numpy().dtype)), r)
     if mode not in ("reduced", "complete", "economic"):
-        raise ValueError(f"unsupported qr mode {mode!r} (expected 'reduced', 'complete' or 'economic')")
+        raise ValueError(f"unsupported qr mode {mode!r} (expected 'reduced', 'complete', 'r' or 'economic')")
     A = _as_t(A)
+    if mode == "complete" and A.requires_grad and A.shape[-2] <= A.shape[-1]:
+        mode = "reduced"  # a wide matrix's complete and reduced factors coincide (Q is square): use the differentiable path
     if mode in ("reduced", "economic") and A.requires_grad and A.shape[-2] >= A.shape[-1]:
         q, r = A.qr()
+    elif mode in ("reduced", "economic") and A.requires_grad:
+        # wide (m < n): Householder on the first m columns gives Q; R = [U | Q^T A[:, m:]] (the same factors as
+        # LAPACK, now differentiable; this path used to be gradient-free)
+        m = int(A.shape[-2])
+        q, u = A.narrow(-1, 0, m).qr()
+        r = Tensor.cat([u, q.mT.matmul(A.narrow(-1, m, int(A.shape[-1]) - m))], dim=-1)
     else:
         from .oxideon import _qr
         q, r = _qr(A, mode == "complete")
+    if mode in ("reduced", "economic") and A.requires_grad:
+        # A = (Q D)(D R) for any diagonal D of +-1: align the differentiable factors with the LAPACK signs the
+        # gradient-free path (and the reference library) returns. A square input used to come back with the last
+        # column of Q and row of R negated whenever it required grad (the Householder path also reflects the last
+        # column, LAPACK does not).
+        from .oxideon import _qr
+        r_ref = _qr(A.detach(), False)[1].to_numpy()
+        k = min(int(A.shape[-2]), int(A.shape[-1]))
+        d_ref = np.sign(np.diagonal(r_ref, axis1=-2, axis2=-1)[..., :k])
+        d_now = np.sign(np.diagonal(r.detach().to_numpy(), axis1=-2, axis2=-1)[..., :k])
+        flip = np.where((d_ref != 0) & (d_now != 0) & (d_ref != d_now), -1.0, 1.0)
+        if np.any(flip < 0):
+            dt = str(q.dtype)
+            q = q * from_numpy(_contig(flip[..., None, :])).to_dtype(dt)
+            r = r * from_numpy(_contig(flip[..., :, None])).to_dtype(dt)
     if out is not None:
         out[0].zero_()
         out[0].add_(q)
@@ -389,9 +405,13 @@ def _complex_or_real(re: Tensor, im: Tensor) -> Tensor:
 def eig(A: Tensor, *, out: Optional[Tuple[Tensor, Tensor]] = None) -> EigResult:
     """Eigenvalues and right (unit-norm) eigenvectors of a general square matrix, computed in Rust; complex results
     come back complex, real ones real."""
-    wr, wi, vr, vi = _as_t(A).eig()
-    w = _complex_or_real(wr, wi)
-    v = _complex_or_real(vr, vi)
+    A = _as_t(A)
+    if A.requires_grad and not str(A.dtype).startswith("c"):
+        w, v = _eig_with_grad(A)
+    else:
+        wr, wi, vr, vi = A.eig()
+        w = _complex_or_real(wr, wi)
+        v = _complex_or_real(vr, vi)
     if out is not None:
         out[0].zero_()
         out[0].add_(w)
@@ -432,10 +452,82 @@ def eigh(A: Tensor, UPLO: str = "L", *, out: Optional[Tuple[Tensor, Tensor]] = N
     return EigResult(w, v)
 
 
+def _eig_with_grad(A: Tensor) -> Tuple[Tensor, Tensor]:
+    """`eig` of a real matrix with the reference library's gradient (first order). With `V^H gV` the projected
+    eigenvector gradient, `M = (V^H gV - V^H V diag(Re diag(V^H gV))) / (conj(L_j) - conj(L_i))` off the diagonal and
+    `gL` on it, `grad_A = Re(V^-H M V^H)`. Like the reference, it is defined for losses that do not depend on the
+    eigenvectors' arbitrary phases (e.g. `|v|`), and is unstable for repeated eigenvalues."""
+    from .primitives import Function, complex as _make_complex
+
+    class _EigFn(Function):
+        @staticmethod
+        def forward(ctx, a):
+            wr, wi, vr, vi = a.detach().eig()
+            ctx.v = vr.to_numpy().astype(np.float64) + 1j * vi.to_numpy().astype(np.float64)
+            ctx.l = wr.to_numpy().astype(np.float64) + 1j * wi.to_numpy().astype(np.float64)
+            ctx.dt = a.dtype
+            return wr, wi, vr, vi
+
+        @staticmethod
+        def backward(ctx, gwr, gwi, gvr, gvi):
+            v, lam = ctx.v, ctx.l
+            g_l = gwr.to_numpy().astype(np.float64) + 1j * gwi.to_numpy().astype(np.float64)
+            g_v = gvr.to_numpy().astype(np.float64) + 1j * gvi.to_numpy().astype(np.float64)
+            vh = np.conj(np.swapaxes(v, -1, -2))
+            vhgv = vh @ g_v
+            diag_re = np.real(np.diagonal(vhgv, axis1=-2, axis2=-1))
+            m = vhgv - vh @ (v * diag_re[..., None, :])
+            lc = np.conj(lam)
+            e = lc[..., None, :] - lc[..., :, None]
+            n = e.shape[-1]
+            idx = np.arange(n)
+            e[..., idx, idx] = 1.0
+            m = m / e
+            m[..., idx, idx] = g_l
+            grad = np.linalg.solve(vh, m @ vh)  # V^-H M V^H
+            return from_numpy(_contig(np.real(grad))).to_dtype(str(ctx.dt))
+
+    wr, wi, vr, vi = _EigFn.apply(A)
+    if not bool((wi.detach() != 0).any().item()):
+        return wr, vr
+    return _make_complex(wr, wi), _make_complex(vr, vi)
+
+
+def _eigvals_with_grad(A: Tensor) -> Tensor:
+    """Eigenvalues of a real matrix with the reference library's gradient `grad_A = Re(V diag(conj(g)) V^-1)^T` (for
+    eigenvalue gradient `g`; first order only): the (real, imaginary) parts go through one autograd node and are joined
+    by the differentiable `complex`."""
+    from .primitives import Function, complex as _make_complex
+
+    class _EigvalsFn(Function):
+        @staticmethod
+        def forward(ctx, a):
+            wr, wi, vr, vi = a.detach().eig()
+            ctx.v = vr.to_numpy().astype(np.float64) + 1j * vi.to_numpy().astype(np.float64)
+            ctx.dt = a.dtype
+            return wr, wi
+
+        @staticmethod
+        def backward(ctx, gr, gi):
+            v = ctx.v
+            c = gr.to_numpy().astype(np.float64) - 1j * gi.to_numpy().astype(np.float64)
+            m = (v * c[..., None, :]) @ np.linalg.inv(v)  # V diag(c) V^-1
+            return from_numpy(_contig(np.swapaxes(m.real, -1, -2))).to_dtype(str(ctx.dt))
+
+    wr, wi = _EigvalsFn.apply(A)
+    if not bool((wi.detach() != 0).any().item()):
+        return wr
+    return _make_complex(wr, wi)
+
+
 def eigvals(A: Tensor, *, out: Optional[Tensor] = None) -> Tensor:
     """Eigenvalues of a general square matrix, computed in Rust (complex when any is complex)."""
-    wr, wi = _as_t(A).eigvals()
-    res = _complex_or_real(wr, wi)
+    A = _as_t(A)
+    if A.requires_grad and not str(A.dtype).startswith("c"):
+        res = _eigvals_with_grad(A)
+    else:
+        wr, wi = A.eigvals()
+        res = _complex_or_real(wr, wi)
     if out is not None:
         out.zero_()
         out.add_(res)
@@ -462,6 +554,13 @@ def solve(A: Tensor, B: Tensor, *, left: bool = True, out: Optional[Tensor] = No
     """Solves a system of linear equations A X = B (or X A = B if left=False)."""
     if isinstance(A, Tensor) and isinstance(B, Tensor):
         vec = B.ndim == 1 or (B.ndim == A.ndim - 1 and list(B.shape) == list(A.shape[:-1]))
+        if not vec:
+            # batch dimensions broadcast, as in the reference library (one A for a batch of right-hand sides raised)
+            ab, bb = [int(d) for d in A.shape[:-2]], [int(d) for d in B.shape[:-2]]
+            if ab != bb:
+                batch = list(np.broadcast_shapes(tuple(ab), tuple(bb)))
+                A = A.expand(*batch, *[int(d) for d in A.shape[-2:]]).contiguous()
+                B = B.expand(*batch, *[int(d) for d in B.shape[-2:]]).contiguous()
         if left:
             if vec:
                 res = A.solve(B.unsqueeze(-1)).squeeze(-1)
@@ -765,11 +864,38 @@ def lu_factor(A: Tensor, pivot: bool = True) -> Tuple[Tensor, Tensor]:
     return lu, piv
 
 
+def _lu_solve_differentiable(LU: Tensor, pivots: Tensor, B: Tensor, left: bool) -> Tensor:
+    """`lu_solve` through two triangular solves on the packed factors, so gradients reach `LU` (and through
+    `lu_factor`, the matrix) and `B`; the native solve returned a tensor outside the graph."""
+    n = int(LU.shape[-1])
+    piv = np.asarray(pivots.to_numpy(), dtype=np.int64).reshape(-1, n)
+    perms = np.tile(np.arange(n), (piv.shape[0], 1))
+    for b in range(piv.shape[0]):  # LAPACK's 1-based row interchanges, applied in order
+        for i in range(n):
+            j = piv[b, i] - 1
+            perms[b, [i, j]] = perms[b, [j, i]]
+    eye = np.eye(n)
+    p = eye[perms].transpose(0, 2, 1)  # P with A = P L U (P^T A = A[perm])
+    P = from_numpy(_contig(p.reshape(tuple(int(d) for d in pivots.shape[:-1]) + (n, n)))).to(dtype=LU.dtype)
+    L = LU.tril(-1) + from_numpy(eye).to(dtype=LU.dtype)
+    U = LU.triu()
+    if left:  # A X = B:  X = U^-1 L^-1 P^T B
+        Y = solve_triangular(L, P.transpose(-2, -1) @ B, upper=False, unitriangular=True)
+        return solve_triangular(U, Y, upper=True)
+    # X A = B:  X = B U^-1 L^-1 P^T
+    Z = solve_triangular(U, B, upper=True, left=False)
+    return solve_triangular(L, Z, upper=False, left=False, unitriangular=True) @ P.transpose(-2, -1)
+
+
 def lu_solve(LU: Tensor, pivots: Tensor, B: Tensor, *, left: bool = True, out: Optional[Tensor] = None) -> Tensor:
     """Solves A X = B (or X A = B with left=False) from `lu_factor`'s result (1-based pivots).
     Computed in Rust (LAPACK getrs); batched factors are supported."""
     from .oxideon import _lu_solve
-    res = _lu_solve(_as_t(LU), _as_t(pivots), _as_t(B), left)
+    LU, pivots, B = _as_t(LU), _as_t(pivots), _as_t(B)
+    if LU.requires_grad or B.requires_grad:
+        res = _lu_solve_differentiable(LU, pivots, B, left)
+    else:
+        res = _lu_solve(LU, pivots, B, left)
     if out is not None:
         out.zero_()
         out.add_(res)
@@ -830,6 +956,13 @@ def solve_triangular(
 
 def vecdot(x: Tensor, y: Tensor, dim: int = -1, *, out: Optional[Tensor] = None) -> Tensor:
     """Computes the dot product of two batches of vectors along dim."""
+    if isinstance(x, Tensor) and isinstance(y, Tensor) and (str(x.dtype).startswith("c") or str(y.dtype).startswith("c")):
+        res = (x.conj() * y).sum(dim=dim)  # the first argument is conjugated
+        if out is not None:
+            out.zero_()
+            out.add_(res)
+            return out
+        return res
     if isinstance(x, Tensor) and isinstance(y, Tensor) and hasattr(x, "vecdot"):
         res = x.vecdot(y, dim=dim)
         if out is not None:
@@ -951,12 +1084,25 @@ def _raise_if(info: Tensor, check: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
+def _ex_wants_grad(info: Any, *inputs: Any) -> bool:
+    """Whether an `*_ex` result must be recomputed with the differentiable routine: an input requires grad under grad mode
+    and every matrix of the batch succeeded (a failed one keeps the info-reporting result, which has no gradient)."""
+    from .primitives import is_grad_enabled
+
+    if not is_grad_enabled() or not any(getattr(t, "requires_grad", False) for t in inputs):
+        return False
+    return not bool(np.any(np.asarray(info.to_numpy() if hasattr(info, "to_numpy") else info)))
+
+
 def cholesky_ex(A: Any, *, upper: bool = False, check_errors: bool = False) -> CholeskyExResult:
     """Cholesky factorization that reports failure in `info` (0, or the order of the first leading minor that is not
     positive definite) instead of raising, unless `check_errors=True`. Computed in Rust (LAPACK potrf)."""
     from .oxideon import _cholesky_ex
-    L, info = _cholesky_ex(_as_t(A), upper)
+    A = _as_t(A)
+    L, info = _cholesky_ex(A, upper)
     _raise_if(info, check_errors, "linalg.cholesky_ex: the input is not positive-definite")
+    if _ex_wants_grad(info, A):
+        L = cholesky(A, upper=upper)  # the info-reporting kernel records no gradient
     return CholeskyExResult(L, info)
 
 
@@ -964,17 +1110,23 @@ def inv_ex(A: Any, *, check_errors: bool = False) -> InvExResult:
     """Matrix inverse that reports a singular matrix in `info` (1 + the index of the zero pivot) instead of raising.
     Computed in Rust (LU)."""
     from .oxideon import _inv_ex
-    inv, info = _inv_ex(_as_t(A))
+    A = _as_t(A)
+    inv_A, info = _inv_ex(A)
     _raise_if(info, check_errors, "linalg.inv_ex: the matrix is singular")
-    return InvExResult(inv, info)
+    if _ex_wants_grad(info, A):
+        inv_A = inv(A)  # the info-reporting kernel records no gradient
+    return InvExResult(inv_A, info)
 
 
 def solve_ex(A: Any, B: Any, *, left: bool = True, check_errors: bool = False) -> SolveExResult:
     """Solves A X = B (or X A = B with left=False), reporting a singular A in `info` instead of raising (its solution
     is then NaN). Computed in Rust (LU)."""
     from .oxideon import _solve_ex
-    x, info = _solve_ex(_as_t(A), _as_t(B), left)
+    A, B = _as_t(A), _as_t(B)
+    x, info = _solve_ex(A, B, left)
     _raise_if(info, check_errors, "linalg.solve_ex: the matrix A is singular")
+    if _ex_wants_grad(info, A, B):
+        x = solve(A, B, left=left)  # the info-reporting kernel records no gradient
     return SolveExResult(x, info)
 
 

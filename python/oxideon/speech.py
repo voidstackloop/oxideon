@@ -177,9 +177,15 @@ class SpeakerDiarizer:
         return segments
 
 
+def _hann(n_fft: int) -> _Tensor:
+    """The symmetric Hann analysis / synthesis window these routines have always used (`stft` / `istft` default to a
+    rectangular window, as the reference library does)."""
+    return _from_numpy(np.hanning(n_fft).astype(np.float32))
+
+
 def _tf_magnitude(noisy: np.ndarray, n_fft: int, hop: int) -> Tuple[np.ndarray, np.ndarray, int]:
     # Centered so overlap-add has full window coverage (avoids edge blowup).
-    spec = _stft(_from_numpy(np.ascontiguousarray(noisy.astype(np.float32))), n_fft, hop_length=hop, center=True).to_numpy()
+    spec = _stft(_from_numpy(np.ascontiguousarray(noisy.astype(np.float32))), n_fft, hop_length=hop, window=_hann(n_fft), center=True).to_numpy()
     mag = np.sqrt(spec[..., 0] ** 2 + spec[..., 1] ** 2)
     phase = np.arctan2(spec[..., 1], spec[..., 0])
     return mag, phase, spec.shape[1]
@@ -187,7 +193,7 @@ def _tf_magnitude(noisy: np.ndarray, n_fft: int, hop: int) -> Tuple[np.ndarray, 
 
 def _tf_synth(mag: np.ndarray, phase: np.ndarray, n_fft: int, hop: int, length: int) -> _Tensor:
     real_imag = np.stack([mag * np.cos(phase), mag * np.sin(phase)], axis=-1).astype(np.float32)
-    return _istft(_from_numpy(np.ascontiguousarray(real_imag)), n_fft, hop_length=hop, center=True, length=length)
+    return _istft(_from_numpy(np.ascontiguousarray(real_imag)), n_fft, hop_length=hop, window=_hann(n_fft), center=True, length=length)
 
 
 def spectral_subtraction(
@@ -327,7 +333,7 @@ def compute_mel_spectrogram(
     """Computes Mel-scale power/magnitude spectrogram from 1D audio waveform."""
     t = waveform if isinstance(waveform, _Tensor) else _from_numpy(np.asarray(waveform, dtype=np.float32))
     hop = n_fft // 4 if hop_length is None else hop_length
-    spec = _stft(t, n_fft, hop_length=hop, center=True)
+    spec = _stft(t, n_fft, hop_length=hop, window=_hann(n_fft), center=True)
     spec_arr = spec.to_numpy()
     mag = np.sqrt(spec_arr[..., 0] ** 2 + spec_arr[..., 1] ** 2)
     fb = mel_filterbank(sr, n_fft, n_mels=n_mels).to_numpy()

@@ -24,6 +24,15 @@ fn fast_conv_paths_match_the_generic_path() {
         (3, 8, 8, 8, 8, 3, 1, 2, 1, false),     // winograd, padding > 1, no bias
         (2, 4, 16, 16, 8, 3, 1, 1, 1, true),    // avx direct (c_in < 8)
         (2, 3, 17, 19, 6, 5, 1, 2, 1, true),    // avx direct, k=5, c_out % 4 != 0
+        // the 4-channel direct kernel: masked 16-column border chunks, 24- and 16-column inner chunks, partial last stores
+        (2, 3, 17, 19, 8, 5, 1, 2, 1, true),    // k=5, borders only
+        (1, 5, 9, 41, 4, 3, 1, 1, 1, true),     // 3x3 with c_in < 8, wide: inner 24-column chunks
+        (1, 2, 7, 45, 4, 5, 1, 2, 1, false),    // k=5, wide: masked, 24 inside, masked with 5 columns stored
+        (1, 4, 6, 20, 4, 3, 1, 3, 1, true),     // padding wider than half the kernel: whole rows and columns outside
+        (1, 3, 12, 30, 8, 5, 1, 0, 1, true),    // no padding: a 24-column chunk from column 0
+        (1, 2, 10, 40, 4, 7, 1, 3, 1, true),    // k=7
+        (2, 5, 9, 13, 8, 1, 1, 0, 1, true),     // 1x1
+        (1, 2, 3, 12, 4, 5, 1, 2, 1, true),     // kernel taller than the input
         (2, 8, 10, 13, 9, 3, 1, 1, 1, true),    // winograd, odd output width
         (1, 8, 7, 7, 8, 3, 1, 1, 1, true),      // winograd, odd output height and width
         (1, 8, 6, 6, 8, 3, 1, 3, 1, false),    // winograd, padding wider than a tile

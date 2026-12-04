@@ -12,6 +12,7 @@ from typing import Tuple, List, Optional, Any
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
+from .tensor_utils import _coerce_same_dtype
 from .nn import Module, Linear, Sequential, Parameter
 
 
@@ -82,11 +83,10 @@ def tucker_reconstruct(core: Any, factors: List[Any]) -> _Tensor:
         isinstance(f, _Tensor) and f.requires_grad for f in factors
     )
     if has_grad:
-        rec_t = core if isinstance(core, _Tensor) else _from_numpy(np.ascontiguousarray(core, dtype=np.float32))
+        rec_t, *t_factors = _coerce_same_dtype(core, *factors)
         if len(factors) != rec_t.ndim:
             raise ValueError(f"factors length {len(factors)} must match core ndim {rec_t.ndim}")
-        for f in factors:
-            u_t = f if isinstance(f, _Tensor) else _from_numpy(np.ascontiguousarray(f, dtype=np.float32))
+        for u_t in t_factors:
             shape = list(rec_t.shape)
             r0 = shape[0]
             rest = shape[1:]

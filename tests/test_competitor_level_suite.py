@@ -275,7 +275,10 @@ def test_model_pickling_and_checkpoint_fidelity():
         tmp_pt = f.name
     try:
         ox.save(model, tmp_pt)
-        loaded_model = ox.load(tmp_pt)
+        # a whole pickled model is code, not weights: loading it needs an explicit opt-in (as in the reference library)
+        with pytest.raises(ValueError, match="weights_only"):
+            ox.load(tmp_pt)
+        loaded_model = ox.load(tmp_pt, weights_only=False)
         y_loaded = loaded_model(x)
         assert np.allclose(y_orig.to_numpy(), y_loaded.to_numpy(), atol=1e-7)
     finally:

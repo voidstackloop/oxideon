@@ -28,6 +28,12 @@ def _logsigmoid(z: _Tensor) -> _Tensor:
     return (z * -1.0).softplus() * -1.0
 
 
+def _as_like(a: Any, ref: _Tensor) -> _Tensor:
+    """numpy constant as a Tensor in `ref`'s dtype (float32 constants broke float64 log-probs with "dtype mismatch")."""
+    dt = np.float64 if str(ref.dtype) == "f64" else np.float32
+    return _from_numpy(np.ascontiguousarray(np.asarray(a, dtype=dt)))
+
+
 class DPOLoss(Module):
     """Direct Preference Optimization (DPO) objective with full Tensor autograd and label smoothing."""
 
@@ -82,11 +88,11 @@ class SimPOLoss(Module):
         l = rejected_logps
 
         if chosen_lens is not None:
-            w_len = np.maximum(np.asarray(chosen_lens, dtype=np.float32), 1.0)
-            w = w * _from_numpy(np.ascontiguousarray((1.0 / w_len).astype(np.float32)))
+            w_len = np.maximum(np.asarray(chosen_lens, dtype=np.float64), 1.0)
+            w = w * _as_like((1.0 / w_len), chosen_logps)
         if rejected_lens is not None:
-            l_len = np.maximum(np.asarray(rejected_lens, dtype=np.float32), 1.0)
-            l = l * _from_numpy(np.ascontiguousarray((1.0 / l_len).astype(np.float32)))
+            l_len = np.maximum(np.asarray(rejected_lens, dtype=np.float64), 1.0)
+            l = l * _as_like((1.0 / l_len), rejected_logps)
 
         logits = (w - l) * self.beta - self.gamma
         losses = _logsigmoid(logits) * (-1.0)
@@ -243,7 +249,7 @@ class RLOOLoss(Module):
         if self.normalize_advantages:
             std = adv.std()
             adv = (adv - adv.mean()) / (std if std > 1e-8 else 1.0)
-        adv_t = _from_numpy(np.ascontiguousarray(adv.astype(np.float32)))
+        adv_t = _as_like(adv, policy_logps)
         loss_t = (policy_logps * adv_t).mean() * (-1.0)
         loss = float(loss_t.to_numpy().item())
         metrics = {
@@ -267,7 +273,7 @@ class ReMaxLoss(Module):
         rew = _as_vector(rewards, "rewards", logp.shape[0])
         greedy = _as_vector(greedy_rewards, "greedy_rewards", logp.shape[0])
         adv = rew - greedy
-        adv_t = _from_numpy(np.ascontiguousarray(adv.reshape(policy_logps.shape).astype(np.float32)))
+        adv_t = _as_like(adv.reshape(policy_logps.shape), policy_logps)
         loss_t = (policy_logps * adv_t).mean() * (-1.0)
         loss = float(loss_t.to_numpy().item())
         metrics = {
@@ -288,7 +294,7 @@ class DrGRPOLoss(Module):
         logp = _as_matrix(policy_logps, "policy_logps")
         rew = _as_rewards(rewards, logp.shape)
         adv = rew - rew.mean(axis=1, keepdims=True)
-        adv_t = _from_numpy(np.ascontiguousarray(adv.astype(np.float32)))
+        adv_t = _as_like(adv, policy_logps)
         loss_t = (policy_logps * adv_t).mean() * (-1.0)
         loss = float(loss_t.to_numpy().item())
         metrics = {
@@ -367,9 +373,9 @@ class DAPOLoss(Module):
 
         ratio_t = (policy_logps - old_logps.detach()).clamp(-30.0, 30.0).exp()
         clipped_t = ratio_t.clamp(1.0 - self.clip_low, 1.0 + self.clip_high)
-        adv_t = _from_numpy(np.ascontiguousarray(adv.astype(np.float32)))
-        win_t = _from_numpy(np.ascontiguousarray(unclipped_wins))
-        live_t = _from_numpy(np.ascontiguousarray(live_mask))
+        adv_t = _as_like(adv, policy_logps)
+        win_t = _as_like(unclipped_wins, policy_logps)
+        live_t = _as_like(live_mask, policy_logps)
         terms_t = (ratio_t * adv_t * win_t + clipped_t * adv_t * (1.0 - win_t)) * live_t
         loss_t = terms_t.sum() * (-1.0 / float(n_live)) if n_live else policy_logps.sum() * 0.0
         loss = float(loss_t.to_numpy().item())
@@ -423,13 +429,13 @@ class PPOClipLoss(Module):
         old_flat = old_logps.detach().reshape([n])
         ratio_t = (pi_flat - old_flat).clamp(-30.0, 30.0).exp()
         clipped_t = ratio_t.clamp(1.0 - self.clip, 1.0 + self.clip_high)
-        adv_t = _from_numpy(np.ascontiguousarray(adv.astype(np.float32)))
-        win_t = _from_numpy(np.ascontiguousarray(unclipped_wins))
+        adv_t = _as_like(adv, policy_logps)
+        win_t = _as_like(unclipped_wins, policy_logps)
         surr_t = ratio_t * adv_t * win_t + clipped_t * adv_t * (1.0 - win_t)
         policy_loss_t = surr_t.mean() * (-1.0)
 
-        ret_t = _from_numpy(np.ascontiguousarray(ret.astype(np.float32)))
-        val_t = values.reshape([n]) if isinstance(values, _Tensor) else _from_numpy(np.ascontiguousarray(val.astype(np.float32)))
+        ret_t = _as_like(ret, policy_logps)
+        val_t = values.reshape([n]).to(policy_logps.dtype) if isinstance(values, _Tensor) else _as_like(val, policy_logps)
         diff_v = ret_t - val_t
         value_loss_t = (diff_v * diff_v).mean()
         total_t = policy_loss_t + value_loss_t * self.vf_coef
@@ -521,8 +527,8 @@ class PRMLoss(Module):
         if not keep.any():
             raise ValueError("mask leaves no supervised steps")
 
-        lab_t = _from_numpy(np.ascontiguousarray(lab.astype(np.float32)))
-        keep_t = _from_numpy(np.ascontiguousarray(keep.astype(np.float32)))
+        lab_t = _as_like(lab, scores)
+        keep_t = _as_like(keep, scores)
         # BCE with logits, softplus(x) - y x: exact for saturated scores (sigmoid + eps had zero gradient there)
         bce_t = scores.softplus() - scores * lab_t
         n_valid = float(np.sum(keep))

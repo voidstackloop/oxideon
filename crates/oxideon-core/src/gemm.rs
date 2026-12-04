@@ -728,9 +728,13 @@ fn gemm_fast<T: Copy + 'static>(
     true
 }
 
+/// Whether `gemm_f32_strided` transposes a column-major left operand before the kernel (kept, off: the kernel's strided
+/// packing was as fast or faster at every measured size).
+const PRETRANSPOSE_COL_MAJOR_LHS: bool = false;
+
 /// `dst[i * k + j] = a[off + i + j * cs]`: copies a column-major `m x k` operand into row-major order, in 32-row bands (in
 /// parallel when there is enough work) so both the reads and the writes stay inside cache lines.
-fn transpose_pack_lhs(a: &[f32], off: usize, cs: usize, m: usize, k: usize, dst: &mut [f32]) {
+pub(crate) fn transpose_pack_lhs(a: &[f32], off: usize, cs: usize, m: usize, k: usize, dst: &mut [f32]) {
     const BAND: usize = 32;
     let band = |bi: usize, rows: &mut [f32]| {
         let i0 = bi * BAND;
@@ -793,16 +797,21 @@ pub fn gemm_f32_strided(
     }
 
     // Small matrix fast-path: avoid packing overhead when total work is tiny.
-    if m * k * n <= SMALL {
+    // Small products: the scalar loop below only without the `fast-gemm` kernels, which were 2-15x faster at every small
+    // size measured (16^3: 0.3 vs 0.6 us; the attention product q @ k^T, 64x32x64 with a column-major right operand: 2.5 vs
+    // 37 us, which made the score matmuls of a 4-head layer cost more than its projections)
+    if !cfg!(feature = "fast-gemm") && m * k * n <= SMALL {
         c.fill(0.0);
         gemm_f32_small(a, off_a, rs_a, cs_a, b, off_b, rs_b, cs_b, c, m, k, n);
         return;
     }
 
-    // A column-major left operand (a transposed view, as in `x^T @ grad` of every linear layer's backward pass) makes the
-    // packing inside the kernel read with a large stride; one blocked transpose up front is cheaper than that for big products
+    // A column-major left operand (a transposed view, as in `x^T @ grad` of every linear layer's backward pass) can be
+    // transposed up front so the kernel packs a row-major one. Off: measured against the kernel's own strided packing it never
+    // won (128x512x128: 103 us with it, 49 us without; 256x8192x256: 2.68 ms vs 1.90; 2048x1024x2048: 13.7 ms vs 12.0;
+    // 1024^3 a tie), see PRETRANSPOSE_COL_MAJOR_LHS.
     #[cfg(feature = "fast-gemm")]
-    if rs_a == 1 && cs_a >= m as isize && m >= 64 && k >= 64 && m.saturating_mul(k).saturating_mul(n) >= (1 << 23) {
+    if PRETRANSPOSE_COL_MAJOR_LHS && rs_a == 1 && cs_a >= m as isize && m >= 64 && k >= 64 && m.saturating_mul(k).saturating_mul(n) >= (1 << 23) {
         let mut packed = crate::pool::take::<f32>(m * k).unwrap_or_else(|| vec![0.0; m * k]);
         transpose_pack_lhs(a, off_a, cs_a as usize, m, k, &mut packed);
         let done = gemm_fast::<f32>(&packed, 0, k as isize, 1, b, off_b, rs_b, cs_b, c, m, k, n, 0.0, 1.0);
@@ -858,7 +867,10 @@ pub fn gemm_f32_strided_seq(
         c.fill(0.0);
         return;
     }
-    if m * k * n <= SMALL {
+    // Small products: the scalar loop below only without the `fast-gemm` kernels, which were 2-15x faster at every small
+    // size measured (16^3: 0.3 vs 0.6 us; the attention product q @ k^T, 64x32x64 with a column-major right operand: 2.5 vs
+    // 37 us, which made the score matmuls of a 4-head layer cost more than its projections)
+    if !cfg!(feature = "fast-gemm") && m * k * n <= SMALL {
         c.fill(0.0);
         gemm_f32_small(a, off_a, rs_a, cs_a, b, off_b, rs_b, cs_b, c, m, k, n);
         return;

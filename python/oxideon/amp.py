@@ -10,31 +10,81 @@ from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
 
 class _AmpState:
     enabled: bool = False
-    dtype: str = "f16"
+    dtype: Any = "f16"
+    target: str = "f16"  # the tensor dtype name `dtype` resolves to
 
 
 _amp_state = _AmpState()
 
+# the dtypes autocast lowers (float64 is left alone, as in the reference library)
+_LOWERABLE = frozenset(("f32", "f16", "bf16"))
+
+
+def _dtype_name(dtype: Any) -> str:
+    """The tensor dtype name `dtype` resolves to ('bfloat16', ox.bfloat16 -> 'bf16'); raises for an unknown dtype."""
+    return str(_from_numpy(np.zeros(1, dtype=np.float32)).to_dtype(dtype).dtype)
+
+
+def _lower(t: Any) -> Any:
+    """`t` cast to the autocast dtype when autocast is on and `t` is a float32 / half tensor (differentiable: the
+    gradient flows back to the original dtype)."""
+    if (_amp_state.enabled and isinstance(t, _Tensor) and str(t.dtype) in _LOWERABLE
+            and str(t.dtype) != _amp_state.target):
+        return t.to_dtype(_amp_state.target)
+    return t
+
+
+def _upcast(t: Any) -> Any:
+    return t.to_dtype("f32") if isinstance(t, _Tensor) and str(t.dtype) in ("f16", "bf16") else t
+
+
+def _float32_under_autocast(fn: Any) -> Any:
+    """`fn` with its half-precision tensor arguments promoted to float32 while autocast is on (softmax, losses and
+    norms run in float32 there, as in the reference library, so a half-precision forward still yields a float32
+    loss)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        if _amp_state.enabled:
+            args = tuple(_upcast(a) for a in args)
+            kwargs = {k: _upcast(v) for k, v in kwargs.items()}
+        return fn(*args, **kwargs)
+    return wrapper
+
 
 @contextlib.contextmanager
-def autocast(enabled: bool = True, dtype: str = "f16"):
-    """Context manager for automatic mixed precision execution."""
-    prev_enabled = _amp_state.enabled
-    prev_dtype = _amp_state.dtype
-    _amp_state.enabled = enabled
+def autocast(device_type: Any = None, dtype: Any = None, enabled: Any = True, cache_enabled: Optional[bool] = None):
+    """Mixed precision region: matrix products, linear layers and convolutions run in `dtype` (float16 by default,
+    bfloat16 when the device is 'cpu' and no dtype is given), on float32 / half inputs; other ops and float64 data are
+    unchanged. Usable as a decorator.
+
+    The reference library's order, `autocast(device_type, dtype=None, enabled=True, cache_enabled=None)`: with
+    `enabled` first, `autocast("cuda", enabled=False)` failed ("multiple values for argument 'enabled'"). A boolean in
+    the first place is still read as `enabled`, as in the older `cuda.amp.autocast(enabled, dtype, cache_enabled)`."""
+    if isinstance(device_type, (bool, np.bool_)) or (device_type is not None and not isinstance(device_type, str)):
+        enabled = bool(device_type) and bool(enabled)
+        device_type = None
+    if dtype is None:
+        dtype = "bf16" if device_type == "cpu" else "f16"
+    target = _dtype_name(dtype)
+    if target not in ("f16", "bf16"):
+        raise ValueError(f"autocast: dtype must be float16 or bfloat16, got {dtype!r}")
+    prev = (_amp_state.enabled, _amp_state.dtype, _amp_state.target)
+    _amp_state.enabled = bool(enabled)
     _amp_state.dtype = dtype
+    _amp_state.target = target
     try:
         yield
     finally:
-        _amp_state.enabled = prev_enabled
-        _amp_state.dtype = prev_dtype
+        _amp_state.enabled, _amp_state.dtype, _amp_state.target = prev
 
 
-def is_autocast_enabled() -> bool:
+def is_autocast_enabled(device_type: Optional[str] = None) -> bool:
     return _amp_state.enabled
 
 
-def get_autocast_dtype() -> str:
+def get_autocast_dtype(device_type: Optional[str] = None) -> Any:
     return _amp_state.dtype
 
 
@@ -94,6 +144,8 @@ class GradScaler:
         found = False
         inv_scale = 1.0 / self.scale_factor
 
+        if self._unscale_cuda(optimizer, inv_scale):
+            return
         for p in self._iter_optimizer_params(optimizer):
             g = p.grad() if hasattr(p, "grad") and callable(p.grad) else getattr(p, "grad", None)
             if g is not None:
@@ -116,6 +168,37 @@ class GradScaler:
         self._found_inf_per_opt[id(optimizer)] = found
         self._found_inf = any(self._found_inf_per_opt.values())
         self._unscaled_optimizers.add(id(optimizer))
+
+    def _unscale_cuda(self, optimizer: Any, inv_scale: float) -> bool:
+        """`unscale_` for gradients that are all contiguous CUDA float tensors: one multi-tensor max-|g| launch (NaN-
+        propagating) finds Inf/NaN and one launch unscales, instead of copying every gradient to the host to test it
+        (a scaled CUDA step over 96 small layers took 6x the CPU). False when it does not apply (the general path runs)."""
+        from .utils import _cuda_fused_norm, _cuda_groups, _cuda_scale_all
+        pairs = []
+        for p in self._iter_optimizer_params(optimizer):
+            g = p.grad() if hasattr(p, "grad") and callable(p.grad) else getattr(p, "grad", None)
+            if g is None:
+                continue
+            if not isinstance(g, _Tensor):
+                return False
+            pairs.append((p, g))
+        grads = [g for _, g in pairs]
+        if not grads or not _cuda_groups(grads):
+            return False
+        peak = _cuda_fused_norm(grads, float("inf"))
+        scaled = _cuda_scale_all(grads, inv_scale) if peak is not None else None
+        if scaled is None:
+            return False
+        for (p, _), unscaled in zip(pairs, scaled):
+            try:
+                p.grad = unscaled
+            except AttributeError:
+                if hasattr(p, "set_grad"):
+                    p.set_grad(unscaled)
+        self._found_inf_per_opt[id(optimizer)] = not np.isfinite(peak)
+        self._found_inf = any(self._found_inf_per_opt.values())
+        self._unscaled_optimizers.add(id(optimizer))
+        return True
 
     def step(self, optimizer: Any) -> bool:
         """Unscales gradients and steps the optimizer if no infinite or NaN values are found."""

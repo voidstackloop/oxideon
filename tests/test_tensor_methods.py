@@ -226,7 +226,9 @@ def test_inplace_refuses_tensors_that_require_grad_unless_no_grad():
     close(w.detach(), np.maximum(X, 0))
 
 
-def test_inplace_refuses_non_contiguous_views():
+def test_inplace_on_non_contiguous_views_writes_the_base():
+    # in-place updates through a transposed view used to be refused (the write did not reach the base); they now
+    # write through the view's layout, as in the reference library
     x = T(X.copy())
-    with pytest.raises(RuntimeError):
-        x.t().exp_()
+    x.t().exp_()
+    np.testing.assert_allclose(x.to_numpy(), np.exp(X), rtol=1e-6)

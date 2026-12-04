@@ -179,6 +179,65 @@ impl CudaStorage {
         Ok(Some(out))
     }
 
+    /// A float function the CPU evaluates in f64 (`tan`, `log1p`, `lgamma`, `erfinv`, the Bessel functions, ...), computed
+    /// in double on the device and rounded to this dtype. `None` for other names, non-float dtypes or without NVRTC.
+    pub fn unary_f64_gpu(&self, layout: &Layout, name: &str) -> Result<Option<Self>> {
+        let code = match name {
+            "tan" => 0,
+            "asin" => 1,
+            "acos" => 2,
+            "atan" => 3,
+            "sinh" => 4,
+            "cosh" => 5,
+            "asinh" => 6,
+            "acosh" => 7,
+            "atanh" => 8,
+            "expm1" => 9,
+            "log1p" => 10,
+            "log2" => 11,
+            "log10" => 12,
+            "exp2" => 13,
+            "trunc" => 14,
+            "erfc" => 15,
+            "erfinv" => 16,
+            "lgamma" => 17,
+            // i0 / i1 stay on the host: it computes i0e(x) * exp(|x|) like the reference (NaN at +-inf, overflow
+            // from |x| ~ 713), and the CUDA library functions give different values there
+            "bessel_j0" => 20,
+            "bessel_j1" => 21,
+            "bessel_y0" => 22,
+            "bessel_y1" => 23,
+            "ndtri" => 24,
+            _ => return Ok(None),
+        };
+        if !matches!(self.dtype, DType::F32 | DType::F64 | DType::F16 | DType::BF16) || !self.rt_ready() {
+            return Ok(None);
+        }
+        // the CUDA Bessel functions are accurate to ~1e-12 absolute for large arguments (libm to the last bits): fine
+        // once rounded to f32 / f16, so only f64 keeps the host path
+        if self.dtype == DType::F64 && name.starts_with("bessel_") {
+            return Ok(None);
+        }
+        let Some((sd, n)) = strided(layout.shape(), &[layout.strides()]) else { return Ok(None) };
+        let out = Self::alloc(self.device_index, self.dtype, n as usize)?;
+        let f = cuda_rt::func(self.device_index, "elementwise.cu", dtype_code(self.dtype).unwrap(), "unary_f64")?;
+        Args::new().ptr(self.base(layout)).ptr(out.buf.device_ptr()).u64(n).i32(code).strided(&sd).launch_1d(&f, n)?;
+        Ok(Some(out))
+    }
+
+    /// `atan2(self, x)` over two same-dtype float operands of one (broadcast) shape, in double. `None` when it does not
+    /// apply.
+    pub fn atan2_gpu(&self, y_layout: &Layout, x: &Self, x_layout: &Layout) -> Result<Option<Self>> {
+        if !matches!(self.dtype, DType::F32 | DType::F64 | DType::F16 | DType::BF16) || x.dtype != self.dtype || !self.rt_ready() || y_layout.shape() != x_layout.shape() {
+            return Ok(None);
+        }
+        let Some((sd, n)) = strided(y_layout.shape(), &[y_layout.strides(), x_layout.strides()]) else { return Ok(None) };
+        let out = Self::alloc(self.device_index, self.dtype, n as usize)?;
+        let f = cuda_rt::func(self.device_index, "elementwise.cu", dtype_code(self.dtype).unwrap(), "atan2_f64")?;
+        Args::new().ptr(self.base(y_layout)).ptr(x.base(x_layout)).ptr(out.buf.device_ptr()).u64(n).strided(&sd).launch_1d(&f, n)?;
+        Ok(Some(out))
+    }
+
     /// Binary operation on two same-dtype tensors of one (already broadcast) shape.
     pub fn binary_gpu(&self, lhs_l: &Layout, rhs: &Self, rhs_l: &Layout, op: BinaryOp) -> Result<Option<Self>> {
         let Some(dt) = dtype_code(self.dtype) else { return Ok(None) };
@@ -255,6 +314,51 @@ impl CudaStorage {
         let out = Self::alloc(a.device_index, a.dtype, n as usize)?;
         let f = cuda_rt::func(a.device_index, "elementwise.cu", dt, "where_sel")?;
         Args::new().ptr(cond.base(cond_l)).ptr(a.base(a_l)).ptr(b.base(b_l)).ptr(out.buf.device_ptr()).u64(n).strided(&sd).launch_1d(&f, n)?;
+        Ok(Some(out))
+    }
+
+    /// Variance of this float tensor along `ax` in double, divided by `denom` (see `var_rows` / `var_cols` in `reduce.cu`);
+    /// the result has the axis removed. `None` when it does not apply.
+    pub fn var_gpu(&self, layout: &Layout, ax: usize, denom: f64) -> Result<Option<Self>> {
+        if !self.float_module_ready() {
+            return Ok(None);
+        }
+        let shape = layout.shape();
+        let (outer, n, inner): (u64, u64, u64) = (shape[..ax].iter().map(|&d| d as u64).product(), shape[ax] as u64, shape[ax + 1..].iter().map(|&d| d as u64).product());
+        if n == 0 || outer * inner == 0 || outer * inner > 0x7fff_ffff {
+            return Ok(None);
+        }
+        let Some((src, ptr)) = self.contiguous_ptr(layout)? else { return Ok(None) };
+        let out = Self::alloc(self.device_index, self.dtype, (outer * inner) as usize)?;
+        let dt = dtype_code(self.dtype).unwrap();
+        if inner == 1 {
+            let f = cuda_rt::func(self.device_index, "reduce.cu", dt, "var_rows")?;
+            // a row that fits in shared memory is read from memory once (the second pass reads the copy)
+            let row_bytes = n * self.dtype.size_in_bytes() as u64;
+            let cached = row_bytes <= 32 * 1024;
+            Args::new().ptr(ptr).ptr(out.buf.device_ptr()).u64(n).f64(denom).i32(cached as i32).launch(&f, [outer as u32, 1, 1], [256, 1, 1], if cached { row_bytes as u32 } else { 0 })?;
+        } else {
+            let f = cuda_rt::func(self.device_index, "reduce.cu", dt, "var_cols")?;
+            Args::new().ptr(ptr).ptr(out.buf.device_ptr()).u64(outer).u64(n).u64(inner).f64(denom).launch_1d(&f, outer * inner)?;
+        }
+        drop(src);
+        Ok(Some(out))
+    }
+
+    /// `tril` / `triu` of every `r x c` matrix (`tri_apply` in `elementwise.cu`). `None` when it does not apply.
+    pub fn tri_gpu(&self, layout: &Layout, r: usize, c: usize, diagonal: isize, lower: bool) -> Result<Option<Self>> {
+        let Some(dt) = dtype_code(self.dtype) else { return Ok(None) };
+        if !self.rt_ready() || r == 0 || c == 0 {
+            return Ok(None);
+        }
+        let Some((src, ptr)) = self.contiguous_ptr(layout)? else { return Ok(None) };
+        let n = layout.numel() as u64;
+        let out = Self::alloc(self.device_index, self.dtype, n as usize)?;
+        if n > 0 {
+            let f = cuda_rt::func(self.device_index, "elementwise.cu", dt, "tri_apply")?;
+            Args::new().ptr(ptr).ptr(out.buf.device_ptr()).u64(n).u64(r as u64).u64(c as u64).i64(diagonal as i64).i32(lower as i32).launch_1d(&f, n)?;
+        }
+        drop(src);
         Ok(Some(out))
     }
 
@@ -445,7 +549,9 @@ impl CudaStorage {
         }
 
         if inner == 1 {
-            let bs = red.clamp(1, 1024).next_power_of_two().clamp(32, 1024) as u32;
+            // about 8 elements per thread before the shared-memory tree, at most 256 threads: a 1024-thread block per
+            // 2048-wide row spent its time in ten synchronised tree steps (sum(dim=1) at 3.5x a full sum of the same data)
+            let bs = red.div_ceil(8).next_power_of_two().clamp(32, 256) as u32;
             let splits: u64 = if outer < 64 && red > 8192 { 128u64.div_ceil(outer).min(red.div_ceil(4096)).clamp(1, 256) } else { 1 };
             let f = cuda_rt::func(dev, "reduce.cu", dt, "reduce_rows")?;
             if splits == 1 {
@@ -563,7 +669,10 @@ impl CudaStorage {
                 return Ok(Some((out, out_shape)));
             }
         }
-        let large = m >= 64 && n >= 64;
+        // the 128 x 128 tile only when it still fills the GPU: picked for any m, n >= 64, a 256^3 product ran as 4 blocks
+        // on 24 SMs (58 us) and 64 x 512 x 64 as one block walking all of K (110 us, as long as a 512^3 product)
+        let sms = cuda_driver::cuda_device_info(self.device_index).map_or(16, |i| i.multi_processor_count.max(1) as usize);
+        let large = m >= 64 && n >= 64 && m.div_ceil(128) * n.div_ceil(128) * nbatch >= sms.div_ceil(2);
         // tensor cores (sm_80+): always for f16 / bf16, for f32 only as TF32 when enabled (it lowers the precision)
         let tensor_cores = cuda_driver::cuda_device_info(self.device_index).is_ok_and(|i| i.major >= 8)
             && m >= 32
@@ -688,6 +797,160 @@ impl CudaStorage {
         drop(src);
         Ok(Some((y, xhat, rstd)))
     }
+
+    /// Window means (average pooling, see `window_mean` in `nn.cu`): `starts` / `flat` list each output's plane offsets,
+    /// `inv` its reciprocal divisor. With `backward`, `self` is the output gradient (`planes x n_out`) and `starts` /
+    /// `flat` are the reverse index (per plane element, the outputs whose windows contain it); the result is
+    /// `planes x plane_len`. `None` for non-float dtypes or without NVRTC.
+    /// `grid_sample` (bilinear, zeros padding) of this `[n, c, h, w]` input at `grid` (`[n, ho, wo, 2]`, same dtype);
+    /// `dims` is `[n, c, h, w, ho, wo]`. `None` when it does not apply.
+    /// `modes = Some((mode, padding))` selects the general kernels (`grid_sample2_*`, the tensor-op path's semantics).
+    pub fn grid_sample_gpu(&self, layout: &Layout, grid: &Self, grid_layout: &Layout, dims: [usize; 6], align: bool, modes: Option<(i32, i32)>) -> Result<Option<Self>> {
+        if !self.float_module_ready() || grid.dtype != self.dtype {
+            return Ok(None);
+        }
+        let (Some((_x, px)), Some((_g, pg))) = (self.contiguous_ptr(layout)?, grid.contiguous_ptr(grid_layout)?) else { return Ok(None) };
+        let [n, c, h, w, ho, wo] = dims.map(|v| v as u64);
+        let total = n * c * ho * wo;
+        let out = Self::alloc(self.device_index, self.dtype, total as usize)?;
+        if total > 0 {
+            let name = if modes.is_some() { "grid_sample2_fwd" } else { "grid_sample_fwd" };
+            let f = cuda_rt::func(self.device_index, "nn.cu", dtype_code(self.dtype).unwrap(), name)?;
+            let mut a = Args::new().ptr(px).ptr(pg).ptr(out.buf.device_ptr()).u64(n).u64(c).u64(h).u64(w).u64(ho).u64(wo).i32(align as i32);
+            if let Some((mode, pad)) = modes {
+                a = a.i32(mode).i32(pad);
+            }
+            a.launch_1d(&f, total)?;
+        }
+        Ok(Some(out))
+    }
+
+    /// The `grid_sample` gradients for the output gradient `go` (`[n, c, ho, wo]`, same dtype): the input gradient as
+    /// an f64 buffer (accumulated with atomics) and the grid gradient in the grid's dtype.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grid_sample_bwd_gpu(&self, layout: &Layout, grid: &Self, grid_layout: &Layout, go: &Self, go_layout: &Layout, dims: [usize; 6], align: bool, modes: Option<(i32, i32)>) -> Result<Option<(Self, Self)>> {
+        if !self.float_module_ready() || grid.dtype != self.dtype || go.dtype != self.dtype {
+            return Ok(None);
+        }
+        let (Some((_x, px)), Some((_g, pg)), Some((_o, po))) = (self.contiguous_ptr(layout)?, grid.contiguous_ptr(grid_layout)?, go.contiguous_ptr(go_layout)?) else { return Ok(None) };
+        let [n, c, h, w, ho, wo] = dims.map(|v| v as u64);
+        let gin = Self::alloc(self.device_index, DType::F64, (n * c * h * w) as usize)?;
+        gin.buf.memset(0)?;
+        let gg = Self::alloc(self.device_index, self.dtype, (n * ho * wo * 2) as usize)?;
+        let dt = dtype_code(self.dtype).unwrap();
+        if n * ho * wo > 0 {
+            let f = cuda_rt::func(self.device_index, "nn.cu", dt, if modes.is_some() { "grid_sample2_bwd_grid" } else { "grid_sample_bwd_grid" })?;
+            let mut a = Args::new().ptr(px).ptr(pg).ptr(po).ptr(gg.buf.device_ptr()).u64(n).u64(c).u64(h).u64(w).u64(ho).u64(wo).i32(align as i32);
+            if let Some((mode, pad)) = modes {
+                a = a.i32(mode).i32(pad);
+            }
+            a.launch_1d(&f, n * ho * wo)?;
+        }
+        if n * c * ho * wo > 0 && h * w > 0 {
+            let f = cuda_rt::func(self.device_index, "nn.cu", dt, if modes.is_some() { "grid_sample2_bwd_input" } else { "grid_sample_bwd_input" })?;
+            let mut a = Args::new().ptr(pg).ptr(po).ptr(gin.buf.device_ptr()).u64(n).u64(c).u64(h).u64(w).u64(ho).u64(wo).i32(align as i32);
+            if let Some((mode, pad)) = modes {
+                a = a.i32(mode).i32(pad);
+            }
+            a.launch_1d(&f, n * c * ho * wo)?;
+        }
+        Ok(Some((gin, gg)))
+    }
+
+    /// Window argmax (max pooling, see `window_argmax` in `nn.cu`): for every plane and output, the plane offset of its
+    /// window's maximum, as int64 `planes x n_out`. Every window must be non-empty. `None` for non-float dtypes or
+    /// without NVRTC.
+    pub fn window_argmax_gpu(&self, layout: &Layout, starts: &[u64], flat: &[u32], planes: usize, plane_len: usize, n_out: usize) -> Result<Option<Self>> {
+        if !self.float_module_ready() || layout.numel() != planes * plane_len || starts.len() != n_out + 1 {
+            return Ok(None);
+        }
+        let Some((src, ptr)) = self.contiguous_ptr(layout)? else { return Ok(None) };
+        let out = Self::alloc(self.device_index, DType::I64, planes * n_out)?;
+        if planes * n_out > 0 {
+            let d_starts = CudaBuffer::from_host_bytes(self.device_index, raw_bytes!(starts, u64))?;
+            let d_flat = CudaBuffer::from_host_bytes(self.device_index, raw_bytes!(flat, u32))?;
+            let f = cuda_rt::func(self.device_index, "nn.cu", dtype_code(self.dtype).unwrap(), "window_argmax")?;
+            Args::new()
+                .ptr(ptr)
+                .ptr(d_starts.device_ptr())
+                .ptr(d_flat.device_ptr())
+                .ptr(out.buf.device_ptr())
+                .u64(planes as u64)
+                .u64(plane_len as u64)
+                .u64(n_out as u64)
+                .launch_1d(&f, (planes * n_out) as u64)?;
+        }
+        drop(src);
+        Ok(Some(out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_mean_gpu(&self, layout: &Layout, starts: &[u64], flat: &[u32], inv: &[f64], planes: usize, plane_len: usize, n_out: usize, backward: bool) -> Result<Option<Self>> {
+        if !self.float_module_ready() {
+            return Ok(None);
+        }
+        let (n_in, n_res) = if backward { (planes * n_out, planes * plane_len) } else { (planes * plane_len, planes * n_out) };
+        if layout.numel() != n_in || starts.len() != if backward { plane_len + 1 } else { n_out + 1 } || inv.len() != n_out {
+            return Ok(None);
+        }
+        let Some((src, ptr)) = self.contiguous_ptr(layout)? else { return Ok(None) };
+        let out = Self::alloc(self.device_index, self.dtype, n_res)?;
+        if n_res > 0 {
+            let d_starts = CudaBuffer::from_host_bytes(self.device_index, raw_bytes!(starts, u64))?;
+            let d_flat = CudaBuffer::from_host_bytes(self.device_index, raw_bytes!(flat, u32))?;
+            let d_inv = CudaBuffer::from_host_bytes(self.device_index, raw_bytes!(inv, f64))?;
+            let name = if backward { "window_mean_bwd" } else { "window_mean" };
+            let f = cuda_rt::func(self.device_index, "nn.cu", dtype_code(self.dtype).unwrap(), name)?;
+            Args::new()
+                .ptr(ptr)
+                .ptr(d_starts.device_ptr())
+                .ptr(if flat.is_empty() { 0 } else { d_flat.device_ptr() })
+                .ptr(d_inv.device_ptr())
+                .ptr(out.buf.device_ptr())
+                .u64(planes as u64)
+                .u64(plane_len as u64)
+                .u64(n_out as u64)
+                .launch_1d(&f, n_res as u64)?;
+        }
+        drop(src);
+        Ok(Some(out))
+    }
+
+    /// The LayerNorm input gradient over the last axis (see `layernorm_bwd_dx` in `nn.cu`): `self` is the upstream
+    /// gradient, `xhat` the saved normalized input, `rstd` one value per row (this dtype), `w` the optional weight.
+    /// `None` when the shapes or dtypes do not fit.
+    pub fn layer_norm_bwd_dx_gpu(&self, layout: &Layout, xhat: &Self, xhat_layout: &Layout, rstd: &Self, rstd_layout: &Layout, w: Option<&Self>) -> Result<Option<Self>> {
+        if !self.float_module_ready() {
+            return Ok(None);
+        }
+        let Some(&cols) = layout.shape().last() else { return Ok(None) };
+        let n = layout.numel();
+        if cols == 0 || n == 0 || xhat.dtype != self.dtype || rstd.dtype != self.dtype || xhat_layout.numel() != n || rstd_layout.numel() != n / cols {
+            return Ok(None);
+        }
+        if !xhat_layout.is_contiguous() || !rstd_layout.is_contiguous() || w.is_some_and(|t| t.dtype != self.dtype || t.len != cols) {
+            return Ok(None);
+        }
+        let rows = (n / cols) as u64;
+        if rows >= (1 << 31) {
+            return Ok(None);
+        }
+        let Some((src, ptr)) = self.contiguous_ptr(layout)? else { return Ok(None) };
+        let dx = Self::alloc(self.device_index, self.dtype, n)?;
+        let f = cuda_rt::func(self.device_index, "nn.cu", dtype_code(self.dtype).unwrap(), "layernorm_bwd_dx")?;
+        let bs = (cols as u64).next_power_of_two().clamp(32, 1024) as u32;
+        Args::new()
+            .ptr(ptr)
+            .ptr(xhat.base(xhat_layout))
+            .ptr(rstd.base(rstd_layout))
+            .ptr(w.map_or(0, |t| t.buf.device_ptr()))
+            .ptr(dx.buf.device_ptr())
+            .u64(rows)
+            .u64(cols as u64)
+            .launch(&f, [rows as u32, 1, 1], [bs, 1, 1], 0)?;
+        drop(src);
+        Ok(Some(dx))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -731,8 +994,17 @@ impl CudaStorage {
         let Some((src, ptr)) = self.contiguous_ptr(layout)? else { return Ok(None) };
         let total = g.n as u64 * g.c as u64 * g.kh as u64 * g.kw as u64 * g.oh as u64 * g.ow as u64;
         let out = Self::alloc(self.device_index, self.dtype, total as usize)?;
-        let f = cuda_rt::func(self.device_index, "conv.cu", dtype_code(self.dtype).unwrap(), "im2col")?;
-        Args::new().ptr(ptr).ptr(out.buf.device_ptr()).u64(total).raw(g).launch_1d(&f, total)?;
+        let rows = g.n as u64 * g.c as u64 * g.kh as u64 * g.kw as u64;
+        let l = g.oh as u64 * g.ow as u64;
+        if rows > 0 && rows < (1 << 31) && l < (1 << 31) {
+            // block per row, threads over the oh*ow positions (32-bit index math)
+            let f = cuda_rt::func(self.device_index, "conv.cu", dtype_code(self.dtype).unwrap(), "im2col_rows")?;
+            let bs = l.next_power_of_two().clamp(32, 256) as u32;
+            Args::new().ptr(ptr).ptr(out.buf.device_ptr()).raw(g).launch(&f, [rows as u32, 1, 1], [bs, 1, 1], 0)?;
+        } else {
+            let f = cuda_rt::func(self.device_index, "conv.cu", dtype_code(self.dtype).unwrap(), "im2col")?;
+            Args::new().ptr(ptr).ptr(out.buf.device_ptr()).u64(total).raw(g).launch_1d(&f, total)?;
+        }
         drop(src);
         Ok(Some(out))
     }
@@ -783,6 +1055,288 @@ impl CudaStorage {
 
 /// `Storage`-level entry points for the tensor ops (they return `None` for host storage or unsupported cases).
 impl super::Storage {
+    /// [`CudaStorage::optim_elementwise_gpu`] on CUDA storages; `None` for other devices or when it does not apply.
+    pub(crate) fn cuda_optim_elementwise(kernel: &str, ins: &[(&super::Storage, &Layout)], n_out: usize, f64s: &[f64], i32s: &[i32]) -> Result<Option<Vec<super::Storage>>> {
+        let guards: Vec<_> = ins.iter().map(|(s, _)| s.read()).collect();
+        let mut cs = Vec::with_capacity(ins.len());
+        for (g, (_, l)) in guards.iter().zip(ins) {
+            let super::StorageInner::Cuda(c) = &**g else { return Ok(None) };
+            cs.push((c, *l));
+        }
+        Ok(CudaStorage::optim_elementwise_gpu(kernel, &cs, n_out, f64s, i32s)?.map(|v| v.into_iter().map(super::Storage::new_cuda).collect()))
+    }
+
+    /// Gives this CUDA storage a private device buffer before an in-place kernel writes it. `Tensor::assign` hands the
+    /// source's buffer over without copying, so two logically independent tensors can share one buffer (an averaged model
+    /// after `copy_`, a state loaded from another tensor); an in-place update then changed both. Views share the
+    /// `Storage` itself, not just the buffer, and keep seeing the update. No-op for unshared buffers and other devices.
+    pub(crate) fn cuda_unshare(&self) -> Result<()> {
+        let pinned = self.is_dlpack_pinned();
+        let mut w = self.write();
+        let super::StorageInner::Cuda(c) = &mut *w else { return Ok(()) };
+        if Arc::strong_count(&c.buf) > 1 {
+            if pinned {
+                // a zero-copy DLPack consumer holds this buffer's address: swapping it would leave the consumer on stale data
+                return Err(Error::Msg("cannot give a DLPack-exported CUDA tensor a private buffer while another tensor shares it".into()));
+            }
+            let copy = CudaStorage::alloc(c.device_index, c.dtype, c.len)?;
+            copy.buf.copy_from_device(0, &c.buf, 0, c.len * c.dtype.size_in_bytes())?;
+            *c = copy;
+        }
+        Ok(())
+    }
+
+    /// Whether [`Storage::cuda_adam_multi`] can take this parameter: CUDA, f32/f64 alike, contiguous, unaliased.
+    pub(crate) fn cuda_adam_multi_ok(&self, p_layout: &Layout, g: &super::Storage, g_layout: &Layout, m: &super::Storage, v: &super::Storage) -> bool {
+        let n = p_layout.numel();
+        if n == 0 || !p_layout.is_contiguous() || !g_layout.is_contiguous() || g_layout.numel() != n || !cuda_rt::available() {
+            return false;
+        }
+        let all = [self, g, m, v];
+        if (0..4).any(|i| (i + 1..4).any(|j| all[i].ptr_eq(all[j]))) {
+            return false;
+        }
+        let (rp, rg, rm, rv) = (self.read(), g.read(), m.read(), v.read());
+        let (super::StorageInner::Cuda(p), super::StorageInner::Cuda(g), super::StorageInner::Cuda(m), super::StorageInner::Cuda(v)) = (&*rp, &*rg, &*rm, &*rv) else { return false };
+        matches!(p.dtype, DType::F32 | DType::F64)
+            && [g, m, v].iter().all(|s| s.dtype == p.dtype && s.device_index == p.device_index)
+            && m.len == n
+            && v.len == n
+    }
+
+    /// Adam / AdamW over many parameters, one launch per [`ADAM_MULTI`] of them (instead of one per parameter, which made
+    /// a step over many small layers launch-bound). Every item must have passed [`Storage::cuda_adam_multi_ok`] and share
+    /// the dtype and device; items are `(param, its layout, grad, its layout, m, v, bias correction 1, 2)`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn cuda_adam_multi(items: &[(&super::Storage, &Layout, &super::Storage, &Layout, &super::Storage, &super::Storage, f64, f64)], lr: f64, beta1: f64, beta2: f64, eps: f64, weight_decay: f64, decoupled: bool) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Item {
+            p: u64,
+            g: u64,
+            m: u64,
+            v: u64,
+            n: u64,
+            ibc1: f64,
+            ibc2: f64,
+        }
+        for (p, _, _, _, m, v, _, _) in items {
+            p.cuda_unshare()?;
+            m.cuda_unshare()?;
+            v.cuda_unshare()?;
+        }
+        for chunk in items.chunks(ADAM_MULTI) {
+            let mut tab = [Item::default(); ADAM_MULTI];
+            let (mut dev, mut dt, mut max_n) = (0, DType::F32, 0u64);
+            for (k, (p, pl, g, gl, m, v, bc1, bc2)) in chunk.iter().enumerate() {
+                let (rp, rg, rm, rv) = (p.read(), g.read(), m.read(), v.read());
+                let (super::StorageInner::Cuda(p), super::StorageInner::Cuda(g), super::StorageInner::Cuda(m), super::StorageInner::Cuda(v)) = (&*rp, &*rg, &*rm, &*rv) else {
+                    return Err(Error::Msg("cuda_adam_multi: a non-CUDA tensor".into()));
+                };
+                let n = pl.numel() as u64;
+                if k == 0 {
+                    (dev, dt) = (p.device_index, p.dtype);
+                } else if p.device_index != dev || p.dtype != dt {
+                    return Err(Error::Msg("cuda_adam_multi: mixed devices or dtypes in one launch".into()));
+                }
+                tab[k] = Item { p: p.base(pl), g: g.base(gl), m: m.buf.device_ptr(), v: v.buf.device_ptr(), n, ibc1: 1.0 / bc1, ibc2: 1.0 / bc2 };
+                max_n = max_n.max(n);
+            }
+            let f = cuda_rt::func(dev, "optim.cu", dtype_code(dt).unwrap(), "adam_step_multi")?;
+            Args::new()
+                .raw(&tab)
+                .f64(lr)
+                .f64(beta1)
+                .f64(beta2)
+                .f64(eps)
+                .f64(weight_decay)
+                .i32(i32::from(decoupled))
+                .launch(&f, [max_n.div_ceil(256).min(1024) as u32, chunk.len() as u32, 1], [256, 1, 1], 0)?;
+        }
+        Ok(())
+    }
+
+    /// SGD over many parameters, one launch per `SGD_MULTI` of them, all on one device and dtype. Items are
+    /// `(param, its layout, grad, its layout, momentum buffer or None without momentum, first step)`; each must have
+    /// passed [`Storage::cuda_sgd_multi_ok`]. Without momentum the kernel never reads the buffer slot.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn cuda_sgd_multi(items: &[(&super::Storage, &Layout, &super::Storage, &Layout, Option<&super::Storage>, bool)], lr: f64, weight_decay: f64, momentum: f64, dampening: f64, nesterov: bool) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Item {
+            p: u64,
+            g: u64,
+            buf: u64,
+            n: u64,
+            first: u64,
+        }
+        for (p, _, _, _, buf, _) in items {
+            p.cuda_unshare()?;
+            if let Some(b) = buf {
+                b.cuda_unshare()?;
+            }
+        }
+        for chunk in items.chunks(ADAM_MULTI) {
+            let mut tab = [Item::default(); ADAM_MULTI];
+            let (mut dev, mut dt, mut max_n) = (0, DType::F32, 0u64);
+            for (k, (p, pl, g, gl, buf, first)) in chunk.iter().enumerate() {
+                let (rp, rg) = (p.read(), g.read());
+                let rb = buf.map(|b| b.read());
+                let (super::StorageInner::Cuda(p), super::StorageInner::Cuda(g)) = (&*rp, &*rg) else {
+                    return Err(Error::Msg("cuda_sgd_multi: a non-CUDA tensor".into()));
+                };
+                let bptr = match rb.as_deref() {
+                    None => 0,
+                    Some(super::StorageInner::Cuda(b)) => b.buf.device_ptr(),
+                    Some(_) => return Err(Error::Msg("cuda_sgd_multi: a non-CUDA momentum buffer".into())),
+                };
+                if k == 0 {
+                    (dev, dt) = (p.device_index, p.dtype);
+                } else if p.device_index != dev || p.dtype != dt {
+                    return Err(Error::Msg("cuda_sgd_multi: mixed devices or dtypes in one launch".into()));
+                }
+                let n = pl.numel() as u64;
+                tab[k] = Item { p: p.base(pl), g: g.base(gl), buf: bptr, n, first: u64::from(*first) };
+                max_n = max_n.max(n);
+            }
+            let f = cuda_rt::func(dev, "optim.cu", dtype_code(dt).unwrap(), "sgd_step_multi")?;
+            Args::new()
+                .raw(&tab)
+                .f64(lr)
+                .f64(weight_decay)
+                .f64(momentum)
+                .f64(dampening)
+                .i32(i32::from(nesterov))
+                .launch(&f, [max_n.div_ceil(256).min(1024) as u32, chunk.len() as u32, 1], [256, 1, 1], 0)?;
+        }
+        Ok(())
+    }
+
+    /// Whether [`Storage::cuda_sgd_multi`] can take this parameter (`buf`: the momentum buffer, when momentum is on).
+    pub(crate) fn cuda_sgd_multi_ok(&self, p_layout: &Layout, g: &super::Storage, g_layout: &Layout, buf: Option<&super::Storage>) -> bool {
+        let n = p_layout.numel();
+        if n == 0 || !p_layout.is_contiguous() || !g_layout.is_contiguous() || g_layout.numel() != n || !cuda_rt::available() || self.ptr_eq(g) {
+            return false;
+        }
+        if buf.is_some_and(|b| b.ptr_eq(self) || b.ptr_eq(g)) {
+            return false;
+        }
+        let (rp, rg) = (self.read(), g.read());
+        let (super::StorageInner::Cuda(p), super::StorageInner::Cuda(gs)) = (&*rp, &*rg) else { return false };
+        if !matches!(p.dtype, DType::F32 | DType::F64) || gs.dtype != p.dtype || gs.device_index != p.device_index {
+            return false;
+        }
+        match buf.map(|b| b.read()).as_deref() {
+            None => true,
+            Some(super::StorageInner::Cuda(b)) => b.dtype == p.dtype && b.device_index == p.device_index && b.len == n,
+            Some(_) => false,
+        }
+    }
+
+    /// The joint gradient norm of `items` before the final root: the sum of |x|^p (max |x| for `p = inf`) over every
+    /// element, with one launch per `NORM_MULTI` tensors and one read-back. `None` unless every item is a contiguous
+    /// CUDA float tensor of one device and dtype.
+    pub fn cuda_norm_multi(items: &[(&super::Storage, &Layout)], p: f64) -> Result<Option<f64>> {
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Item {
+            x: u64,
+            n: u64,
+        }
+        let guards: Vec<_> = items.iter().map(|(s, _)| s.read()).collect();
+        let mut cs = Vec::with_capacity(items.len());
+        for (g, (_, l)) in guards.iter().zip(items) {
+            let super::StorageInner::Cuda(c) = &**g else { return Ok(None) };
+            cs.push((c, *l));
+        }
+        let Some((first, _)) = cs.first() else { return Ok(Some(0.0)) };
+        let (dev, dt) = (first.device_index, first.dtype);
+        if !matches!(dt, DType::F32 | DType::F64 | DType::F16 | DType::BF16) || !first.rt_ready() || cs.iter().any(|(c, l)| c.dtype != dt || c.device_index != dev || !l.is_contiguous()) {
+            return Ok(None);
+        }
+        let mode = if p.is_infinite() { 3 } else if p == 2.0 { 1 } else if p == 1.0 { 2 } else { 0 };
+        let f = cuda_rt::func(dev, "optim.cu", dtype_code(dt).unwrap(), "norm_partial_multi")?;
+        let chunks: Vec<_> = cs.chunks(NORM_MULTI).collect();
+        let gx: Vec<u64> = chunks.iter().map(|ch| ch.iter().map(|(_, l)| l.numel() as u64).max().unwrap_or(0).div_ceil(256).clamp(1, 64)).collect();
+        let total: u64 = chunks.iter().zip(&gx).map(|(ch, g)| ch.len() as u64 * g).sum();
+        let out = CudaBuffer::alloc(dev, total as usize * 8)?;
+        let mut at = 0u64;
+        for (ch, &g) in chunks.iter().zip(&gx) {
+            let mut tab = [Item::default(); NORM_MULTI];
+            for (k, (c, l)) in ch.iter().enumerate() {
+                tab[k] = Item { x: c.base(l), n: l.numel() as u64 };
+            }
+            Args::new().raw(&tab).ptr(out.device_ptr() + at * 8).f64(p).i32(mode).launch(&f, [g as u32, ch.len() as u32, 1], [256, 1, 1], 0)?;
+            at += ch.len() as u64 * g;
+        }
+        let bytes = out.to_host_bytes(total as usize * 8)?;
+        let mut parts = bytes.chunks_exact(8).map(|b| f64::from_ne_bytes(b.try_into().expect("8-byte chunk")));
+        Ok(Some(if mode == 3 {
+            // a NaN partial wins (the kernel's rule), so a non-finite gradient is reported
+            parts.try_fold(0.0f64, |a, b| if b.is_nan() { Err(b) } else { Ok(a.max(b)) }).unwrap_or_else(|nan| nan)
+        } else {
+            parts.sum()
+        }))
+    }
+
+    /// `x * c` for every item into fresh buffers, one launch per `NORM_MULTI` tensors (the clipped gradients). `None`
+    /// unless every item is a contiguous CUDA float tensor of one device and dtype.
+    pub fn cuda_scale_multi(items: &[(&super::Storage, &Layout)], c: f64) -> Result<Option<Vec<super::Storage>>> {
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Item {
+            x: u64,
+            y: u64,
+            n: u64,
+        }
+        let guards: Vec<_> = items.iter().map(|(s, _)| s.read()).collect();
+        let mut cs = Vec::with_capacity(items.len());
+        for (g, (_, l)) in guards.iter().zip(items) {
+            let super::StorageInner::Cuda(c) = &**g else { return Ok(None) };
+            cs.push((c, *l));
+        }
+        let Some((first, _)) = cs.first() else { return Ok(Some(Vec::new())) };
+        let (dev, dt) = (first.device_index, first.dtype);
+        if !matches!(dt, DType::F32 | DType::F64 | DType::F16 | DType::BF16) || !first.rt_ready() || cs.iter().any(|(c, l)| c.dtype != dt || c.device_index != dev || !l.is_contiguous()) {
+            return Ok(None);
+        }
+        let f = cuda_rt::func(dev, "optim.cu", dtype_code(dt).unwrap(), "scale_multi")?;
+        let outs = cs.iter().map(|(_, l)| CudaStorage::alloc(dev, dt, l.numel())).collect::<Result<Vec<_>>>()?;
+        for (ch, och) in cs.chunks(NORM_MULTI).zip(outs.chunks(NORM_MULTI)) {
+            let mut tab = [Item::default(); NORM_MULTI];
+            let mut max_n = 0u64;
+            for (k, ((c, l), o)) in ch.iter().zip(och).enumerate() {
+                tab[k] = Item { x: c.base(l), y: o.buf.device_ptr(), n: l.numel() as u64 };
+                max_n = max_n.max(l.numel() as u64);
+            }
+            if max_n > 0 {
+                Args::new().raw(&tab).f64(c).launch(&f, [max_n.div_ceil(256).min(1024) as u32, ch.len() as u32, 1], [256, 1, 1], 0)?;
+            }
+        }
+        Ok(Some(outs.into_iter().map(super::Storage::new_cuda).collect()))
+    }
+
+    /// In-place fused SGD step on CUDA storages (see [`CudaStorage::sgd_step_gpu`]); `false` when it does not apply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cuda_sgd_step(&self, p_layout: &Layout, g: &super::Storage, g_layout: &Layout, buf: &super::Storage, lr: f64, weight_decay: f64, momentum: f64, dampening: f64, nesterov: bool, first: bool) -> bool {
+        if self.ptr_eq(g) || self.ptr_eq(buf) || (momentum != 0.0 && g.ptr_eq(buf)) {
+            return false;
+        }
+        if self.cuda_unshare().is_err() || (momentum != 0.0 && buf.cuda_unshare().is_err()) {
+            return false;
+        }
+        let (rp, rg) = (self.read(), g.read());
+        let (super::StorageInner::Cuda(p), super::StorageInner::Cuda(gs)) = (&*rp, &*rg) else { return false };
+        if g.ptr_eq(buf) {
+            return p.sgd_step_gpu(p_layout, gs, g_layout, gs, lr, weight_decay, momentum, dampening, nesterov, first).unwrap_or(false);
+        }
+        let rb = buf.read();
+        let super::StorageInner::Cuda(b) = &*rb else { return false };
+        p.sgd_step_gpu(p_layout, gs, g_layout, b, lr, weight_decay, momentum, dampening, nesterov, first).unwrap_or(false)
+    }
+}
+
+impl super::Storage {
     pub(crate) fn cuda_im2col(&self, layout: &Layout, g: &ConvGeo) -> Result<Option<super::Storage>> {
         match &*self.read() {
             super::StorageInner::Cuda(s) => Ok(s.im2col_gpu(layout, g)?.map(super::Storage::new_cuda)),
@@ -800,6 +1354,94 @@ impl super::Storage {
     pub(crate) fn cuda_max_pool(&self, layout: &Layout, g: &ConvGeo, with_index: bool) -> Result<Option<(super::Storage, Option<super::Storage>)>> {
         match &*self.read() {
             super::StorageInner::Cuda(s) => Ok(s.max_pool_gpu(layout, g, with_index)?.map(|(o, a)| (super::Storage::new_cuda(o), a.map(super::Storage::new_cuda)))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Fused last-axis layer norm of CUDA storage: `(y, xhat, rstd)` (the last two only with `keep_stats`). `w` / `b` must be
+    /// contiguous `[cols]` CUDA storages of the same dtype; `None` otherwise (the caller composes the op).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn cuda_layer_norm(&self, layout: &Layout, w: Option<&super::Storage>, b: Option<&super::Storage>, eps: f64, keep_stats: bool) -> Result<Option<(super::Storage, Option<super::Storage>, Option<super::Storage>)>> {
+        let gx = self.read();
+        let super::StorageInner::Cuda(xs) = &*gx else { return Ok(None) };
+        let gw = w.map(|t| t.read());
+        let gb = b.map(|t| t.read());
+        let ws = match gw.as_deref() {
+            None => None,
+            Some(super::StorageInner::Cuda(s)) => Some(s),
+            Some(_) => return Ok(None),
+        };
+        let bs = match gb.as_deref() {
+            None => None,
+            Some(super::StorageInner::Cuda(s)) => Some(s),
+            Some(_) => return Ok(None),
+        };
+        Ok(xs.layer_norm_gpu(layout, ws, bs, eps, keep_stats)?.map(|(y, h, r)| {
+            (super::Storage::new_cuda(y), h.map(super::Storage::new_cuda), r.map(super::Storage::new_cuda))
+        }))
+    }
+
+    /// [`CudaStorage::layer_norm_bwd_dx_gpu`] on storages; `None` off CUDA or when it does not apply.
+    pub(crate) fn cuda_layer_norm_bwd_dx(&self, layout: &Layout, xhat: &super::Storage, xhat_layout: &Layout, rstd: &super::Storage, rstd_layout: &Layout, w: Option<&super::Storage>) -> Result<Option<super::Storage>> {
+        let (gg, gh, gr) = (self.read(), xhat.read(), rstd.read());
+        let gw = w.map(|t| t.read());
+        let (super::StorageInner::Cuda(g), super::StorageInner::Cuda(h), super::StorageInner::Cuda(r)) = (&*gg, &*gh, &*gr) else { return Ok(None) };
+        let ws = match gw.as_deref() {
+            None => None,
+            Some(super::StorageInner::Cuda(s)) => Some(s),
+            Some(_) => return Ok(None),
+        };
+        Ok(g.layer_norm_bwd_dx_gpu(layout, h, xhat_layout, r, rstd_layout, ws)?.map(super::Storage::new_cuda))
+    }
+
+    /// [`CudaStorage::grid_sample_gpu`] on storages; `None` off CUDA or when it does not apply.
+    pub(crate) fn cuda_grid_sample(&self, layout: &Layout, grid: &super::Storage, grid_layout: &Layout, dims: [usize; 6], align: bool, modes: Option<(i32, i32)>) -> Result<Option<super::Storage>> {
+        match (&*self.read(), &*grid.read()) {
+            (super::StorageInner::Cuda(x), super::StorageInner::Cuda(g)) => Ok(x.grid_sample_gpu(layout, g, grid_layout, dims, align, modes)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::grid_sample_bwd_gpu`] on storages; `None` off CUDA or when it does not apply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cuda_grid_sample_bwd(&self, layout: &Layout, grid: &super::Storage, grid_layout: &Layout, go: &super::Storage, go_layout: &Layout, dims: [usize; 6], align: bool, modes: Option<(i32, i32)>) -> Result<Option<(super::Storage, super::Storage)>> {
+        match (&*self.read(), &*grid.read(), &*go.read()) {
+            (super::StorageInner::Cuda(x), super::StorageInner::Cuda(g), super::StorageInner::Cuda(o)) => {
+                Ok(x.grid_sample_bwd_gpu(layout, g, grid_layout, o, go_layout, dims, align, modes)?.map(|(a, b)| (super::Storage::new_cuda(a), super::Storage::new_cuda(b))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::window_argmax_gpu`] on a storage; `None` off CUDA or when it does not apply.
+    pub(crate) fn cuda_window_argmax(&self, layout: &Layout, starts: &[u64], flat: &[u32], planes: usize, plane_len: usize, n_out: usize) -> Result<Option<super::Storage>> {
+        match &*self.read() {
+            super::StorageInner::Cuda(s) => Ok(s.window_argmax_gpu(layout, starts, flat, planes, plane_len, n_out)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::window_mean_gpu`] on a storage; `None` off CUDA or when it does not apply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cuda_window_mean(&self, layout: &Layout, starts: &[u64], flat: &[u32], inv: &[f64], planes: usize, plane_len: usize, n_out: usize, backward: bool) -> Result<Option<super::Storage>> {
+        match &*self.read() {
+            super::StorageInner::Cuda(s) => Ok(s.window_mean_gpu(layout, starts, flat, inv, planes, plane_len, n_out, backward)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::atan2_gpu`] on storages; `None` off CUDA or when it does not apply.
+    pub fn cuda_atan2(&self, y_layout: &Layout, x: &super::Storage, x_layout: &Layout) -> Result<Option<super::Storage>> {
+        match (&*self.read(), &*x.read()) {
+            (super::StorageInner::Cuda(y), super::StorageInner::Cuda(xs)) => Ok(y.atan2_gpu(y_layout, xs, x_layout)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::unary_f64_gpu`] on a storage; `None` off CUDA or when it does not apply.
+    pub fn cuda_unary_f64(&self, layout: &Layout, name: &str) -> Result<Option<super::Storage>> {
+        match &*self.read() {
+            super::StorageInner::Cuda(s) => Ok(s.unary_f64_gpu(layout, name)?.map(super::Storage::new_cuda)),
             _ => Ok(None),
         }
     }
@@ -858,6 +1500,30 @@ impl CudaStorage {
             start += len_ax;
         }
         Ok(Some(out))
+    }
+
+    /// Writes `src` (contiguous, `view.numel()` elements, this dtype) into this buffer at the positions of `view` (an
+    /// in-place op or setitem on a view: `x[1].mul_(2)`, `x[:, 0] = v`). `false` when the shapes or dtypes do not fit;
+    /// the view must lie inside the buffer. Overlapping views (a zero stride) get the last write, like the CPU loop.
+    pub fn write_view_gpu(&mut self, view: &Layout, src: &Self) -> Result<bool> {
+        let n = view.numel();
+        if src.dtype != self.dtype || src.len < n || src.device_index != self.device_index {
+            return Ok(false);
+        }
+        view.check_storage_bounds(self.len, "assign")?;
+        if n == 0 {
+            return Ok(true);
+        }
+        if !self.rt_ready() {
+            return Err(Error::Msg("assign: writing through a CUDA view needs the CUDA kernels (NVRTC)".into()));
+        }
+        let cs = contiguous_strides(view.shape());
+        let Some((sd, n)) = strided(view.shape(), &[&cs, view.strides()]) else {
+            return Err(Error::Msg("assign: this view has too many dimensions for the CUDA copy kernel".into()));
+        };
+        let f = cuda_rt::func(self.device_index, "copy.cu", size_class_code(self.dtype), "copy")?;
+        Args::new().ptr(src.buf.device_ptr()).ptr(self.base(view)).u64(n).strided(&sd).launch_1d(&f, n)?;
+        Ok(true)
     }
 
     /// `view_scatter`: a zero tensor of `spec.src_shape` with `self` (shaped `spec.dst_shape`) written through the view.
@@ -1097,10 +1763,39 @@ impl CudaStorage {
         if layout.numel() == 0 {
             return Ok(Some(out));
         }
-        if inner == 1 {
-            let bs = n.clamp(1, 256).next_power_of_two().clamp(32, 256) as u32;
+        // few long rows: 8K-element chunks over many blocks with a carry pass between (one block per row was slower
+        // than the CPU for a 4M-element row)
+        const CHUNK: u64 = 8192;
+        let nch = if outer < 64 && n > 4 * CHUNK { n.div_ceil(CHUNK) } else { 1 };
+        if inner == 1 && outer * nch <= 0x7fff_ffff {
+            let chunk = if nch > 1 { CHUNK } else { n };
+            let bs = chunk.clamp(1, 256).next_power_of_two().clamp(32, 256) as u32;
             let f = cuda_rt::func(self.device_index, "reduce.cu", dt, "scan_rows")?;
-            Args::new().ptr(ptr).ptr(out.buf.device_ptr()).u64(outer).u64(n).i32(prod as i32).launch(&f, [outer as u32, 1, 1], [bs, 1, 1], bs * 8)?;
+            // ACC is f64 for floats and i64 for int64: 8 bytes either way
+            let carry = if nch > 1 { Some(Self::alloc(self.device_index, DType::F64, (outer * nch) as usize)?) } else { None };
+            let cp = carry.as_ref().map_or(0, |c| c.buf.device_ptr());
+            let launch = |mode: i32| -> Result<()> {
+                Args::new()
+                    .ptr(ptr)
+                    .ptr(out.buf.device_ptr())
+                    .u64(outer)
+                    .u64(n)
+                    .i32(prod as i32)
+                    .u64(chunk)
+                    .ptr(cp)
+                    .i32(mode)
+                    .launch(&f, [(outer * nch) as u32, 1, 1], [bs, 1, 1], bs * 8)
+            };
+            if nch > 1 {
+                launch(1)?;
+                let fc = cuda_rt::func(self.device_index, "reduce.cu", dt, "scan_carry")?;
+                Args::new().ptr(cp).u64(outer).u64(nch).i32(prod as i32).launch_1d(&fc, outer)?;
+                launch(2)?;
+            } else {
+                launch(0)?;
+            }
+        } else if inner == 1 {
+            return Ok(None);
         } else {
             if outer > 65535 {
                 return Ok(None);
@@ -1109,6 +1804,129 @@ impl CudaStorage {
             Args::new().ptr(ptr).ptr(out.buf.device_ptr()).u64(outer).u64(n).u64(inner).i32(prod as i32).launch(&f, [inner.div_ceil(128) as u32, outer as u32, 1], [128, 1, 1], 0)?;
         }
         drop(src);
+        Ok(Some(out))
+    }
+
+    /// Running maximum / minimum along `ax` with the index it came from (`cumext` in `reduce.cu`, the CPU scan's tie and
+    /// NaN rules), as `(values, int64 indices)`.
+    pub fn cumext_gpu(&self, layout: &Layout, ax: usize, is_max: bool) -> Result<Option<(Self, Self)>> {
+        let Some(dt) = dtype_code(self.dtype) else { return Ok(None) };
+        if !matches!(self.dtype, DType::F32 | DType::F64 | DType::F16 | DType::BF16 | DType::I64) || !self.rt_ready() {
+            return Ok(None);
+        }
+        let Some((src, ptr)) = self.contiguous_ptr(layout)? else { return Ok(None) };
+        let shape = layout.shape();
+        let (outer, n, inner): (u64, u64, u64) = (shape[..ax].iter().map(|&d| d as u64).product(), shape[ax] as u64, shape[ax + 1..].iter().map(|&d| d as u64).product());
+        let vals = Self::alloc(self.device_index, self.dtype, layout.numel())?;
+        let idx = Self::alloc(self.device_index, DType::I64, layout.numel())?;
+        // rows: a block per row, or for few long rows a block per chunk with a carry pass between (a thread walking a
+        // whole row, and then a block per row of few long rows, lost to the CPU)
+        const CHUNK: u64 = 8192;
+        let nch = if outer < 64 && n > 4 * CHUNK { n.div_ceil(CHUNK) } else { 1 };
+        if layout.numel() > 0 && inner == 1 && outer * nch <= 0x7fff_ffff {
+            let chunk = if nch > 1 { CHUNK } else { n };
+            let bs = chunk.clamp(1, 256).next_power_of_two().clamp(32, 256) as u32;
+            let f = cuda_rt::func(self.device_index, "reduce.cu", dt, "cumext_rows")?;
+            let carries = if nch > 1 {
+                Some((Self::alloc(self.device_index, DType::F64, (outer * nch) as usize)?, Self::alloc(self.device_index, DType::I64, (outer * nch) as usize)?))
+            } else {
+                None
+            };
+            let (cv, ck) = carries.as_ref().map_or((0, 0), |(v, k)| (v.buf.device_ptr(), k.buf.device_ptr()));
+            let launch = |mode: i32| -> Result<()> {
+                Args::new()
+                    .ptr(ptr)
+                    .ptr(vals.buf.device_ptr())
+                    .ptr(idx.buf.device_ptr())
+                    .u64(outer)
+                    .u64(n)
+                    .i32(is_max as i32)
+                    .u64(chunk)
+                    .ptr(cv)
+                    .ptr(ck)
+                    .i32(mode)
+                    .launch(&f, [(outer * nch) as u32, 1, 1], [bs, 1, 1], bs * 16)
+            };
+            if nch > 1 {
+                launch(1)?;
+                let fc = cuda_rt::func(self.device_index, "reduce.cu", dt, "cumext_carry")?;
+                Args::new().ptr(cv).ptr(ck).u64(outer).u64(nch).i32(is_max as i32).launch_1d(&fc, outer)?;
+                launch(2)?;
+            } else {
+                launch(0)?;
+            }
+        } else if layout.numel() > 0 {
+            let f = cuda_rt::func(self.device_index, "reduce.cu", dt, "cumext")?;
+            Args::new()
+                .ptr(ptr)
+                .ptr(vals.buf.device_ptr())
+                .ptr(idx.buf.device_ptr())
+                .u64(outer)
+                .u64(n)
+                .u64(inner)
+                .i32(is_max as i32)
+                .launch_1d(&f, outer * inner)?;
+        }
+        drop(src);
+        Ok(Some((vals, idx)))
+    }
+
+    /// `searchsorted` of the queries `q` in the sorted rows (length `n`) of `self`; query `v` searches row `v / per_row`.
+    /// Both operands share one dtype. `None` when it does not apply.
+    pub fn searchsorted_gpu(&self, layout: &Layout, q: &Self, q_layout: &Layout, n: usize, per_row: usize, right: bool) -> Result<Option<Self>> {
+        let Some(dt) = dtype_code(self.dtype) else { return Ok(None) };
+        if !matches!(self.dtype, DType::F32 | DType::F64 | DType::F16 | DType::BF16 | DType::I64) || q.dtype != self.dtype || !self.rt_ready() {
+            return Ok(None);
+        }
+        let (Some((_s, ps)), Some((_q, pq))) = (self.contiguous_ptr(layout)?, q.contiguous_ptr(q_layout)?) else { return Ok(None) };
+        let total = q_layout.numel();
+        let out = Self::alloc(self.device_index, DType::I64, total)?;
+        if total > 0 && per_row > 0 {
+            let f = cuda_rt::func(self.device_index, "reduce.cu", dt, "searchsorted")?;
+            Args::new()
+                .ptr(ps)
+                .ptr(pq)
+                .ptr(out.buf.device_ptr())
+                .u64(total as u64)
+                .u64(n as u64)
+                .u64(per_row as u64)
+                .i32(right as i32)
+                .launch_1d(&f, total as u64)?;
+        }
+        Ok(Some(out))
+    }
+
+    /// The sorted flat positions of the true entries of this bool mask (`count` of them), given its inclusive int64
+    /// running count `cs` (see `mask_compact`). `None` when it does not apply.
+    pub fn mask_compact_gpu(&self, layout: &Layout, cs: &Self, cs_layout: &Layout, count: usize) -> Result<Option<Self>> {
+        if self.dtype != DType::Bool || cs.dtype != DType::I64 || !self.rt_ready() || layout.numel() != cs_layout.numel() {
+            return Ok(None);
+        }
+        let (Some((_m, pm)), Some((_c, pc))) = (self.contiguous_ptr(layout)?, cs.contiguous_ptr(cs_layout)?) else { return Ok(None) };
+        let out = Self::alloc(self.device_index, DType::I64, count)?;
+        if count > 0 {
+            let n = layout.numel() as u64;
+            let f = cuda_rt::func(self.device_index, "reduce.cu", dtype_code(DType::I64).unwrap(), "mask_compact")?;
+            Args::new().ptr(pm).ptr(pc).ptr(out.buf.device_ptr()).u64(n).launch_1d(&f, n)?;
+        }
+        Ok(Some(out))
+    }
+
+    /// Unravels the int64 flat positions in `self` over `dims` into a `count x dims.len()` int64 tensor (nonzero).
+    pub fn unravel_positions_gpu(&self, layout: &Layout, dims: &[usize]) -> Result<Option<Self>> {
+        if self.dtype != DType::I64 || !self.rt_ready() || dims.is_empty() {
+            return Ok(None);
+        }
+        let Some((_p, pp)) = self.contiguous_ptr(layout)? else { return Ok(None) };
+        let count = layout.numel();
+        let out = Self::alloc(self.device_index, DType::I64, count * dims.len())?;
+        if count > 0 {
+            let d: Vec<i64> = dims.iter().map(|&v| v as i64).collect();
+            let d_dims = CudaBuffer::from_host_bytes(self.device_index, raw_bytes!(d.as_slice(), i64))?;
+            let total = (count * dims.len()) as u64;
+            let f = cuda_rt::func(self.device_index, "reduce.cu", dtype_code(DType::I64).unwrap(), "unravel_positions")?;
+            Args::new().ptr(pp).ptr(d_dims.device_ptr()).ptr(out.buf.device_ptr()).u64(count as u64).u64(dims.len() as u64).launch_1d(&f, total)?;
+        }
         Ok(Some(out))
     }
 
@@ -1127,6 +1945,35 @@ impl CudaStorage {
             Args::new().ptr(px).ptr(po).ptr(pg).ptr(gx.buf.device_ptr()).u64(outer).u64(n).u64(inner).launch_1d(&f, outer * n * inner)?;
         }
         Ok(Some(gx))
+    }
+
+    /// The index a stable ascending sort puts at position `kth` of every row along `ax` (the `topk` total order: NaN
+    /// largest, ties by lower index), as an int64 tensor shaped like `layout` with the axis removed (`kth_rows` in
+    /// `reduce.cu`, a radix select: no sort). `None` when it does not apply.
+    pub fn kth_index_gpu(&self, layout: &Layout, ax: usize, kth: usize) -> Result<Option<Self>> {
+        let Some(dt) = dtype_code(self.dtype) else { return Ok(None) };
+        let shape = layout.shape();
+        let n = shape[ax];
+        if self.dtype == DType::Bool || !self.rt_ready() || kth >= n {
+            return Ok(None);
+        }
+        let (outer, inner): (usize, usize) = (shape[..ax].iter().product(), shape[ax + 1..].iter().product());
+        let rows = outer * inner;
+        if rows == 0 || rows > 0x7fff_ffff {
+            return Ok(None);
+        }
+        // the axis last and contiguous, so each row is one block's input
+        let mut perm: Vec<usize> = (0..shape.len()).filter(|&d| d != ax).collect();
+        perm.push(ax);
+        let moved = layout.permute(&perm)?;
+        let Some((src, ptr)) = self.contiguous_ptr(&moved)? else { return Ok(None) };
+        let out = Self::alloc(self.device_index, DType::I64, rows)?;
+        let f = cuda_rt::func(self.device_index, "reduce.cu", dt, "kth_rows")?;
+        // few long rows need wide blocks; many short ones keep 256 threads
+        let bs: u32 = if rows < 64 && n >= 4096 { 1024 } else { 256 };
+        Args::new().ptr(ptr).ptr(out.buf.device_ptr()).u64(n as u64).u64(kth as u64).launch(&f, [rows as u32, 1, 1], [bs, 1, 1], 0)?;
+        drop(src);
+        Ok(Some(out))
     }
 
     /// Indices of the `k` largest / smallest elements along `ax` in the CPU backend's order (total order on values with NaN
@@ -1159,6 +2006,26 @@ impl CudaStorage {
         let Some((src, ptr)) = self.contiguous_ptr(&moved)? else { return Ok(None) };
         let sorted = if inner == 1 { None } else { Some(Self::alloc(self.device_index, DType::I64, rows * k)?) };
         let dest = sorted.as_ref().map_or(result.buf.device_ptr(), |s| s.buf.device_ptr());
+        // k <= 16 (top-1 .. top-16 of rows of at least 64, over enough rows to fill the GPU): a per-thread selection and k
+        // block-wide rounds, not a sort
+        if !global && k <= 16 && n >= 64 && rows >= 64 {
+            let f = cuda_rt::func(self.device_index, "reduce.cu", dt, "topk_small")?;
+            Args::new().ptr(ptr).ptr(dest).u64(n as u64).u64(k as u64).i32(i32::from(largest)).launch(&f, [rows as u32, 1, 1], [256, 1, 1], 0)?;
+            drop(src);
+            return match sorted {
+                None => Ok(Some(result)),
+                Some(s) => {
+                    // [outer, inner, k] -> [outer, k, inner]
+                    let (o, i, kd) = (outer, inner, k);
+                    let l = Layout::new(vec![o, kd, i], vec![(i * kd) as isize, 1, kd as isize], 0);
+                    let cs = contiguous_strides(&[o, kd, i]);
+                    let Some((sd, total)) = strided(&[o, kd, i], &[l.strides(), &cs]) else { return Ok(None) };
+                    let cp = cuda_rt::func(self.device_index, "copy.cu", 11, "copy")?;
+                    Args::new().ptr(s.buf.device_ptr()).ptr(result.buf.device_ptr()).u64(total).strided(&sd).launch_1d(&cp, total)?;
+                    Ok(Some(result))
+                }
+            };
+        }
         if global {
             // sort whole rows with a bitonic network in global memory (any k up to n)
             let npad = n.next_power_of_two();
@@ -1192,6 +2059,8 @@ impl CudaStorage {
             }
             let chunks = count.div_ceil(SORT_N);
             let last = chunks == 1;
+            // the network only needs to cover the candidates of one chunk
+            let sn = count.min(SORT_N).next_power_of_two().max(2);
             let cand_out = if last { None } else { Some(CudaBuffer::alloc(self.device_index, rows * (chunks * kk) as usize * 4)?) };
             Args::new()
                 .ptr(ptr)
@@ -1204,7 +2073,8 @@ impl CudaStorage {
                 .u64(k as u64)
                 .u64(if last { k as u64 } else { chunks * kk })
                 .i32(i32::from(largest))
-                .launch(&f, [chunks as u32, rows as u32, 1], [1024, 1, 1], (SORT_N * 12) as u32)?;
+                .u32(sn as u32)
+                .launch(&f, [chunks as u32, rows as u32, 1], [1024, 1, 1], (sn * 12) as u32)?;
             if last {
                 break;
             }
@@ -1266,6 +2136,62 @@ impl super::Storage {
     pub(crate) fn cuda_cumprod_bwd(&self, x_layout: &Layout, out: &super::Storage, out_layout: &Layout, go: &super::Storage, go_layout: &Layout, ax: usize) -> Result<Option<super::Storage>> {
         match (&*self.read(), &*out.read(), &*go.read()) {
             (super::StorageInner::Cuda(a), super::StorageInner::Cuda(b), super::StorageInner::Cuda(c)) => Ok(a.cumprod_bwd_gpu(x_layout, b, out_layout, c, go_layout, ax)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::searchsorted_gpu`] on storages; `None` off CUDA or when it does not apply.
+    pub(crate) fn cuda_searchsorted(&self, layout: &Layout, q: &super::Storage, q_layout: &Layout, n: usize, per_row: usize, right: bool) -> Result<Option<super::Storage>> {
+        match (&*self.read(), &*q.read()) {
+            (super::StorageInner::Cuda(a), super::StorageInner::Cuda(b)) => Ok(a.searchsorted_gpu(layout, b, q_layout, n, per_row, right)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::mask_compact_gpu`] on storages; `None` off CUDA or when it does not apply.
+    pub(crate) fn cuda_mask_compact(&self, layout: &Layout, cs: &super::Storage, cs_layout: &Layout, count: usize) -> Result<Option<super::Storage>> {
+        match (&*self.read(), &*cs.read()) {
+            (super::StorageInner::Cuda(a), super::StorageInner::Cuda(b)) => Ok(a.mask_compact_gpu(layout, b, cs_layout, count)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::unravel_positions_gpu`] on a storage; `None` off CUDA or when it does not apply.
+    pub(crate) fn cuda_unravel_positions(&self, layout: &Layout, dims: &[usize]) -> Result<Option<super::Storage>> {
+        match &*self.read() {
+            super::StorageInner::Cuda(a) => Ok(a.unravel_positions_gpu(layout, dims)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::var_gpu`] on a storage; `None` off CUDA or when it does not apply.
+    pub(crate) fn cuda_var(&self, layout: &Layout, ax: usize, denom: f64) -> Result<Option<super::Storage>> {
+        match &*self.read() {
+            super::StorageInner::Cuda(a) => Ok(a.var_gpu(layout, ax, denom)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::kth_index_gpu`] on a storage; `None` off CUDA or when it does not apply.
+    pub(crate) fn cuda_kth_index(&self, layout: &Layout, ax: usize, kth: usize) -> Result<Option<super::Storage>> {
+        match &*self.read() {
+            super::StorageInner::Cuda(a) => Ok(a.kth_index_gpu(layout, ax, kth)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::tri_gpu`] on a storage; `None` off CUDA or when it does not apply.
+    pub(crate) fn cuda_tri(&self, layout: &Layout, r: usize, c: usize, diagonal: isize, lower: bool) -> Result<Option<super::Storage>> {
+        match &*self.read() {
+            super::StorageInner::Cuda(a) => Ok(a.tri_gpu(layout, r, c, diagonal, lower)?.map(super::Storage::new_cuda)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`CudaStorage::cumext_gpu`] on a storage; `None` off CUDA or when it does not apply.
+    pub(crate) fn cuda_cumext(&self, layout: &Layout, ax: usize, is_max: bool) -> Result<Option<(super::Storage, super::Storage)>> {
+        match &*self.read() {
+            super::StorageInner::Cuda(a) => Ok(a.cumext_gpu(layout, ax, is_max)?.map(|(v, i)| (super::Storage::new_cuda(v), super::Storage::new_cuda(i)))),
             _ => Ok(None),
         }
     }
@@ -1342,6 +2268,11 @@ impl super::Storage {
     }
 }
 
+/// Parameters per multi-tensor Adam launch (`ADAM_MULTI` in `optim.cu`; the table must fit the 4 KB argument space).
+const ADAM_MULTI: usize = 64;
+/// Tensors per multi-tensor norm / scale launch (`NORM_MULTI` in `optim.cu`).
+const NORM_MULTI: usize = 128;
+
 // ---- fused optimizer updates -----------------------------------------------------------------------------------------------
 
 impl CudaStorage {
@@ -1372,6 +2303,64 @@ impl CudaStorage {
             .f64(1.0 / bc2)
             .launch_1d(&f, n as u64)?;
         Ok(true)
+    }
+
+    /// In-place SGD update (momentum buffer `buf` updated in place, `first` seeds it with the gradient); `false` when it
+    /// does not apply.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sgd_step_gpu(&self, p_layout: &Layout, g: &Self, g_layout: &Layout, buf: &Self, lr: f64, weight_decay: f64, momentum: f64, dampening: f64, nesterov: bool, first: bool) -> Result<bool> {
+        let n = p_layout.numel();
+        if !matches!(self.dtype, DType::F32 | DType::F64) || g.dtype != self.dtype || buf.dtype != self.dtype || !self.rt_ready() {
+            return Ok(false);
+        }
+        if n == 0 || !p_layout.is_contiguous() || !g_layout.is_contiguous() || g_layout.numel() != n || buf.len != n {
+            return Ok(false);
+        }
+        let f = cuda_rt::func(self.device_index, "optim.cu", dtype_code(self.dtype).unwrap(), "sgd_step")?;
+        Args::new()
+            .ptr(self.base(p_layout))
+            .ptr(g.base(g_layout))
+            .ptr(buf.buf.device_ptr())
+            .u64(n as u64)
+            .f64(lr)
+            .f64(weight_decay)
+            .f64(momentum)
+            .f64(dampening)
+            .i32(i32::from(nesterov))
+            .i32(i32::from(first))
+            .launch_1d(&f, n as u64)?;
+        Ok(true)
+    }
+
+    /// One launch of an element-wise `optim.cu` kernel: reads `ins` (contiguous, this dtype, the same length), writes
+    /// `n_out` fresh buffers, then takes the f64 and i32 scalars. `None` when it does not apply.
+    pub fn optim_elementwise_gpu(kernel: &str, ins: &[(&Self, &Layout)], n_out: usize, f64s: &[f64], i32s: &[i32]) -> Result<Option<Vec<Self>>> {
+        let Some((first, l0)) = ins.first() else { return Ok(None) };
+        let (n, dt, dev) = (l0.numel(), first.dtype, first.device_index);
+        if n == 0 || !matches!(dt, DType::F32 | DType::F64) || !first.rt_ready() {
+            return Ok(None);
+        }
+        if ins.iter().any(|(s, l)| s.dtype != dt || s.device_index != dev || !l.is_contiguous() || l.numel() != n) {
+            return Ok(None);
+        }
+        let f = cuda_rt::func(dev, "optim.cu", dtype_code(dt).unwrap(), kernel)?;
+        let outs = (0..n_out).map(|_| Self::alloc(dev, dt, n)).collect::<Result<Vec<_>>>()?;
+        let mut a = Args::new();
+        for (s, l) in ins {
+            a = a.ptr(s.base(l));
+        }
+        for o in &outs {
+            a = a.ptr(o.buf.device_ptr());
+        }
+        a = a.u64(n as u64);
+        for &v in f64s {
+            a = a.f64(v);
+        }
+        for &v in i32s {
+            a = a.i32(v);
+        }
+        a.launch_1d(&f, n as u64)?;
+        Ok(Some(outs))
     }
 
     /// Sum of squares of all elements (accumulated in f64 on the device, one small download).

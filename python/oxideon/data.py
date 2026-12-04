@@ -133,6 +133,26 @@ def to_tensors(data: Any) -> Any:
     return data
 
 
+def default_convert(data: Any) -> Any:
+    """The reference library's conversion for loaders without batching (`batch_size=None`): NumPy arrays and scalars
+    become Tensors as in `to_tensors`, and a plain tuple becomes a list."""
+    if isinstance(data, tuple) and hasattr(data, "_fields"):
+        return type(data)(*(default_convert(d) for d in data))
+    if isinstance(data, (tuple, list)):
+        return [default_convert(d) for d in data]
+    if isinstance(data, dict):
+        return {k: default_convert(v) for k, v in data.items()}
+    return to_tensors(data)
+
+
+def _seed_from(seed: Optional[int], generator: Any) -> Optional[int]:
+    """The reference library's `generator=` argument: an explicit `seed` wins, else the generator's seed (so equal
+    generators give equal orders; two loaders sharing one generator do not advance it for each other)."""
+    if seed is None and generator is not None:
+        return int(generator.initial_seed())
+    return seed
+
+
 def default_collate(batch: List[Any]) -> Any:
     """Collates a list of samples into a batch tensor or tuple of tensors."""
     if not batch:
@@ -146,12 +166,21 @@ def default_collate(batch: List[Any]) -> Any:
     elif isinstance(elem, tuple) and hasattr(elem, "_fields"):  # namedtuple
         return type(elem)(*(default_collate(samples) for samples in zip(*batch)))
     elif isinstance(elem, (tuple, list)):
-        transposed = zip(*batch)
-        return type(elem)(default_collate(samples) for samples in transposed)
+        if any(len(e) != len(elem) for e in batch):  # zip() silently dropped the extra items
+            raise RuntimeError("each element in list of batch should be of equal size")
+        transposed = [default_collate(list(samples)) for samples in zip(*batch)]
+        if isinstance(elem, tuple):
+            return transposed  # a list, as in the reference library
+        try:
+            return type(elem)(transposed)
+        except TypeError:
+            return transposed
     elif isinstance(elem, dict):
         return {key: default_collate([d[key] for d in batch]) for key in elem}
     elif isinstance(elem, (int, float)):
         return Tensor.from_numpy(np.array(batch))
+    elif isinstance(elem, np.number):  # numpy scalars keep their dtype (they used to come back as a plain list)
+        return Tensor.from_numpy(np.array(batch, dtype=elem.dtype))
     elif isinstance(elem, np.ndarray):
         return Tensor.from_numpy(np.stack(batch, axis=0))
     return batch
@@ -253,8 +282,10 @@ class RandomSampler(Sampler):
         replacement: bool = False,
         num_samples: Optional[int] = None,
         seed: Optional[int] = None,
+        generator: Any = None,
     ) -> None:
         super().__init__(data_source)
+        seed = _seed_from(seed, generator)
         if num_samples is not None and (not isinstance(num_samples, (int, np.integer)) or isinstance(num_samples, bool) or num_samples <= 0):
             raise ValueError(f"num_samples should be a positive integer, got {num_samples}")
         self.data_source = data_source
@@ -293,7 +324,8 @@ class RandomSampler(Sampler):
 class SubsetRandomSampler(Sampler):
     """Samples elements randomly from a given list of indices, without replacement."""
 
-    def __init__(self, indices: Sequence[int], seed: Optional[int] = None) -> None:
+    def __init__(self, indices: Sequence[int], seed: Optional[int] = None, generator: Any = None) -> None:
+        seed = _seed_from(seed, generator)
         self.indices = list(indices)
         self.seed = seed
         self._rng = random.Random(seed) if seed is not None else random.Random()
@@ -316,7 +348,9 @@ class WeightedRandomSampler(Sampler):
         num_samples: int,
         replacement: bool = True,
         seed: Optional[int] = None,
+        generator: Any = None,
     ) -> None:
+        seed = _seed_from(seed, generator)
         if not isinstance(num_samples, (int, np.integer)) or isinstance(num_samples, bool) or num_samples <= 0:
             raise ValueError(f"num_samples should be a positive integer, got {num_samples}")
         num_samples = int(num_samples)
@@ -434,7 +468,9 @@ class DataLoader:
         seed: Optional[int] = None,
         worker_init_fn: Optional[Callable[[int], None]] = None,
         prefetch_factor: int = 2,
+        generator: Any = None,
     ):
+        seed = _seed_from(seed, generator)
         if num_workers < 0:
             raise ValueError(f"num_workers must be >= 0, got {num_workers}")
         if prefetch_factor < 1:
@@ -483,7 +519,7 @@ class DataLoader:
             # per step with no batch dimension (it used to give batches of one)
             self._auto_batch = batch_sampler is not None
             if collate_fn is None and not self._auto_batch:
-                self.collate_fn = to_tensors
+                self.collate_fn = default_convert
 
             self.sampler = sampler
             self.batch_sampler = batch_sampler
@@ -636,8 +672,11 @@ def random_split(
     dataset: Dataset,
     lengths: Sequence[Union[int, float]],
     seed: Optional[int] = None,
+    generator: Any = None,
 ) -> List[Subset]:
-    """Randomly split a dataset into non-overlapping new datasets of given lengths."""
+    """Randomly split a dataset into non-overlapping new datasets of given lengths (`generator=` as in the reference
+    library, or `seed`)."""
+    seed = _seed_from(seed, generator)
     total_len = len(dataset)
     if any(x < 0 for x in lengths):
         raise ValueError(f"random_split: lengths must be non-negative, got {list(lengths)}")
@@ -859,6 +898,7 @@ __all__ += [
     "DistributedSampler",
     "StackDataset",
     "to_tensors",
+    "default_convert",
     "MappedDataset",
     "FilteredDataset",
     "CachedDataset",

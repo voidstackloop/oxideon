@@ -11,7 +11,7 @@ Implements:
 60. physical_constants: CODATA physical constants with value/unit/precision accessors
 """
 
-from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 import heapq
 import math
 import operator
@@ -937,3 +937,277 @@ m_p = value("proton mass")
 G = value("Newtonian constant of gravitation")
 R = value("molar gas constant")
 eV = value("electron volt")
+
+
+
+# ---------------------------------------------------------------------------
+# Multivariate Optimization & 2D Interpolation
+# ---------------------------------------------------------------------------
+
+class OptimizeResult(NamedTuple):
+    x: np.ndarray
+    fun: float
+    jac: np.ndarray
+    nit: int
+    nfev: int
+    success: bool
+    message: str
+
+
+def _num_grad(fun: Callable[[np.ndarray], float], x: np.ndarray, eps: float = 1e-7) -> Tuple[np.ndarray, int]:
+    g = np.zeros_like(x, dtype=np.float64)
+    nfev = 0
+    for i in range(x.size):
+        h = eps * max(1.0, abs(float(x[i])))
+        xp, xm = x.copy(), x.copy()
+        xp[i] += h
+        xm[i] -= h
+        g[i] = (float(fun(xp)) - float(fun(xm))) / (2.0 * h)
+        nfev += 2
+    return g, nfev
+
+
+def minimize(
+    fun: Callable[[np.ndarray], float],
+    x0: Any,
+    method: str = "bfgs",
+    jac: Optional[Callable[[np.ndarray], Any]] = None,
+    bounds: Optional[Sequence[Tuple[Optional[float], Optional[float]]]] = None,
+    tol: float = 1e-6,
+    maxiter: int = 200,
+) -> OptimizeResult:
+    """Multivariate minimization supporting `'bfgs'`, `'l-bfgs-b'`, `'cg'`, and `'nelder-mead'`."""
+    x = np.asarray(x0, dtype=np.float64).reshape(-1).copy()
+    n = x.size
+    if n == 0:
+        raise ValueError("x0 must be non-empty")
+    m_low = method.lower()
+
+    lo = np.full(n, -np.inf, dtype=np.float64)
+    hi = np.full(n, np.inf, dtype=np.float64)
+    if bounds is not None:
+        if len(bounds) != n:
+            raise ValueError(f"bounds length {len(bounds)} != {n}")
+        for i, (b0, b1) in enumerate(bounds):
+            if b0 is not None:
+                lo[i] = float(b0)
+            if b1 is not None:
+                hi[i] = float(b1)
+        x = np.clip(x, lo, hi)
+
+    nfev = 0
+
+    def _eval(pt: np.ndarray) -> float:
+        nonlocal nfev
+        nfev += 1
+        return float(fun(pt))
+
+    def _grad(pt: np.ndarray) -> np.ndarray:
+        nonlocal nfev
+        if jac is not None:
+            return np.asarray(jac(pt), dtype=np.float64).reshape(-1)
+        g, c_ev = _num_grad(fun, pt)
+        nfev += c_ev
+        return g
+
+    if m_low == "nelder-mead":
+        simplex = [x.copy()]
+        for i in range(n):
+            v = x.copy()
+            v[i] = v[i] + (0.05 * abs(v[i]) if v[i] != 0.0 else 0.00025)
+            simplex.append(v)
+        fvals = [_eval(v) for v in simplex]
+        nit = 0
+        for nit in range(1, maxiter + 1):
+            order = np.argsort(fvals)
+            simplex = [simplex[i] for i in order]
+            fvals = [fvals[i] for i in order]
+            if np.max(np.abs(np.array(simplex[1:]) - simplex[0])) < tol and abs(fvals[-1] - fvals[0]) < tol:
+                return OptimizeResult(simplex[0], float(fvals[0]), np.zeros(n), nit, nfev, True, "Converged")
+            centroid = np.mean(simplex[:-1], axis=0)
+            xr = centroid + 1.0 * (centroid - simplex[-1])
+            fxr = _eval(xr)
+            if fvals[0] <= fxr < fvals[-2]:
+                simplex[-1], fvals[-1] = xr, fxr
+            elif fxr < fvals[0]:
+                xe = centroid + 2.0 * (xr - centroid)
+                fxe = _eval(xe)
+                if fxe < fxr:
+                    simplex[-1], fvals[-1] = xe, fxe
+                else:
+                    simplex[-1], fvals[-1] = xr, fxr
+            else:
+                xc = centroid + 0.5 * (simplex[-1] - centroid) if fxr >= fvals[-1] else centroid + 0.5 * (xr - centroid)
+                fxc = _eval(xc)
+                if fxc < min(fxr, fvals[-1]):
+                    simplex[-1], fvals[-1] = xc, fxc
+                else:
+                    for i in range(1, n + 1):
+                        simplex[i] = simplex[0] + 0.5 * (simplex[i] - simplex[0])
+                        fvals[i] = _eval(simplex[i])
+        order = np.argsort(fvals)
+        return OptimizeResult(simplex[order[0]], float(fvals[order[0]]), np.zeros(n), nit, nfev, False, "Max iterations reached")
+
+    if m_low in ("bfgs", "l-bfgs-b", "cg"):
+        f = _eval(x)
+        g = _grad(x)
+        h_inv = np.eye(n, dtype=np.float64)
+        s_hist: List[np.ndarray] = []
+        y_hist: List[np.ndarray] = []
+        d = -g
+        nit = 0
+        for nit in range(1, maxiter + 1):
+            # Projected gradient norm check when bounds are present
+            pg = np.clip(x - g, lo, hi) - x if bounds is not None else -g
+            if np.linalg.norm(pg, ord=np.inf) < tol:
+                return OptimizeResult(x, f, g, nit - 1, nfev, True, "Optimization terminated successfully")
+            if m_low == "bfgs":
+                d = -(h_inv @ g)
+            elif m_low == "l-bfgs-b":
+                q = g.copy()
+                alphas = []
+                for s_k, y_k in reversed(list(zip(s_hist, y_hist))):
+                    rho = 1.0 / max(1e-16, float(np.dot(y_k, s_k)))
+                    a_k = rho * float(np.dot(s_k, q))
+                    alphas.append(a_k)
+                    q = q - a_k * y_k
+                if y_hist:
+                    gamma = float(np.dot(s_hist[-1], y_hist[-1])) / max(1e-16, float(np.dot(y_hist[-1], y_hist[-1])))
+                    r = gamma * q
+                else:
+                    r = q
+                for (s_k, y_k), a_k in zip(zip(s_hist, y_hist), reversed(alphas)):
+                    rho = 1.0 / max(1e-16, float(np.dot(y_k, s_k)))
+                    b_k = rho * float(np.dot(y_k, r))
+                    r = r + s_k * (a_k - b_k)
+                d = -r
+            if np.dot(d, g) >= 0.0:
+                d = -g
+
+            # Armijo backtracking line search (with box projection if bounded)
+            alpha = 1.0
+            f_new = f
+            x_new = x
+            for _ in range(30):
+                cand = np.clip(x + alpha * d, lo, hi) if bounds is not None else (x + alpha * d)
+                f_new = _eval(cand)
+                if f_new <= f + 1e-4 * float(np.dot(g, cand - x)):
+                    x_new = cand
+                    break
+                alpha *= 0.5
+            else:
+                x_new = np.clip(x + alpha * d, lo, hi) if bounds is not None else (x + alpha * d)
+
+            s = x_new - x
+            if np.linalg.norm(s) < 1e-14:
+                return OptimizeResult(x_new, f_new, g, nit, nfev, True, "Step size converged")
+            g_new = _grad(x_new)
+            y = g_new - g
+            sy = float(np.dot(s, y))
+            if m_low == "bfgs" and sy > 1e-12:
+                rho = 1.0 / sy
+                i_mat = np.eye(n, dtype=np.float64)
+                v_mat = i_mat - rho * np.outer(s, y)
+                h_inv = v_mat @ h_inv @ v_mat.T + rho * np.outer(s, s)
+            elif m_low == "l-bfgs-b" and sy > 1e-12:
+                s_hist.append(s)
+                y_hist.append(y)
+                if len(s_hist) > 10:
+                    s_hist.pop(0)
+                    y_hist.pop(0)
+            elif m_low == "cg":
+                beta = max(0.0, float(np.dot(g_new, g_new - g)) / max(1e-16, float(np.dot(g, g))))
+                d = -g_new + beta * d
+
+            x, f, g = x_new, f_new, g_new
+        return OptimizeResult(x, f, g, nit, nfev, False, "Max iterations reached")
+
+    raise ValueError(f"Unknown optimization method '{method}'")
+
+
+def least_squares(
+    fun: Callable[[np.ndarray], Any],
+    x0: Any,
+    jac: Optional[Callable[[np.ndarray], Any]] = None,
+    tol: float = 1e-8,
+    max_nfev: int = 200,
+) -> OptimizeResult:
+    """Damped Levenberg-Marquardt nonlinear least squares minimizing 0.5 * ||fun(x)||^2."""
+    x = np.asarray(x0, dtype=np.float64).reshape(-1).copy()
+    n = x.size
+    nfev = 0
+
+    def _res(pt: np.ndarray) -> np.ndarray:
+        nonlocal nfev
+        nfev += 1
+        return np.asarray(fun(pt), dtype=np.float64).reshape(-1)
+
+    def _jac(pt: np.ndarray, r0: np.ndarray) -> np.ndarray:
+        nonlocal nfev
+        if jac is not None:
+            return np.asarray(jac(pt), dtype=np.float64)
+        j_mat = np.zeros((r0.size, n), dtype=np.float64)
+        for i in range(n):
+            h = 1e-7 * max(1.0, abs(float(pt[i])))
+            xp = pt.copy()
+            xp[i] += h
+            j_mat[:, i] = (_res(xp) - r0) / h
+        return j_mat
+
+    r = _res(x)
+    cost = 0.5 * float(np.dot(r, r))
+    lam = 1e-3
+    nit = 0
+    while nfev < max_nfev:
+        nit += 1
+        j_mat = _jac(x, r)
+        g = j_mat.T @ r
+        if np.linalg.norm(g, ord=np.inf) < tol:
+            return OptimizeResult(x, cost, g, nit - 1, nfev, True, "Gradient tolerance reached")
+        jtj = j_mat.T @ j_mat
+        diag = np.maximum(np.diag(jtj), 1e-8)
+        step = np.linalg.solve(jtj + lam * np.diag(diag), -g)
+        if np.linalg.norm(step) < tol * (1.0 + np.linalg.norm(x)):
+            return OptimizeResult(x, cost, g, nit, nfev, True, "Step tolerance reached")
+        x_new = x + step
+        r_new = _res(x_new)
+        cost_new = 0.5 * float(np.dot(r_new, r_new))
+        if cost_new < cost:
+            x, r, cost = x_new, r_new, cost_new
+            lam = max(lam * 0.3, 1e-12)
+        else:
+            lam = min(lam * 5.0, 1e12)
+    return OptimizeResult(x, cost, j_mat.T @ r, nit, nfev, False, "Max function evaluations reached")
+
+
+class Interp2D:
+    """Bilinear interpolation on a 2D rectilinear grid `(x, y, z)` with `z.shape == (len(x), len(y))`."""
+
+    def __init__(self, x: Any, y: Any, z: Any):
+        self.x = np.asarray(x, dtype=np.float64).reshape(-1)
+        self.y = np.asarray(y, dtype=np.float64).reshape(-1)
+        self.z = np.asarray(z, dtype=np.float64)
+        if self.x.size < 2 or self.y.size < 2:
+            raise ValueError("Interp2D requires at least 2 grid points per axis")
+        if np.any(np.diff(self.x) <= 0) or np.any(np.diff(self.y) <= 0):
+            raise ValueError("x and y grids must be strictly increasing")
+        if self.z.shape != (self.x.size, self.y.size):
+            raise ValueError(f"z shape {self.z.shape} != ({self.x.size}, {self.y.size})")
+
+    def __call__(self, x_q: Any, y_q: Any) -> np.ndarray:
+        xq = np.asarray(x_q, dtype=np.float64)
+        yq = np.asarray(y_q, dtype=np.float64)
+        ix = np.clip(np.searchsorted(self.x, xq, side="right") - 1, 0, self.x.size - 2)
+        iy = np.clip(np.searchsorted(self.y, yq, side="right") - 1, 0, self.y.size - 2)
+        tx = (xq - self.x[ix]) / (self.x[ix + 1] - self.x[ix])
+        ty = (yq - self.y[iy]) / (self.y[iy + 1] - self.y[iy])
+        z00 = self.z[ix, iy]
+        z10 = self.z[ix + 1, iy]
+        z01 = self.z[ix, iy + 1]
+        z11 = self.z[ix + 1, iy + 1]
+        return (
+            (1.0 - tx) * (1.0 - ty) * z00
+            + tx * (1.0 - ty) * z10
+            + (1.0 - tx) * ty * z01
+            + tx * ty * z11
+        )

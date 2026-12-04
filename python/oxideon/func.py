@@ -9,31 +9,64 @@ from .primitives import tensor, stack, unbind, _from_numpy, _to_np
 from .primitives import _AutogradModule, _FunctionalAutograd
 
 
+def _leaves(x: Any) -> List[_Tensor]:
+    """The tensors inside a nested dict / list / tuple, in a fixed order (dict keys in insertion order)."""
+    if isinstance(x, _Tensor):
+        return [x]
+    if isinstance(x, dict):
+        return [t for v in x.values() for t in _leaves(v)]
+    if isinstance(x, (list, tuple)):
+        return [t for v in x for t in _leaves(v)]
+    return []
+
+
+def _rebuild(x: Any, it: Any) -> Any:
+    """`x` with its tensors replaced, in `_leaves` order, by the values `it` yields."""
+    if isinstance(x, _Tensor):
+        return next(it)
+    if isinstance(x, dict):
+        return {k: _rebuild(v, it) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        items = [_rebuild(v, it) for v in x]
+        return type(x)(*items) if hasattr(x, "_fields") else type(x)(items)
+    return x
+
+
 def vmap(
     func: Callable[..., Any],
     in_dims: Union[int, Tuple[Optional[int], ...]] = 0,
     out_dims: int = 0,
+    randomness: str = "error",
+    *,
+    chunk_size: Optional[int] = None,
 ) -> Callable[..., Any]:
-    """Vectorizing map that batches execution of `func` across dimension `in_dims`."""
+    """Vectorizing map that batches execution of `func` across dimension `in_dims`. Arguments may be tensors or nested
+    dicts / lists / tuples of tensors (each tensor is sliced along its mapped dim), as in the reference library.
+    `chunk_size` and `randomness` are accepted for compatibility (the map runs one sample at a time)."""
     @functools.wraps(func)
     def _vmapped(*args, **kwargs):
         if not args:
             return func(**kwargs)
 
         if isinstance(in_dims, int):
-            norm_in_dims = tuple(in_dims if isinstance(a, _Tensor) else None for a in args)
+            norm_in_dims = tuple(in_dims if _leaves(a) else None for a in args)
         else:
             if len(in_dims) != len(args):
                 raise ValueError(f"in_dims length ({len(in_dims)}) must match args length ({len(args)})")
             norm_in_dims = in_dims
 
+        def axis(t, dim):
+            d = dim if dim >= 0 else dim + len(t.shape)
+            if d < 0 or d >= len(t.shape):
+                raise ValueError(f"in_dims {dim} is out of bounds for tensor of rank {len(t.shape)}")
+            return d
+
         batch_size = None
         for a, dim in zip(args, norm_in_dims):
-            if isinstance(a, _Tensor) and dim is not None:
-                dim_idx = dim if dim >= 0 else dim + len(a.shape)
-                if dim_idx < 0 or dim_idx >= len(a.shape):
-                    raise ValueError(f"in_dims {dim} is out of bounds for tensor of rank {len(a.shape)}")
-                curr_bs = a.shape[dim_idx]
+            if dim is None:
+                continue
+            for leaf in _leaves(a):
+                curr_bs = leaf.shape[axis(leaf, dim)]
                 if batch_size is None:
                     batch_size = curr_bs
                 elif batch_size != curr_bs:
@@ -42,26 +75,51 @@ def vmap(
         if batch_size is None:
             return func(*args, **kwargs)
 
+        def take(t, dim, i):
+            slc = [slice(None)] * len(t.shape)
+            slc[axis(t, dim)] = i
+            return t[tuple(slc)]
+
         results = []
         for i in range(batch_size):
-            slice_args = []
-            for a, dim in zip(args, norm_in_dims):
-                if isinstance(a, _Tensor) and dim is not None:
-                    dim_idx = dim if dim >= 0 else dim + len(a.shape)
-                    slc = [slice(None)] * len(a.shape)
-                    slc[dim_idx] = i
-                    slice_args.append(a[tuple(slc)])
-                else:
-                    slice_args.append(a)
+            slice_args = [a if dim is None else _rebuild(a, iter([take(t, dim, i) for t in _leaves(a)]))
+                          for a, dim in zip(args, norm_in_dims)]
             results.append(func(*slice_args, **kwargs))
 
-        if isinstance(results[0], tuple):
-            return tuple(stack([r[j] for r in results], dim=out_dims) for j in range(len(results[0])))
-        elif isinstance(results[0], _Tensor):
-            return stack(results, dim=out_dims)
+        first = results[0]
+        if isinstance(first, (_Tensor, dict, list, tuple)) and _leaves(first):
+            n = len(_leaves(first))
+            cols = [[_leaves(r)[j] for r in results] for j in range(n)]
+            return _rebuild(first, iter(stack(c, dim=out_dims) for c in cols))
         return results
 
     return _vmapped
+
+
+def _differentiable_args(args: Tuple[Any, ...], arg_indices: Tuple[int, ...]) -> Tuple[List[Any], List[List[_Tensor]]]:
+    """`args` with every tensor in the differentiated arguments (tensors or nested dicts / lists / tuples of them)
+    made a leaf that requires grad, and the leaves per differentiated argument."""
+    prepared = list(args)
+    leaves_per_arg = []
+    for i in arg_indices:
+        leaves = [t if t.requires_grad else t.clone().detach().requires_grad_(True) for t in _leaves(args[i])]
+        if not leaves:
+            raise TypeError(f"grad: argument {i} holds no tensor to differentiate")
+        prepared[i] = _rebuild(args[i], iter(leaves))
+        leaves_per_arg.append(leaves)
+    return prepared, leaves_per_arg
+
+
+def _grads_like(out: Any, args: Tuple[Any, ...], arg_indices: Tuple[int, ...], leaves_per_arg: List[List[_Tensor]],
+                create_graph: bool) -> List[Any]:
+    """d out / d (each differentiated argument), in the argument's own structure; unused tensors get zeros."""
+    flat = [t for ls in leaves_per_arg for t in ls]
+    grads = list(_AutogradModule.grad(out, flat, create_graph=create_graph, allow_unused=True, materialize_grads=True))
+    res, k = [], 0
+    for i, ls in zip(arg_indices, leaves_per_arg):
+        res.append(_rebuild(args[i], iter(grads[k:k + len(ls)])))
+        k += len(ls)
+    return res
 
 
 def grad(
@@ -70,33 +128,22 @@ def grad(
     has_aux: bool = False,
     create_graph: bool = True,
 ) -> Callable[..., Any]:
-    """Returns a function that computes the gradient of `func` w.r.t specified arguments."""
+    """Returns a function that computes the gradient of `func` w.r.t specified arguments. An argument may be a tensor
+    or a nested dict / list / tuple of tensors (a parameter dict, as in `grad(lambda p: call_with_weights(m, p, x))`);
+    its gradient has the same structure."""
     @functools.wraps(func)
     def _grad_fn(*args, **kwargs):
-        arg_indices = (argnums,) if isinstance(argnums, int) else argnums
-        diff_args = []
-        for i, a in enumerate(args):
-            if i in arg_indices and isinstance(a, _Tensor):
-                diff_args.append(a if a.requires_grad else a.clone().detach().requires_grad_(True))
-            else:
-                diff_args.append(a)
-
-        raw_out = func(*diff_args, **kwargs)
+        arg_indices = (argnums,) if isinstance(argnums, int) else tuple(argnums)
+        prepared, leaves = _differentiable_args(args, arg_indices)
+        raw_out = func(*prepared, **kwargs)
         if has_aux:
             if not isinstance(raw_out, tuple) or len(raw_out) != 2:
                 raise ValueError("When has_aux=True, func must return a pair (loss, aux)")
             out, aux = raw_out
         else:
             out, aux = raw_out, None
-
-        target_inps = [diff_args[i] for i in arg_indices]
-        from .oxideon import grad as _native_grad
-        try:
-            grads = _native_grad([out], target_inps, create_graph=create_graph)
-        except Exception:
-            grads = _AutogradModule.grad(out, target_inps, create_graph=create_graph)
-
-        g_out = grads[0] if isinstance(argnums, int) else grads
+        g = _grads_like(out, args, arg_indices, leaves, create_graph)
+        g_out = g[0] if isinstance(argnums, int) else tuple(g)
         if has_aux:
             return g_out, aux
         return g_out
@@ -110,33 +157,20 @@ def value_and_grad(
     has_aux: bool = False,
     create_graph: bool = True,
 ) -> Callable[..., Tuple[Any, Any]]:
-    """Returns a function that computes both the output and gradient of `func`."""
+    """Returns a function that computes both the output and gradient of `func` (arguments as in `grad`)."""
     @functools.wraps(func)
     def _vag_fn(*args, **kwargs):
-        arg_indices = (argnums,) if isinstance(argnums, int) else argnums
-        diff_args = []
-        for i, a in enumerate(args):
-            if i in arg_indices and isinstance(a, _Tensor):
-                diff_args.append(a if a.requires_grad else a.clone().detach().requires_grad_(True))
-            else:
-                diff_args.append(a)
-
-        raw_out = func(*diff_args, **kwargs)
+        arg_indices = (argnums,) if isinstance(argnums, int) else tuple(argnums)
+        prepared, leaves = _differentiable_args(args, arg_indices)
+        raw_out = func(*prepared, **kwargs)
         if has_aux:
             if not isinstance(raw_out, tuple) or len(raw_out) != 2:
                 raise ValueError("When has_aux=True, func must return a pair (loss, aux)")
             out, aux = raw_out
         else:
             out, aux = raw_out, None
-
-        target_inps = [diff_args[i] for i in arg_indices]
-        from .oxideon import grad as _native_grad
-        try:
-            grads = _native_grad([out], target_inps, create_graph=create_graph)
-        except Exception:
-            grads = _AutogradModule.grad(out, target_inps, create_graph=create_graph)
-
-        g_out = grads[0] if isinstance(argnums, int) else grads
+        g = _grads_like(out, args, arg_indices, leaves, create_graph)
+        g_out = g[0] if isinstance(argnums, int) else tuple(g)
         if has_aux:
             return (out, aux), g_out
         return out, g_out
@@ -144,12 +178,38 @@ def value_and_grad(
     return _vag_fn
 
 
-def jacrev(func: Callable[..., Any], argnums: Union[int, Tuple[int, ...]] = 0) -> Callable[..., Any]:
-    """Computes the Jacobian using reverse-mode automatic differentiation."""
+def _with_args(func: Callable[..., Any], args: Tuple[Any, ...], kwargs: Dict[str, Any], argnums: Any,
+               aux_box: Optional[list] = None) -> Tuple[Callable[..., Any], Any]:
+    """`func` as a function of only the `argnums` arguments (the others fixed at `args`), plus those inputs. With
+    `aux_box`, `func` returns `(output, aux)` and the aux of the first call is stored in the box."""
+    idx = (argnums,) if isinstance(argnums, int) else tuple(argnums)
+
+    def g(*inps):
+        full = list(args)
+        for i, v in zip(idx, inps):
+            full[i] = v
+        out = func(*full, **kwargs)
+        if aux_box is not None:
+            if not isinstance(out, tuple) or len(out) != 2:
+                raise ValueError("When has_aux=True, func must return a pair (output, aux)")
+            if not aux_box:
+                aux_box.append(out[1])
+            return out[0]
+        return out
+    inputs = args[argnums] if isinstance(argnums, int) else tuple(args[i] for i in idx)
+    return g, inputs
+
+
+def jacrev(func: Callable[..., Any], argnums: Union[int, Tuple[int, ...]] = 0, *, has_aux: bool = False,
+           chunk_size: Optional[int] = None) -> Callable[..., Any]:
+    """Computes the Jacobian using reverse-mode automatic differentiation. The arguments not in `argnums` are passed
+    through unchanged (they used to be dropped); `has_aux=True` returns `(jacobian, aux)`."""
     @functools.wraps(func)
     def _jacrev_fn(*args, **kwargs):
-        inputs = args[argnums] if isinstance(argnums, int) else tuple(args[i] for i in argnums)
-        return _FunctionalAutograd.jacobian(lambda *inps: func(*inps, **kwargs), inputs)
+        box: Optional[list] = [] if has_aux else None
+        g, inputs = _with_args(func, args, kwargs, argnums, box)
+        jac = _FunctionalAutograd.jacobian(g, inputs)
+        return (jac, box[0] if box else None) if has_aux else jac
     return _jacrev_fn
 
 
@@ -157,15 +217,33 @@ jacfwd = jacrev
 
 
 def hessian(func: Callable[..., Any], argnums: Union[int, Tuple[int, ...]] = 0) -> Callable[..., Any]:
-    """Computes the Hessian matrix of a scalar function."""
+    """Computes the Hessian matrix of a scalar function (the arguments not in `argnums` are passed through)."""
     @functools.wraps(func)
     def _hessian_fn(*args, **kwargs):
-        inputs = args[argnums] if isinstance(argnums, int) else tuple(args[i] for i in argnums)
-        return _FunctionalAutograd.hessian(lambda *inps: func(*inps, **kwargs), inputs)
+        g, inputs = _with_args(func, args, kwargs, argnums)
+        return _FunctionalAutograd.hessian(g, inputs)
     return _hessian_fn
 
 
-vjp = _FunctionalAutograd.vjp
+def vjp(func: Callable[..., Any], *primals: Any, has_aux: bool = False, **legacy: Any) -> Tuple[Any, ...]:
+    """`(output, vjp_fn)` as in the reference library's `func.vjp`: `vjp_fn(cotangent)` returns the vector-Jacobian
+    product for each primal (a tuple). With `has_aux=True`, `func` returns `(output, aux)` and the result is
+    `(output, vjp_fn, aux)`. The earlier `autograd.functional` form, `vjp(func, inputs, v=...)`, is still accepted
+    when `v`, `create_graph` or `strict` is given by keyword."""
+    if legacy:
+        return _FunctionalAutograd.vjp(func, *primals, **legacy)
+    leaves = [p if p.requires_grad else p.clone().detach().requires_grad_(True) for p in primals]
+    raw = func(*leaves)
+    out, aux = (raw[0], raw[1]) if has_aux else (raw, None)
+
+    def vjp_fn(*cotangents: Any) -> Tuple[Any, ...]:
+        outs = list(out) if isinstance(out, (tuple, list)) else [out]
+        cts = list(cotangents[0]) if len(cotangents) == 1 and isinstance(cotangents[0], (tuple, list)) else list(cotangents)
+        if len(cts) != len(outs):
+            raise ValueError(f"vjp_fn: expected {len(outs)} cotangent(s), got {len(cts)}")
+        return tuple(_AutogradModule.grad(outs, leaves, grad_outputs=cts, retain_graph=True, allow_unused=True,
+                                          materialize_grads=True))
+    return (out, vjp_fn, aux) if has_aux else (out, vjp_fn)
 
 
 def jvp(

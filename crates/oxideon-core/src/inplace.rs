@@ -93,7 +93,7 @@ impl Tensor {
 
     /// Fills with samples of `U(low, high)`.
     pub fn uniform_(&self, low: f64, high: f64) -> Result<&Self> {
-        let u = Tensor::rand_uniform(self.shape(), low as f32, high as f32)?.to_dtype(self.dtype())?.to_device(&self.device())?;
+        let u = Tensor::rand_uniform_with(self.shape(), low, high, self.dtype(), &self.device())?;
         self.write_inplace("uniform_", &u)
     }
 

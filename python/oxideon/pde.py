@@ -13,6 +13,7 @@ from typing import Tuple, Optional, Any, Callable
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
+from .tensor_utils import _coerce_same_dtype as _coerce
 from .nn import Module
 
 
@@ -35,12 +36,7 @@ class PINNLoss(Module):
         pde_residual: Any,
     ) -> _Tensor:
         """Computes: L = data_weight * MSE(pred, true) + pde_weight * mean(pde_residual^2)."""
-        if not isinstance(pred_data, _Tensor):
-            pred_data = _from_numpy(np.ascontiguousarray(pred_data, dtype=np.float32))
-        if not isinstance(true_data, _Tensor):
-            true_data = _from_numpy(np.ascontiguousarray(true_data, dtype=np.float32))
-        if not isinstance(pde_residual, _Tensor):
-            pde_residual = _from_numpy(np.ascontiguousarray(pde_residual, dtype=np.float32))
+        pred_data, true_data, pde_residual = _coerce(pred_data, true_data, pde_residual)
 
         if pred_data.shape != true_data.shape:
             raise ValueError(f"Data shape mismatch: pred_data {pred_data.shape} != true_data {true_data.shape}")
@@ -58,19 +54,10 @@ def heat_equation_residual(
     """Computes Heat equation residual: R = u_t - alpha * u_xx."""
     if alpha < 0.0:
         raise ValueError(f"alpha must be >= 0, got {alpha}")
-    if isinstance(u_t, _Tensor) or isinstance(u_xx, _Tensor):
-        t_ut = u_t if isinstance(u_t, _Tensor) else _from_numpy(np.ascontiguousarray(u_t, dtype=np.float32))
-        t_uxx = u_xx if isinstance(u_xx, _Tensor) else _from_numpy(np.ascontiguousarray(u_xx, dtype=np.float32))
-        if t_ut.shape != t_uxx.shape:
-            raise ValueError(f"Shape mismatch: u_t shape {t_ut.shape} != u_xx shape {t_uxx.shape}")
-        return t_ut - (t_uxx * float(alpha))
-
-    ut = np.asarray(u_t, dtype=np.float32)
-    uxx = np.asarray(u_xx, dtype=np.float32)
-    if ut.shape != uxx.shape:
-        raise ValueError(f"Shape mismatch: u_t shape {ut.shape} != u_xx shape {uxx.shape}")
-    res = ut - alpha * uxx
-    return _from_numpy(np.ascontiguousarray(res, dtype=np.float32))
+    t_ut, t_uxx = _coerce(u_t, u_xx)
+    if t_ut.shape != t_uxx.shape:
+        raise ValueError(f"Shape mismatch: u_t shape {t_ut.shape} != u_xx shape {t_uxx.shape}")
+    return t_ut - (t_uxx * float(alpha))
 
 
 def wave_equation_residual(
@@ -79,19 +66,10 @@ def wave_equation_residual(
     """Computes Wave equation residual: R = u_tt - c^2 * u_xx."""
     if c <= 0.0:
         raise ValueError(f"c must be > 0, got {c}")
-    if isinstance(u_tt, _Tensor) or isinstance(u_xx, _Tensor):
-        t_utt = u_tt if isinstance(u_tt, _Tensor) else _from_numpy(np.ascontiguousarray(u_tt, dtype=np.float32))
-        t_uxx = u_xx if isinstance(u_xx, _Tensor) else _from_numpy(np.ascontiguousarray(u_xx, dtype=np.float32))
-        if t_utt.shape != t_uxx.shape:
-            raise ValueError(f"Shape mismatch: u_tt shape {t_utt.shape} != u_xx shape {t_uxx.shape}")
-        return t_utt - (t_uxx * float(c ** 2))
-
-    utt = np.asarray(u_tt, dtype=np.float32)
-    uxx = np.asarray(u_xx, dtype=np.float32)
-    if utt.shape != uxx.shape:
-        raise ValueError(f"Shape mismatch: u_tt shape {utt.shape} != u_xx shape {uxx.shape}")
-    res = utt - (c**2) * uxx
-    return _from_numpy(np.ascontiguousarray(res, dtype=np.float32))
+    t_utt, t_uxx = _coerce(u_tt, u_xx)
+    if t_utt.shape != t_uxx.shape:
+        raise ValueError(f"Shape mismatch: u_tt shape {t_utt.shape} != u_xx shape {t_uxx.shape}")
+    return t_utt - (t_uxx * float(c ** 2))
 
 
 def burgers_equation_residual(
@@ -100,29 +78,12 @@ def burgers_equation_residual(
     """Computes Burgers' equation residual: R = u_t + u * u_x - nu * u_xx."""
     if nu < 0.0:
         raise ValueError(f"nu must be >= 0, got {nu}")
-    if any(isinstance(x, _Tensor) for x in (u, u_t, u_x, u_xx)):
-        t_u = u if isinstance(u, _Tensor) else _from_numpy(np.ascontiguousarray(u, dtype=np.float32))
-        t_ut = u_t if isinstance(u_t, _Tensor) else _from_numpy(np.ascontiguousarray(u_t, dtype=np.float32))
-        t_ux = u_x if isinstance(u_x, _Tensor) else _from_numpy(np.ascontiguousarray(u_x, dtype=np.float32))
-        t_uxx = u_xx if isinstance(u_xx, _Tensor) else _from_numpy(np.ascontiguousarray(u_xx, dtype=np.float32))
-        if not (t_u.shape == t_ut.shape == t_ux.shape == t_uxx.shape):
-            raise ValueError(
-                f"Shape mismatch across Burgers' inputs: u={t_u.shape}, u_t={t_ut.shape}, u_x={t_ux.shape}, u_xx={t_uxx.shape}"
-            )
-        return t_ut + (t_u * t_ux) - (t_uxx * float(nu))
-
-    u_arr = np.asarray(u, dtype=np.float32)
-    ut = np.asarray(u_t, dtype=np.float32)
-    ux = np.asarray(u_x, dtype=np.float32)
-    uxx = np.asarray(u_xx, dtype=np.float32)
-
-    if not (u_arr.shape == ut.shape == ux.shape == uxx.shape):
+    t_u, t_ut, t_ux, t_uxx = _coerce(u, u_t, u_x, u_xx)
+    if not (list(t_u.shape) == list(t_ut.shape) == list(t_ux.shape) == list(t_uxx.shape)):
         raise ValueError(
-            f"Shape mismatch across Burgers' inputs: u={u_arr.shape}, u_t={ut.shape}, u_x={ux.shape}, u_xx={uxx.shape}"
+            f"Shape mismatch across Burgers' inputs: u={t_u.shape}, u_t={t_ut.shape}, u_x={t_ux.shape}, u_xx={t_uxx.shape}"
         )
-
-    res = ut + u_arr * ux - nu * uxx
-    return _from_numpy(np.ascontiguousarray(res, dtype=np.float32))
+    return t_ut + (t_u * t_ux) - (t_uxx * float(nu))
 
 
 def navier_stokes_2d_residual(
@@ -149,23 +110,8 @@ def navier_stokes_2d_residual(
     if nu < 0.0:
         raise ValueError(f"nu must be >= 0, got {nu}")
 
-    def _to_t(val):
-        return val if isinstance(val, _Tensor) else _from_numpy(np.ascontiguousarray(val, dtype=np.float32))
-
-    t_u = _to_t(u)
-    t_v = _to_t(v)
-    t_ut = _to_t(u_t)
-    t_vt = _to_t(v_t)
-    t_ux = _to_t(u_x)
-    t_uy = _to_t(u_y)
-    t_vx = _to_t(v_x)
-    t_vy = _to_t(v_y)
-    t_uxx = _to_t(u_xx)
-    t_uyy = _to_t(u_yy)
-    t_vxx = _to_t(v_xx)
-    t_vyy = _to_t(v_yy)
-    t_px = _to_t(p_x)
-    t_py = _to_t(p_y)
+    (t_u, t_v, t_ut, t_vt, t_ux, t_uy, t_vx, t_vy, t_uxx, t_uyy, t_vxx, t_vyy, t_px, t_py) = _coerce(
+        u, v, u_t, v_t, u_x, u_y, v_x, v_y, u_xx, u_yy, v_xx, v_yy, p_x, p_y)
     terms = {"u": t_u, "v": t_v, "u_t": t_ut, "v_t": t_vt, "u_x": t_ux, "u_y": t_uy, "v_x": t_vx, "v_y": t_vy,
              "u_xx": t_uxx, "u_yy": t_uyy, "v_xx": t_vxx, "v_yy": t_vyy, "p_x": t_px, "p_y": t_py}
     shapes = {name: list(t.shape) for name, t in terms.items()}
@@ -185,8 +131,7 @@ def navier_stokes_2d_residual(
 def navier_stokes_2d_continuity(u_x: Any, v_y: Any) -> _Tensor:
     """Incompressibility residual R = u_x + v_y (zero divergence); add mean(R^2) to the PINN loss next to the
     momentum residuals, which alone do not enforce mass conservation."""
-    t_ux = u_x if isinstance(u_x, _Tensor) else _from_numpy(np.ascontiguousarray(u_x, dtype=np.float32))
-    t_vy = v_y if isinstance(v_y, _Tensor) else _from_numpy(np.ascontiguousarray(v_y, dtype=np.float32))
+    t_ux, t_vy = _coerce(u_x, v_y)
     if list(t_ux.shape) != list(t_vy.shape):
         raise ValueError(f"Shape mismatch: u_x {t_ux.shape} != v_y {t_vy.shape}")
     return t_ux + t_vy

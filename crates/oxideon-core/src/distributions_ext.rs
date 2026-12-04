@@ -11,7 +11,7 @@ use crate::distributions::{Laplace, Normal};
 use crate::error::{Error, Result};
 use crate::layout::broadcast_shapes;
 use crate::rng;
-use crate::special::{float_dtype, gammainc_f64, unary};
+use crate::special::{float_dtype, gammainc_f64};
 use crate::tensor::Tensor;
 use std::f64::consts::{E, PI, TAU};
 
@@ -121,7 +121,7 @@ fn standard_gamma(alpha: &Tensor) -> Result<Tensor> {
     // `unary` maps elementwise, so feed the pre-drawn samples through an index
     let idx = std::cell::Cell::new(0usize);
     let samples = z.clone();
-    unary(
+    crate::special::unary_fixed_output(
         alpha,
         "standard_gamma",
         move |_| {

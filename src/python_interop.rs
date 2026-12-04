@@ -53,6 +53,27 @@ fn cast_slice<T>(bytes: &[u8]) -> Option<&[T]> {
 
 /// Converts an arbitrary Python array or sequence into an Oxideon [`PyTensor`].
 #[cfg(feature = "python")]
+/// The `n` elements of a C-contiguous native-order ndarray, borrowed from its buffer (valid while `array` is alive and
+/// the GIL is held), or `None` when the data pointer is not aligned for `T` (a misaligned view takes the copying path).
+fn np_buffer<'a, T: Copy>(array: &'a Bound<'_, PyAny>, n: usize) -> PyResult<Option<&'a [T]>> {
+    if n == 0 {
+        return Ok(Some(&[]));
+    }
+    let c_contig: bool = array.getattr("flags")?.get_item("C_CONTIGUOUS")?.extract()?;
+    let itemsize: usize = array.getattr("itemsize")?.extract()?;
+    let nbytes: usize = array.getattr("nbytes")?.extract()?;
+    if !c_contig || itemsize != std::mem::size_of::<T>() || nbytes != n * itemsize {
+        return Ok(None);
+    }
+    let ptr: usize = array.getattr("__array_interface__")?.get_item("data")?.get_item(0)?.extract()?;
+    if ptr == 0 || ptr % std::mem::align_of::<T>() != 0 {
+        return Ok(None);
+    }
+    // SAFETY: a live, C-contiguous ndarray of `n` items of `size_of::<T>()` bytes at an aligned, non-null address; every
+    // bit pattern is a valid `T` for the integer and float types this is called with
+    Ok(Some(unsafe { std::slice::from_raw_parts(ptr as *const T, n) }))
+}
+
 pub fn from_numpy_impl(
     py: Python<'_>,
     array: &Bound<'_, PyAny>,
@@ -94,6 +115,38 @@ pub fn from_numpy_impl(
             ndarray.call_method1("astype", (dt,))?
         }
     };
+
+    // the common dtypes are read straight from the array's buffer (aligned, C-contiguous, native order by now): the
+    // `tobytes()` copy into a fresh bytes object cost as much as the upload itself
+    let n: usize = shape.iter().product();
+    macro_rules! in_place {
+        ($t:ty) => {
+            if let Some(data) = np_buffer::<$t>(&ndarray, n)? {
+                let inner = Tensor::from_slice_on(data, &shape, &dev).map_err(to_py_err)?;
+                return Ok(PyTensor { inner });
+            }
+        };
+    }
+    match dtype_name.as_str() {
+        "float32" => in_place!(f32),
+        "float64" => in_place!(f64),
+        "int64" => in_place!(i64),
+        "int32" => in_place!(i32),
+        "uint8" => in_place!(u8),
+        // int8 / int16 keep their widening to int32 below (deliberate)
+        // the crate's f16 is a transparent u16 holding the IEEE binary16 bits, NumPy's float16 layout (it went through
+        // an f32 copy and a cast)
+        "float16" => in_place!(crate::dtype::f16),
+        "bool" => {
+            // read as bytes and normalized (a reinterpreted uint8 view can hold values other than 0 / 1)
+            if let Some(b) = np_buffer::<u8>(&ndarray, n)? {
+                let data: Vec<bool> = b.iter().map(|&v| v != 0).collect();
+                let inner = Tensor::from_slice_on(&data, &shape, &dev).map_err(to_py_err)?;
+                return Ok(PyTensor { inner });
+            }
+        }
+        _ => {}
+    }
 
     let inner = match dtype_name.as_str() {
         "float32" => {

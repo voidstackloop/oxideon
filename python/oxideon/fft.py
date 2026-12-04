@@ -27,7 +27,30 @@ def _to_complex_np(x: Any) -> np.ndarray:
     arr = _to_np(x)
     if arr.ndim > 0 and arr.shape[-1] == 2:
         return arr[..., 0] + 1j * arr[..., 1]
-    return arr.astype(np.complex64)
+    return arr.astype(np.complex128 if arr.dtype == np.float64 else np.complex64)
+
+
+def _real_dt(src: np.ndarray) -> Any:
+    """float64 results for float64 / complex128 sources (they were all rounded to float32), else float32."""
+    return np.float64 if np.asarray(src).dtype in (np.float64, np.complex128) else np.float32
+
+
+def _out_r(res: np.ndarray, src: np.ndarray) -> _Tensor:
+    return _from_numpy(_contig(res.real, dtype=_real_dt(src)))
+
+
+def _out_c(res: np.ndarray, input: Any, src: np.ndarray) -> Any:
+    """A complex numpy result: a complex tensor for complex input (fft2 / fftn / ... returned (real, imag) pairs),
+    otherwise (real, imag) pairs in the last dimension, in the source's precision."""
+    dt = _real_dt(src)
+    if hasattr(input, "is_complex") and input.is_complex():
+        from .primitives import complex as _make_complex
+        r, i = _from_numpy(_contig(res.real, dtype=dt)), _from_numpy(_contig(res.imag, dtype=dt))
+        dev = getattr(input, "device", None)
+        if dev is not None:
+            r, i = r.to(dev), i.to(dev)
+        return _make_complex(r, i)
+    return _from_numpy(_contig(np.stack([res.real, res.imag], axis=-1), dtype=dt))
 
 
 def _norm_scale(n: int, norm: Optional[str], inverse: bool) -> float:
@@ -131,17 +154,7 @@ def fft(
         return _fft_1d_rust(input, n=n, dim=dim, norm=norm, inverse=False)
     arr = _to_complex_np(input)
     res = np.fft.fft(arr, n=n, axis=dim, norm=norm)
-    if hasattr(input, "is_complex") and input.is_complex():
-        from .primitives import complex as _make_complex
-        r = _from_numpy(_contig(res.real, dtype=np.float32))
-        i = _from_numpy(_contig(res.imag, dtype=np.float32))
-        dev = getattr(input, "device", None)
-        if dev is not None:
-            r = r.to(dev)
-            i = i.to(dev)
-        return _make_complex(r, i)
-    stacked = np.stack([res.real, res.imag], axis=-1)
-    return _from_numpy(_contig(stacked, dtype=np.float32))
+    return _out_c(res, input, arr)
 
 
 def ifft(
@@ -155,17 +168,7 @@ def ifft(
         return _fft_1d_rust(input, n=n, dim=dim, norm=norm, inverse=True)
     arr = _to_complex_np(input)
     res = np.fft.ifft(arr, n=n, axis=dim, norm=norm)
-    if hasattr(input, "is_complex") and input.is_complex():
-        from .primitives import complex as _make_complex
-        r = _from_numpy(_contig(res.real, dtype=np.float32))
-        i = _from_numpy(_contig(res.imag, dtype=np.float32))
-        dev = getattr(input, "device", None)
-        if dev is not None:
-            r = r.to(dev)
-            i = i.to(dev)
-        return _make_complex(r, i)
-    stacked = np.stack([res.real, res.imag], axis=-1)
-    return _from_numpy(_contig(stacked, dtype=np.float32))
+    return _out_c(res, input, arr)
 
 
 def rfft(
@@ -175,12 +178,16 @@ def rfft(
     norm: Optional[str] = None,
 ) -> _Tensor:
     """Computes the 1D discrete Fourier transform of real input, returning one-sided spectrum [..., 2]."""
-    if isinstance(input, _Tensor) and input.requires_grad and (dim == -1 or dim == input.ndim - 1):
+    if isinstance(input, _Tensor) and input.ndim >= 1 and (dim == -1 or dim == input.ndim - 1) \
+            and str(input.dtype) in ("f16", "bf16", "f32", "f64"):
+        # native one-sided transform (rows in parallel, any length, closed-form backward), with or without a gradient;
+        # the no-gradient path went through numpy in f64 and the gradient path transformed the full two-sided spectrum
         in_len = input.shape[-1]
         n_fft = in_len if n is None else int(n)
-        x = _resize_along_axis(input, input.ndim - 1, n_fft)
-        full = x.rfft()
-        out = full.narrow(full.ndim - 2, 0, n_fft // 2 + 1)
+        if n_fft < 1:
+            raise ValueError(f"rfft: invalid number of data points ({n_fft}) specified")
+        from .oxideon import _rfft_onesided
+        out = _rfft_onesided(_resize_along_axis(input, input.ndim - 1, n_fft))
         scale = _norm_scale(n_fft, norm, inverse=False)
         if scale != 1.0:
             out = out * scale
@@ -188,8 +195,7 @@ def rfft(
 
     arr = _to_np(input)
     res = np.fft.rfft(arr, n=n, axis=dim, norm=norm)
-    stacked = np.stack([res.real, res.imag], axis=-1)
-    return _from_numpy(_contig(stacked, dtype=np.float32))
+    return _out_c(res, input, arr)
 
 
 def irfft(
@@ -222,7 +228,7 @@ def irfft(
 
     arr = _to_complex_np(input)
     res = np.fft.irfft(arr, n=n, axis=dim, norm=norm)
-    return _from_numpy(_contig(res, dtype=np.float32))
+    return _out_r(res, arr)
 
 
 def fft2(
@@ -244,8 +250,7 @@ def fft2(
         return _fft_1d_rust(out, n=s0, dim=d0, norm=norm, inverse=False)
     arr = _to_complex_np(input)
     res = np.fft.fft2(arr, s=s, axes=dim, norm=norm)
-    stacked = np.stack([res.real, res.imag], axis=-1)
-    return _from_numpy(_contig(stacked, dtype=np.float32))
+    return _out_c(res, input, arr)
 
 
 def ifft2(
@@ -267,8 +272,7 @@ def ifft2(
         return _fft_1d_rust(out, n=s0, dim=d0, norm=norm, inverse=True)
     arr = _to_complex_np(input)
     res = np.fft.ifft2(arr, s=s, axes=dim, norm=norm)
-    stacked = np.stack([res.real, res.imag], axis=-1)
-    return _from_numpy(_contig(stacked, dtype=np.float32))
+    return _out_c(res, input, arr)
 
 
 def rfft2(
@@ -284,8 +288,7 @@ def rfft2(
         return _fft_1d_rust(x, n=s0, dim=-2, norm=norm, inverse=False)
     arr = _to_np(input)
     res = np.fft.rfft2(arr, s=s, axes=dim, norm=norm)
-    stacked = np.stack([res.real, res.imag], axis=-1)
-    return _from_numpy(_contig(stacked, dtype=np.float32))
+    return _out_c(res, input, arr)
 
 
 def irfft2(
@@ -297,7 +300,7 @@ def irfft2(
     """Computes the inverse of rfft2, returning a purely real-valued tensor."""
     arr = _to_complex_np(input)
     res = np.fft.irfft2(arr, s=s, axes=dim, norm=norm)
-    return _from_numpy(_contig(res, dtype=np.float32))
+    return _out_r(res, arr)
 
 
 def fftn(
@@ -309,8 +312,7 @@ def fftn(
     """Computes the N-dimensional discrete Fourier transform of input."""
     arr = _to_complex_np(input)
     res = np.fft.fftn(arr, s=s, axes=dim, norm=norm)
-    stacked = np.stack([res.real, res.imag], axis=-1)
-    return _from_numpy(_contig(stacked, dtype=np.float32))
+    return _out_c(res, input, arr)
 
 
 def ifftn(
@@ -322,8 +324,7 @@ def ifftn(
     """Computes the N-dimensional inverse discrete Fourier transform of input."""
     arr = _to_complex_np(input)
     res = np.fft.ifftn(arr, s=s, axes=dim, norm=norm)
-    stacked = np.stack([res.real, res.imag], axis=-1)
-    return _from_numpy(_contig(stacked, dtype=np.float32))
+    return _out_c(res, input, arr)
 
 
 def rfftn(
@@ -335,8 +336,7 @@ def rfftn(
     """Computes the N-dimensional discrete Fourier transform of real input."""
     arr = _to_np(input)
     res = np.fft.rfftn(arr, s=s, axes=dim, norm=norm)
-    stacked = np.stack([res.real, res.imag], axis=-1)
-    return _from_numpy(_contig(stacked, dtype=np.float32))
+    return _out_c(res, input, arr)
 
 
 def irfftn(
@@ -348,7 +348,7 @@ def irfftn(
     """Computes the inverse of rfftn, returning a purely real-valued tensor."""
     arr = _to_complex_np(input)
     res = np.fft.irfftn(arr, s=s, axes=dim, norm=norm)
-    return _from_numpy(_contig(res, dtype=np.float32))
+    return _out_r(res, arr)
 
 
 def hfft(
@@ -360,7 +360,7 @@ def hfft(
     """Computes the 1D discrete Fourier transform of an Hermitian symmetric input."""
     arr = _to_complex_np(input)
     res = np.fft.hfft(arr, n=n, axis=dim, norm=norm)
-    return _from_numpy(_contig(res, dtype=np.float32))
+    return _out_r(res, arr)
 
 
 def ihfft(
@@ -372,20 +372,21 @@ def ihfft(
     """Computes the inverse of hfft."""
     arr = _to_np(input)
     res = np.fft.ihfft(arr, n=n, axis=dim, norm=norm)
-    stacked = np.stack([res.real, res.imag], axis=-1)
-    return _from_numpy(_contig(stacked, dtype=np.float32))
+    return _out_c(res, input, arr)
 
 
 def fftfreq(n: int, d: float = 1.0, dtype: Optional[Any] = None, device: Optional[Any] = None) -> _Tensor:
     """Computes the discrete Fourier transform sample frequencies."""
     arr = np.fft.fftfreq(n, d=d)
-    return _from_numpy(_contig(arr, dtype=np.float32))
+    out = _from_numpy(_contig(arr, dtype=np.float32))
+    return out if dtype is None else out.to_dtype(dtype)
 
 
 def rfftfreq(n: int, d: float = 1.0, dtype: Optional[Any] = None, device: Optional[Any] = None) -> _Tensor:
     """Computes the sample frequencies for rfft."""
     arr = np.fft.rfftfreq(n, d=d)
-    return _from_numpy(_contig(arr, dtype=np.float32))
+    out = _from_numpy(_contig(arr, dtype=np.float32))
+    return out if dtype is None else out.to_dtype(dtype)
 
 
 def fftshift(input: _Tensor, dim: Optional[Union[int, Sequence[int]]] = None) -> _Tensor:
@@ -496,6 +497,8 @@ def hfftn(input: _Tensor, s: Optional[Sequence[int]] = None, dim: Optional[Seque
     holds n // 2 + 1 values); the result is real. The inverse of `ihfftn`. Computed with the Rust FFT."""
     _check_norm(norm)
     from .oxideon import cat
+    if str(getattr(input, "dtype", "")) in ("c64", "c128") or (hasattr(input, "is_complex") and input.is_complex() and not isinstance(input, _Tensor)):
+        input = view_as_real(input)  # a complex tensor: its (real, imag) pairs (it was otherwise treated as a real signal)
     x = input if isinstance(input, _Tensor) else _from_numpy(_contig(_to_np(input)))
     if not (len(x.shape) >= 1 and x.shape[-1] == 2):
         x = _cplx(x)

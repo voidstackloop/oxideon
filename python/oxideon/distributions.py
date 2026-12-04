@@ -29,7 +29,9 @@ from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
 def _to_np(x: Any) -> np.ndarray:
     if isinstance(x, _Tensor):
         return x.to_numpy()
-    return np.asarray(x, dtype=np.float32)
+    a = np.asarray(x)
+    # float64 values (and Python floats) keep their precision; results are still returned in the distribution's dtype
+    return a if a.dtype == np.float64 else a.astype(np.float32)
 
 
 def _wrap(arr: np.ndarray) -> _Tensor:
@@ -67,6 +69,49 @@ class Distribution:
         self._batch_shape = tuple(batch_shape)
         self._event_shape = tuple(event_shape)
         self._validate_args = validate_args
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        init = cls.__dict__.get("__init__")
+        if init is None or getattr(init, "_harmonised", False):
+            return
+
+        def wrapped(self, *args: Any, **kw: Any) -> None:
+            init(self, *args, **kw)
+            self._harmonise_dtype((*args, *kw.values()))
+
+        wrapped._harmonised = True  # type: ignore[attr-defined]
+        wrapped.__doc__, wrapped.__name__, wrapped.__qualname__ = init.__doc__, init.__name__, init.__qualname__
+        cls.__init__ = wrapped  # type: ignore[assignment]
+
+    def _harmonise_dtype(self, args: Tuple[Any, ...] = ()) -> None:
+        """A float64 Tensor parameter makes every constant float64: scalars and noise used to be wrapped as float32,
+        so rsample / log_prob with float64 parameters failed with "dtype mismatch". The constructor arguments count
+        too: a float64 Tensor without grad is stored re-wrapped as float32, so the state alone missed it."""
+        state = vars(self)
+        f64 = any(
+            (isinstance(v, _Tensor) and str(v.dtype) == "f64") or getattr(v, "_dt", None) == "f64"  # nested dists too
+            for v in (*state.values(), *args)
+        )
+        self._dt = "f64" if f64 else None
+        if not f64:
+            return
+        for key, val in list(state.items()):
+            if isinstance(val, _Tensor) and str(val.dtype) == "f32" and not val.requires_grad:
+                setattr(self, key, val.to("f64"))
+            elif isinstance(val, np.ndarray) and val.dtype == np.float32:
+                setattr(self, key, val.astype(np.float64))
+
+    def _on_tape(self, *values: Any) -> bool:
+        """True when a value or a parameter Tensor of this distribution requires grad."""
+        return any(isinstance(v, _Tensor) and v.requires_grad for v in (*values, *vars(self).values()))
+
+    def _t(self, arr: Any) -> _Tensor:
+        """`_wrap` in this distribution's dtype (float64 when its parameters are)."""
+        if getattr(self, "_dt", None) != "f64":
+            return _wrap(arr)
+        a = np.asarray(arr, dtype=np.float64)  # straight to float64: through _wrap it was rounded to float32 first
+        return _from_numpy(a if a.flags.c_contiguous else np.ascontiguousarray(a))
 
     @property
     def batch_shape(self) -> Tuple[int, ...]:
@@ -121,16 +166,16 @@ class Normal(Distribution):
         shape = tuple(sample_shape) + self.batch_shape
         eps = np.random.standard_normal(shape).astype(np.float32)
         if (isinstance(self.loc, _Tensor) and self.loc.requires_grad) or (isinstance(self.scale, _Tensor) and self.scale.requires_grad):
-            eps_t = _wrap(eps)
+            eps_t = self._t(eps)
             return self.loc + eps_t * self.scale
         res = self.loc_np + eps * self.scale_np
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         shape = tuple(sample_shape) + self.batch_shape
         eps = np.random.standard_normal(shape).astype(np.float32)
         res = self.loc_np + eps * self.scale_np
-        return _wrap(res)
+        return self._t(res)
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         has_grad = (
@@ -139,7 +184,7 @@ class Normal(Distribution):
             or (isinstance(self.scale, _Tensor) and self.scale.requires_grad)
         )
         if has_grad:
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             var_t = self.scale * self.scale
             diff = v_t - self.loc
             return -(diff * diff) / (var_t * 2.0) - self.scale.log() - (0.5 * math.log(2.0 * math.pi))
@@ -147,7 +192,7 @@ class Normal(Distribution):
         var = self.scale_np ** 2
         log_scale = np.log(self.scale_np)
         res = -((v - self.loc_np) ** 2) / (2.0 * var) - log_scale - 0.5 * math.log(2.0 * math.pi)
-        return _wrap(res)
+        return self._t(res)
 
     def cdf(self, value: Union[_Tensor, Any]) -> _Tensor:
         if (
@@ -155,15 +200,15 @@ class Normal(Distribution):
             or (isinstance(self.loc, _Tensor) and self.loc.requires_grad)
             or (isinstance(self.scale, _Tensor) and self.scale.requires_grad)
         ):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             z = (v_t - self.loc) / (self.scale * math.sqrt(2.0))
             return 0.5 * (1.0 + z.erf())
         v = _to_np(value)
         from .special import erf
         z = (v - self.loc_np) / (self.scale_np * math.sqrt(2.0))
-        z_t = _wrap(z)
+        z_t = self._t(z)
         erf_z = _to_np(erf(z_t))
-        return _wrap(0.5 * (1.0 + erf_z))
+        return self._t(0.5 * (1.0 + erf_z))
 
     def icdf(self, value: Union[_Tensor, Any]) -> _Tensor:
         if (
@@ -171,21 +216,21 @@ class Normal(Distribution):
             or (isinstance(self.loc, _Tensor) and self.loc.requires_grad)
             or (isinstance(self.scale, _Tensor) and self.scale.requires_grad)
         ):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             y = 2.0 * v_t - 1.0
             return self.loc + self.scale * (math.sqrt(2.0) * y.erfinv())
         v = _to_np(value)
         from .special import erfinv
         y = 2.0 * v - 1.0
-        erf_inv_val = _to_np(erfinv(_wrap(y)))
+        erf_inv_val = _to_np(erfinv(self._t(y)))
         res = self.loc_np + self.scale_np * math.sqrt(2.0) * erf_inv_val
-        return _wrap(res)
+        return self._t(res)
 
     def entropy(self) -> _Tensor:
         if isinstance(self.scale, _Tensor) and self.scale.requires_grad:
             return self.scale.log() + (0.5 + 0.5 * math.log(2.0 * math.pi))
         res = 0.5 + 0.5 * math.log(2.0 * math.pi) + np.log(self.scale_np)
-        return _wrap(res)
+        return self._t(res)
 
 
 class Bernoulli(Distribution):
@@ -209,17 +254,25 @@ class Bernoulli(Distribution):
         shape = tuple(sample_shape) + self.batch_shape
         u = np.random.uniform(0.0, 1.0, size=shape).astype(np.float32)
         res = (u < self.probs_np).astype(np.float32)
-        return _wrap(res)
+        return self._t(res)
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
+        if self._on_tape(value):
+            # differentiable (it was computed in numpy, so probs / logits never received a gradient)
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
+            if isinstance(self.logits, _Tensor) and self.logits.requires_grad:
+                l = self.logits
+                return (v_t * (l * -1.0).softplus() + (v_t * -1.0 + 1.0) * l.softplus()) * -1.0
+            pr = self.probs.clamp(1e-12, 1.0 - 1e-12)
+            return v_t * pr.log() + (v_t * -1.0 + 1.0) * (pr * -1.0 + 1.0).log()
         v = _to_np(value)
         res = v * np.log(self.probs_np) + (1.0 - v) * np.log(1.0 - self.probs_np)
-        return _wrap(res)
+        return self._t(res)
 
     def entropy(self) -> _Tensor:
         p = self.probs_np
         res = -p * np.log(p) - (1.0 - p) * np.log(1.0 - p)
-        return _wrap(res)
+        return self._t(res)
 
 
 class Categorical(Distribution):
@@ -242,6 +295,14 @@ class Categorical(Distribution):
 
         self.probs = _wrap(self.probs_np)
         self.logits = _wrap(self.logits_np)
+        # keep the graph of a parameter Tensor that requires grad (normalised log-probabilities): both were rebuilt
+        # from numpy, so log_prob / entropy never sent a gradient to the policy
+        if isinstance(logits, _Tensor) and logits.requires_grad:
+            self.logits = logits.log_softmax(-1)
+            self.probs = self.logits.exp()
+        elif isinstance(probs, _Tensor) and probs.requires_grad:
+            self.probs = (probs / probs.sum(-1, keepdim=True)).clamp(1e-12, 1.0)
+            self.logits = self.probs.log()
         super().__init__(batch_shape=self.probs_np.shape[:-1], event_shape=())
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
@@ -251,7 +312,7 @@ class Categorical(Distribution):
         n_cats = p_flat.shape[-1]
         cols = [np.random.choice(n_cats, size=n_extra, p=row) for row in p_flat]
         res = np.stack(cols, axis=-1).reshape(sample_shape + self.batch_shape)
-        return _wrap(res.astype(np.float32))
+        return self._t(res.astype(np.float32))
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         v = _to_np(value)
@@ -262,13 +323,17 @@ class Categorical(Distribution):
         if np.any(vi < 0) or np.any(vi >= n_cats):
             raise ValueError(f"category out of range [0, {n_cats})")
         one_hot = np.eye(n_cats)[vi]
+        if self._on_tape():
+            return (self._t(one_hot) * self.logits).sum(-1)
         res = np.sum(one_hot * np.log(self.probs_np), axis=-1)
-        return _wrap(res)
+        return self._t(res)
 
     def entropy(self) -> _Tensor:
+        if self._on_tape():
+            return (self.probs * self.logits).sum(-1) * -1.0
         p = self.probs_np
         res = -np.sum(p * np.log(p), axis=-1)
-        return _wrap(res)
+        return self._t(res)
 
 
 class Uniform(Distribution):
@@ -291,9 +356,9 @@ class Uniform(Distribution):
         shape = tuple(sample_shape) + self.batch_shape
         u = np.random.uniform(0.0, 1.0, size=shape).astype(np.float32)
         if (isinstance(self.low, _Tensor) and self.low.requires_grad) or (isinstance(self.high, _Tensor) and self.high.requires_grad):
-            return self.low + _wrap(u) * (self.high - self.low)
+            return self.low + self._t(u) * (self.high - self.low)
         res = self.low_np + u * (self.high_np - self.low_np)
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
@@ -301,12 +366,14 @@ class Uniform(Distribution):
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         v = _to_np(value)
         inside = (v >= self.low_np) & (v <= self.high_np)
+        if self._on_tape():
+            return (self.high - self.low).log() * -1.0 + self._t(np.where(inside, 0.0, -np.inf))
         res = np.where(inside, -np.log(self.high_np - self.low_np), -np.inf)
-        return _wrap(res)
+        return self._t(res)
 
     def entropy(self) -> _Tensor:
         res = np.log(self.high_np - self.low_np)
-        return _wrap(res)
+        return self._t(res)
 
 
 class Exponential(Distribution):
@@ -323,21 +390,25 @@ class Exponential(Distribution):
         shape = tuple(sample_shape) + self.batch_shape
         u = np.random.uniform(1e-12, 1.0, size=shape).astype(np.float32)
         if isinstance(self.rate, _Tensor) and self.rate.requires_grad:
-            return _wrap(-np.log(u)) / self.rate
+            return self._t(-np.log(u)) / self.rate
         res = -np.log(u) / self.rate_np
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
+        if self._on_tape(value):
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
+            support = self._t(np.where(_to_np(value) >= 0, 0.0, -np.inf))
+            return self.rate.log() - self.rate * v_t + support
         v = _to_np(value)
         res = np.where(v >= 0, np.log(self.rate_np) - self.rate_np * v, -np.inf)
-        return _wrap(res)
+        return self._t(res)
 
     def entropy(self) -> _Tensor:
         res = 1.0 - np.log(self.rate_np)
-        return _wrap(res)
+        return self._t(res)
 
 
 class Laplace(Distribution):
@@ -361,21 +432,24 @@ class Laplace(Distribution):
         u = np.random.uniform(-0.5, 0.5, size=shape).astype(np.float32)
         noise = -np.sign(u) * np.log(1.0 - 2.0 * np.abs(u))
         if (isinstance(self.loc, _Tensor) and self.loc.requires_grad) or (isinstance(self.scale, _Tensor) and self.scale.requires_grad):
-            return self.loc + self.scale * _wrap(noise)
+            return self.loc + self.scale * self._t(noise)
         res = self.loc_np + self.scale_np * noise
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
+        if self._on_tape(value):
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
+            return (self.scale * 2.0).log() * -1.0 - (v_t - self.loc).abs() / self.scale
         v = _to_np(value)
         res = -np.log(2.0 * self.scale_np) - np.abs(v - self.loc_np) / self.scale_np
-        return _wrap(res)
+        return self._t(res)
 
     def entropy(self) -> _Tensor:
         res = 1.0 + np.log(2.0 * self.scale_np)
-        return _wrap(res)
+        return self._t(res)
 
 
 class Cauchy(Distribution):
@@ -398,40 +472,40 @@ class Cauchy(Distribution):
         shape = tuple(sample_shape) + self.batch_shape
         u = np.random.uniform(1e-7, 1.0 - 1e-7, size=shape).astype(np.float32)
         if self._has_grad():
-            u_t = _wrap(u)
+            u_t = self._t(u)
             return self.loc + self.scale * ((u_t - 0.5) * math.pi).tan()
         res = self.loc_np + self.scale_np * np.tan(np.pi * (u - 0.5))
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         if self._has_grad(value):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             return -math.log(math.pi) - self.scale.log() - (1.0 + ((v_t - self.loc) / self.scale) ** 2).log()
         v = _to_np(value)
         res = -math.log(math.pi) - np.log(self.scale_np) - np.log(1.0 + ((v - self.loc_np) / self.scale_np) ** 2)
-        return _wrap(res)
+        return self._t(res)
 
     def cdf(self, value: Union[_Tensor, Any]) -> _Tensor:
         if self._has_grad(value):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             return 0.5 + ((v_t - self.loc) / self.scale).atan() / math.pi
         v = _to_np(value)
-        return _wrap(0.5 + np.arctan((v - self.loc_np) / self.scale_np) / math.pi)
+        return self._t(0.5 + np.arctan((v - self.loc_np) / self.scale_np) / math.pi)
 
     def icdf(self, value: Union[_Tensor, Any]) -> _Tensor:
         if self._has_grad(value):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             return self.loc + self.scale * ((v_t - 0.5) * math.pi).tan()
         v = _to_np(value)
-        return _wrap(self.loc_np + self.scale_np * np.tan(math.pi * (v - 0.5)))
+        return self._t(self.loc_np + self.scale_np * np.tan(math.pi * (v - 0.5)))
 
     def entropy(self) -> _Tensor:
         if self._has_grad():
             return self.scale.log() + math.log(4.0 * math.pi)
-        return _wrap(np.log(4.0 * math.pi * self.scale_np))
+        return self._t(np.log(4.0 * math.pi * self.scale_np))
 
 
 class Beta(Distribution):
@@ -455,7 +529,7 @@ class Beta(Distribution):
         g1 = np.random.gamma(self.alpha_np, 1.0, size=shape).astype(np.float32)
         g0 = np.random.gamma(self.beta_np, 1.0, size=shape).astype(np.float32)
         res = g1 / np.maximum(g1 + g0, 1e-12)
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
@@ -463,7 +537,7 @@ class Beta(Distribution):
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         a, b = self.concentration1, self.concentration0
         if any(isinstance(x, _Tensor) and x.requires_grad for x in (a, b, value)):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             log_beta = a.lgamma() + b.lgamma() - (a + b).lgamma()
             return (a - 1.0) * v_t.log() + (b - 1.0) * (1.0 - v_t).log() - log_beta
         v_raw = _to_np(value).astype(np.float64)
@@ -472,10 +546,10 @@ class Beta(Distribution):
         from .special import gammaln
         lgamma_a = _to_np(gammaln(self.concentration1))
         lgamma_b = _to_np(gammaln(self.concentration0))
-        lgamma_ab = _to_np(gammaln(_wrap(self.alpha_np + self.beta_np)))
+        lgamma_ab = _to_np(gammaln(self._t(self.alpha_np + self.beta_np)))
         log_beta = lgamma_a + lgamma_b - lgamma_ab
         res = (self.alpha_np - 1.0) * np.log(v) + (self.beta_np - 1.0) * np.log(1.0 - v) - log_beta
-        return _wrap(np.where(bad, -np.inf, res))
+        return self._t(np.where(bad, -np.inf, res))
 
     def entropy(self) -> _Tensor:
         a, b = self.concentration1, self.concentration0
@@ -503,7 +577,7 @@ class Gamma(Distribution):
     def rsample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         shape = tuple(sample_shape) + self.batch_shape
         res = np.random.gamma(self.c_np, 1.0 / self.r_np, size=shape).astype(np.float32)
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
@@ -511,7 +585,7 @@ class Gamma(Distribution):
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         c, r = self.concentration, self.rate
         if any(isinstance(x, _Tensor) and x.requires_grad for x in (c, r, value)):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             return c * r.log() + (c - 1.0) * v_t.log() - r * v_t - c.lgamma()
         v_raw = _to_np(value)
         bad = v_raw < 0
@@ -519,7 +593,7 @@ class Gamma(Distribution):
         from .special import gammaln
         lg_c = _to_np(gammaln(self.concentration))
         res = self.c_np * np.log(self.r_np) + (self.c_np - 1.0) * np.log(np.maximum(v, 1e-12)) - self.r_np * v - lg_c
-        return _wrap(np.where(bad, -np.inf, res))
+        return self._t(np.where(bad, -np.inf, res))
 
     def entropy(self) -> _Tensor:
         c, r = self.concentration, self.rate
@@ -540,7 +614,7 @@ class Dirichlet(Distribution):
         shape = tuple(sample_shape) + self.conc_np.shape
         gamma_samples = np.random.gamma(self.conc_np, 1.0, size=shape).astype(np.float32)
         res = gamma_samples / np.sum(gamma_samples, axis=-1, keepdims=True)
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
@@ -548,7 +622,7 @@ class Dirichlet(Distribution):
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         c = self.concentration
         if (isinstance(c, _Tensor) and c.requires_grad) or (isinstance(value, _Tensor) and value.requires_grad):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             c_sum = c.sum(dim=-1)
             log_b = c.lgamma().sum(dim=-1) - c_sum.lgamma()
             return ((c - 1.0) * v_t.log()).sum(dim=-1) - log_b
@@ -562,10 +636,10 @@ class Dirichlet(Distribution):
         v = v / np.sum(v, axis=-1, keepdims=True)
         from .special import gammaln
         lg_alpha = _to_np(gammaln(self.concentration))
-        lg_sum = _to_np(gammaln(_wrap(np.sum(self.conc_np, axis=-1))))
+        lg_sum = _to_np(gammaln(self._t(np.sum(self.conc_np, axis=-1))))
         log_b = np.sum(lg_alpha, axis=-1) - lg_sum
         res = np.sum((self.conc_np - 1.0) * np.log(v), axis=-1) - log_b
-        return _wrap(np.where(bad, -np.inf, res))
+        return self._t(np.where(bad, -np.inf, res))
 
     def entropy(self) -> _Tensor:
         c = self.concentration
@@ -580,22 +654,25 @@ class Poisson(Distribution):
 
     def __init__(self, rate: Union[_Tensor, float]):
         self.rate_np = _to_np(rate)
-        self.rate = _wrap(self.rate_np)
+        self.rate = rate if (isinstance(rate, _Tensor) and rate.requires_grad) else _wrap(self.rate_np)
         super().__init__(batch_shape=self.rate_np.shape, event_shape=())
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         shape = tuple(sample_shape) + self.batch_shape
         res = np.random.poisson(self.rate_np, size=shape).astype(np.float32)
-        return _wrap(res)
+        return self._t(res)
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         k_raw = _to_np(value)
         bad = (k_raw < 0) | (k_raw != np.floor(k_raw))
         k = np.where(bad, 0.0, k_raw)
         from .special import gammaln
-        lg_k1 = _to_np(gammaln(_wrap(k + 1.0)))
+        lg_k1 = _to_np(gammaln(self._t(k + 1.0)))
+        if self._on_tape():
+            # differentiable in rate (it kept only a numpy copy, so the rate never received a gradient)
+            return self._t(k) * self.rate.log() - self.rate - self._t(lg_k1) + self._t(np.where(bad, -np.inf, 0.0))
         res = k * np.log(self.rate_np) - self.rate_np - lg_k1
-        return _wrap(np.where(bad, -np.inf, res))
+        return self._t(np.where(bad, -np.inf, res))
 
 
 class Geometric(Distribution):
@@ -616,14 +693,14 @@ class Geometric(Distribution):
         shape = tuple(sample_shape) + self.batch_shape
         u = np.random.uniform(0.0, 1.0, size=shape).astype(np.float32)
         res = np.floor(np.log(u) / np.log(1.0 - self.probs_np)).astype(np.float32)
-        return _wrap(res)
+        return self._t(res)
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         v_raw = _to_np(value)
         bad = (v_raw < 0) | (v_raw != np.floor(v_raw))
         v = np.where(bad, 0.0, v_raw)
         res = v * np.log(1.0 - self.probs_np) + np.log(self.probs_np)
-        return _wrap(np.where(bad, -np.inf, res))
+        return self._t(np.where(bad, -np.inf, res))
 
 
 class Gumbel(Distribution):
@@ -646,45 +723,45 @@ class Gumbel(Distribution):
         shape = tuple(sample_shape) + self.batch_shape
         u = np.random.uniform(1e-7, 1.0 - 1e-7, size=shape).astype(np.float32)
         if self._has_grad():
-            u_t = _wrap(u)
+            u_t = self._t(u)
             return self.loc - self.scale * (-u_t.log()).log()
         g = -np.log(-np.log(u))
         res = self.loc_np + self.scale_np * g
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         if self._has_grad(value):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             z = (v_t - self.loc) / self.scale
             return -z - (-z).exp() - self.scale.log()
         v = _to_np(value)
         z = (v - self.loc_np) / self.scale_np
         res = -z - np.exp(-z) - np.log(self.scale_np)
-        return _wrap(res)
+        return self._t(res)
 
     def cdf(self, value: Union[_Tensor, Any]) -> _Tensor:
         if self._has_grad(value):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             z = (v_t - self.loc) / self.scale
             return (-(-z).exp()).exp()
         v = _to_np(value)
         z = (v - self.loc_np) / self.scale_np
-        return _wrap(np.exp(-np.exp(-z)))
+        return self._t(np.exp(-np.exp(-z)))
 
     def icdf(self, value: Union[_Tensor, Any]) -> _Tensor:
         if self._has_grad(value):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             return self.loc - self.scale * (-v_t.log()).log()
         v = _to_np(value)
-        return _wrap(self.loc_np - self.scale_np * np.log(-np.log(v)))
+        return self._t(self.loc_np - self.scale_np * np.log(-np.log(v)))
 
     def entropy(self) -> _Tensor:
         if self._has_grad():
             return self.scale.log() + (1.0 + 0.5772156649015329)
-        return _wrap(np.log(self.scale_np) + 1.0 + 0.5772156649015329)
+        return self._t(np.log(self.scale_np) + 1.0 + 0.5772156649015329)
 
 
 class LogNormal(Distribution):
@@ -700,7 +777,7 @@ class LogNormal(Distribution):
         base_s = self.base.rsample(sample_shape)
         if isinstance(base_s, _Tensor) and base_s.requires_grad:
             return base_s.exp()
-        return _wrap(np.exp(_to_np(base_s)))
+        return self._t(np.exp(_to_np(base_s)))
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
@@ -709,10 +786,12 @@ class LogNormal(Distribution):
         v_raw = _to_np(value)
         bad = v_raw <= 0.0
         v = np.where(bad, 1.0, v_raw)
-        log_v = np.log(np.maximum(v, 1e-12))
-        base_log_prob = _to_np(self.base.log_prob(_wrap(log_v)))
-        res = base_log_prob - log_v
-        return _wrap(np.where(bad, -np.inf, res))
+        log_v = self._t(np.log(np.maximum(v, 1e-12)))
+        # on the tape: through numpy the result carried no gradient for loc / scale
+        lp = self.base.log_prob(log_v) - log_v
+        if bad.any():
+            lp = lp + self._t(np.where(bad, -np.inf, 0.0))
+        return lp
 
 
 class MultivariateNormal(Distribution):
@@ -725,9 +804,18 @@ class MultivariateNormal(Distribution):
         loc: Union[_Tensor, Sequence[float]],
         covariance_matrix: Optional[Union[_Tensor, Sequence[Sequence[float]]]] = None,
         scale_tril: Optional[Union[_Tensor, Sequence[Sequence[float]]]] = None,
+        precision_matrix: Optional[Union[_Tensor, Sequence[Sequence[float]]]] = None,
     ):
         self.loc_np = _to_np(loc)
         dim = self.loc_np.shape[-1]
+        if precision_matrix is not None:
+            if covariance_matrix is not None or scale_tril is not None:
+                raise ValueError("Exactly one of covariance_matrix or precision_matrix or scale_tril may be specified.")
+            if isinstance(precision_matrix, _Tensor) and precision_matrix.requires_grad:
+                from . import linalg as _linalg
+                covariance_matrix = _linalg.inv(precision_matrix)
+            else:
+                covariance_matrix = _wrap(np.linalg.inv(_to_np(precision_matrix)))
 
         if scale_tril is not None:
             self.tril_np = _to_np(scale_tril)
@@ -758,10 +846,10 @@ class MultivariateNormal(Distribution):
         shape = tuple(sample_shape) + self.batch_shape + self.event_shape
         eps = np.random.standard_normal(shape).astype(np.float32)
         if self._has_grad():
-            eps_t = _wrap(eps)
+            eps_t = self._t(eps)
             return eps_t.unsqueeze(-2).matmul(self.scale_tril.transpose(-2, -1)).squeeze(-2) + self.loc
         res = (eps[..., None, :] @ np.swapaxes(self.tril_np, -1, -2)).squeeze(-2) + self.loc_np
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
@@ -769,7 +857,7 @@ class MultivariateNormal(Distribution):
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         dim = self.event_shape[0]
         if self._has_grad(value):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             diff = v_t - self.loc
             solve_val = self.covariance_matrix.solve(diff.unsqueeze(-1)).squeeze(-1)
             mahalanobis = (diff * solve_val).sum(dim=-1)
@@ -781,7 +869,7 @@ class MultivariateNormal(Distribution):
         mahalanobis = np.sum(diff * solve_val, axis=-1)
         sign, logdet = np.linalg.slogdet(self.cov_np)
         res = -0.5 * (dim * math.log(2.0 * math.pi) + logdet + mahalanobis)
-        return _wrap(res)
+        return self._t(res)
 
     def entropy(self) -> _Tensor:
         dim = self.event_shape[0]
@@ -789,7 +877,7 @@ class MultivariateNormal(Distribution):
             return 0.5 * (dim * (1.0 + math.log(2.0 * math.pi)) + self.covariance_matrix.logdet())
         sign, logdet = np.linalg.slogdet(self.cov_np)
         res = 0.5 * (dim * (1.0 + math.log(2.0 * math.pi)) + logdet)
-        return _wrap(res)
+        return self._t(res)
 
 
 class LowRankMultivariateNormal(Distribution):
@@ -840,14 +928,14 @@ class StudentT(Distribution):
         z = np.random.standard_normal(shape).astype(np.float32)
         v = np.random.gamma(self.df_np / 2.0, 2.0 / self.df_np, size=shape).astype(np.float32)
         res = self.loc_np + self.scale_np * (z / np.sqrt(np.maximum(v, 1e-12)))
-        return _wrap(res)
+        return self._t(res)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         if any(isinstance(x, _Tensor) and x.requires_grad for x in (self.df, self.loc, self.scale, value)):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             y = (v_t - self.loc) / self.scale
             half_df = self.df * 0.5
             half_df1 = (self.df + 1.0) * 0.5
@@ -861,8 +949,8 @@ class StudentT(Distribution):
         x = _to_np(value)
         y = (x - self.loc_np) / self.scale_np
         from .special import gammaln
-        lg_half_df1 = _to_np(gammaln(_wrap((self.df_np + 1.0) / 2.0)))
-        lg_half_df = _to_np(gammaln(_wrap(self.df_np / 2.0)))
+        lg_half_df1 = _to_np(gammaln(self._t((self.df_np + 1.0) / 2.0)))
+        lg_half_df = _to_np(gammaln(self._t(self.df_np / 2.0)))
         res = (
             lg_half_df1
             - lg_half_df
@@ -870,7 +958,7 @@ class StudentT(Distribution):
             - np.log(self.scale_np)
             - 0.5 * (self.df_np + 1.0) * np.log(1.0 + (y ** 2) / self.df_np)
         )
-        return _wrap(res)
+        return self._t(res)
 
     def entropy(self) -> _Tensor:
         half_df = self.df * 0.5
@@ -911,7 +999,7 @@ class Independent(Distribution):
         if self.reinterpreted_batch_ndims > 0:
             axes = tuple(range(-self.reinterpreted_batch_ndims, 0))
             lp_np = np.sum(lp_np, axis=axes)
-        return _wrap(lp_np)
+        return self._t(lp_np)
 
 
 class TransformedDistribution(Distribution):
@@ -1024,7 +1112,7 @@ class Binomial(Distribution):
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         shape = tuple(sample_shape) + self._batch_shape
         s = np.random.binomial(self.count_np, self.probs_np, size=shape)
-        return _wrap(s)
+        return self._t(s)
 
     def log_prob(self, value: Union[float, _Tensor]) -> _Tensor:
         k_raw = _to_np(value).astype(np.float64)
@@ -1036,7 +1124,7 @@ class Binomial(Distribution):
         _lgamma_v = np.vectorize(lgamma)
         log_comb = _lgamma_v(n + 1) - _lgamma_v(k + 1) - _lgamma_v(n - k + 1)
         lp = log_comb + k * np.log(np.maximum(1e-15, p)) + (n - k) * np.log(np.maximum(1e-15, 1.0 - p))
-        return _wrap(np.where(bad, -np.inf, lp))
+        return self._t(np.where(bad, -np.inf, lp))
 
 
 class Multinomial(Distribution):
@@ -1069,7 +1157,7 @@ class Multinomial(Distribution):
         for i in range(flat_res.shape[0]):
             p = flat_p[i % flat_p.shape[0]]
             flat_res[i] = np.random.multinomial(self.total_count, p)
-        return _wrap(res)
+        return self._t(res)
 
     def log_prob(self, value: _Tensor) -> _Tensor:
         x_raw = _to_np(value).astype(np.float64)
@@ -1084,7 +1172,7 @@ class Multinomial(Distribution):
         log_n_fact = lgamma(self.total_count + 1)
         log_x_fact = np.sum(_lgamma_v(x + 1), axis=-1)
         log_p = np.sum(x * np.log(np.maximum(1e-15, self.probs_np)), axis=-1)
-        return _wrap(np.where(bad, -np.inf, log_n_fact - log_x_fact + log_p))
+        return self._t(np.where(bad, -np.inf, log_n_fact - log_x_fact + log_p))
 
 
 class HalfNormal(Distribution):
@@ -1101,20 +1189,20 @@ class HalfNormal(Distribution):
         shape = tuple(sample_shape) + self._batch_shape
         eps = np.abs(np.random.standard_normal(shape)).astype(np.float32)
         if isinstance(self.scale, _Tensor) and self.scale.requires_grad:
-            return _wrap(eps) * self.scale
-        return _wrap(eps * self.scale_np)
+            return self._t(eps) * self.scale
+        return self._t(eps * self.scale_np)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
 
     def log_prob(self, value: Union[float, _Tensor]) -> _Tensor:
         if (isinstance(self.scale, _Tensor) and self.scale.requires_grad) or (isinstance(value, _Tensor) and value.requires_grad):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             return 0.5 * math.log(2.0 / math.pi) - self.scale.log() - (v_t * v_t) / (2.0 * self.scale * self.scale)
         v = _to_np(value).astype(np.float64)
         lp = 0.5 * np.log(2.0 / np.pi) - np.log(self.scale_np) - (v * v) / (2.0 * self.scale_np * self.scale_np)
         lp = np.where(v < 0.0, -np.inf, lp)
-        return _wrap(lp)
+        return self._t(lp)
 
 
 class HalfCauchy(Distribution):
@@ -1127,13 +1215,13 @@ class HalfCauchy(Distribution):
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         shape = tuple(sample_shape) + self._batch_shape
         s = np.abs(self.scale_np * np.tan(np.pi * (np.random.uniform(0.0, 1.0, size=shape) - 0.5)))
-        return _wrap(s)
+        return self._t(s)
 
     def log_prob(self, value: Union[float, _Tensor]) -> _Tensor:
         v = _to_np(value).astype(np.float64)
         lp = np.log(2.0 / np.pi) - np.log(self.scale_np) - np.log(1.0 + (v / self.scale_np) ** 2)
         lp = np.where(v < 0.0, -np.inf, lp)
-        return _wrap(lp)
+        return self._t(lp)
 
 
 class Weibull(Distribution):
@@ -1152,17 +1240,17 @@ class Weibull(Distribution):
         shape = tuple(sample_shape) + self._batch_shape
         u = np.random.uniform(1e-7, 1.0 - 1e-7, size=shape).astype(np.float32)
         if any(isinstance(x, _Tensor) and x.requires_grad for x in (self.scale, self.concentration)):
-            u_t = _wrap(u)
+            u_t = self._t(u)
             return self.scale * ((-u_t.log()) ** (1.0 / self.concentration))
         s = self.scale_np * (-np.log(u)) ** (1.0 / self.conc_np)
-        return _wrap(s)
+        return self._t(s)
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
         return self.rsample(sample_shape)
 
     def log_prob(self, value: Union[float, _Tensor]) -> _Tensor:
         if any(isinstance(x, _Tensor) and x.requires_grad for x in (self.scale, self.concentration, value)):
-            v_t = value if isinstance(value, _Tensor) else _wrap(_to_np(value))
+            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
             k = self.concentration
             lam = self.scale
             return k.log() - lam.log() + (k - 1.0) * (v_t.log() - lam.log()) - (v_t / lam) ** k
@@ -1171,7 +1259,7 @@ class Weibull(Distribution):
         lam = self.scale_np
         lp = np.log(k) - np.log(lam) + (k - 1.0) * (np.log(np.maximum(1e-15, x)) - np.log(lam)) - (x / lam) ** k
         lp = np.where(x <= 0.0, -np.inf, lp)
-        return _wrap(lp)
+        return self._t(lp)
 
 
 class ContinuousBernoulli(Distribution):
@@ -1194,7 +1282,7 @@ class ContinuousBernoulli(Distribution):
         # Both where-branches evaluate: silence the 0/0 at p == 0.5 (discarded).
         with np.errstate(divide="ignore", invalid="ignore"):
             s = np.where(np.abs(p - 0.5) < 1e-6, u, np.log(1.0 + (2.0 * p - 1.0) * u / (1.0 - p)) / np.log(np.maximum(1e-15, p / (1.0 - p))))
-        return _wrap(s)
+        return self._t(s)
 
     def log_prob(self, value: Union[float, _Tensor]) -> _Tensor:
         x = _to_np(value).astype(np.float64)
@@ -1203,7 +1291,7 @@ class ContinuousBernoulli(Distribution):
         with np.errstate(divide="ignore", invalid="ignore"):
             c = np.where(np.abs(p - 0.5) < 1e-6, 2.0, 2.0 * np.arctanh(1.0 - 2.0 * p) / (1.0 - 2.0 * p))
         lp = np.log(np.maximum(1e-15, c)) + x * np.log(np.maximum(1e-15, p)) + (1.0 - x) * np.log(np.maximum(1e-15, 1.0 - p))
-        return _wrap(lp)
+        return self._t(lp)
 
 
 __all__ = [
@@ -1243,7 +1331,7 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 def _stddev(self) -> _Tensor:
-    return _wrap(np.sqrt(_to_np(self.variance)))
+    return self._t(np.sqrt(_f64(self.variance)))
 
 
 def _no_moment(name):
@@ -1258,8 +1346,8 @@ Distribution.variance = _no_moment("variance")
 
 
 def _moments(cls, mean, variance):
-    cls.mean = property(lambda self: _wrap(np.asarray(mean(self), dtype=np.float64)))
-    cls.variance = property(lambda self: _wrap(np.asarray(variance(self), dtype=np.float64)))
+    cls.mean = property(lambda self: self._t(np.asarray(mean(self), dtype=np.float64)))
+    cls.variance = property(lambda self: self._t(np.asarray(variance(self), dtype=np.float64)))
 
 
 def _lg(x):
@@ -1315,7 +1403,7 @@ _moments(LowRankMultivariateNormal, lambda d: d.loc_np, _lowrank_variance)
 
 def _entropy(cls, fn):
     if cls.entropy is Distribution.entropy:
-        cls.entropy = lambda self: _wrap(np.asarray(fn(self), dtype=np.float64))
+        cls.entropy = lambda self: self._t(np.asarray(fn(self), dtype=np.float64))
 
 
 def _binomial_entropy(d):
@@ -1579,7 +1667,7 @@ def _pad_last(x: _Tensor, value: float, before: bool) -> _Tensor:
     from .oxideon import cat
     shape = list(x.shape)
     shape[-1] = 1
-    pad = _wrap(np.full(shape, value, dtype=np.float32))
+    pad = x.new_zeros(shape) + value  # same dtype and device as x (float64 inputs failed to concatenate with float32)
     return cat([pad, x] if before else [x, pad], -1)
 
 
@@ -1588,12 +1676,13 @@ class StickBreakingTransform(Transform):
 
     event_dim = 1
 
-    def _offset_log(self, k: int) -> _Tensor:
-        return _wrap(np.log(np.arange(k, 0, -1, dtype=np.float64)))
+    def _offset_log(self, k: int, like=None) -> _Tensor:
+        off = np.log(np.arange(k, 0, -1, dtype=np.float64))
+        return _from_numpy(off) if like is not None and str(like.dtype) == "f64" else _wrap(off)
 
     def _call(self, x):
         k = x.shape[-1]
-        z = (x - self._offset_log(k)).sigmoid()
+        z = (x - self._offset_log(k, x)).sigmoid()
         z_cumprod = (1.0 - z).cumprod(-1)
         return _pad_last(z, 1.0, before=False) * _pad_last(z_cumprod, 1.0, before=True)
 
@@ -1601,12 +1690,12 @@ class StickBreakingTransform(Transform):
         k = y.shape[-1] - 1
         y_crop = y.narrow(len(y.shape) - 1, 0, k)
         sf = (1.0 - y_crop.cumsum(-1)).clamp_min(float(np.finfo(np.float32).tiny))
-        return y_crop.log() - sf.log() + self._offset_log(k)
+        return y_crop.log() - sf.log() + self._offset_log(k, y)
 
     def log_abs_det_jacobian(self, x, y):
         x, y = _as_t(x), _as_t(y)
         k = x.shape[-1]
-        xs = x - self._offset_log(k)
+        xs = x - self._offset_log(k, x)
         y_crop = y.narrow(len(y.shape) - 1, 0, k)
         return (-xs - _softplus(-xs) + y_crop.log()).sum(-1)
 
@@ -1961,7 +2050,7 @@ class ExponentialFamily(Distribution):
             up[i], dn[i] = e + h, e - h
             grad = (self._log_normalizer(*up) - self._log_normalizer(*dn)) / (2 * h)
             result = result - e * grad
-        return _wrap(result)
+        return self._t(result)
 
 
 class Chi2(Gamma):
@@ -1987,16 +2076,16 @@ class InverseGamma(Distribution):
     @property
     def mean(self):
         c, r = self.c_np, self.r_np
-        return _wrap(np.where(c > 1, r / np.where(c > 1, c - 1, 1), np.inf))
+        return self._t(np.where(c > 1, r / np.where(c > 1, c - 1, 1), np.inf))
 
     @property
     def variance(self):
         c, r = self.c_np, self.r_np
-        return _wrap(np.where(c > 2, r ** 2 / (np.where(c > 2, c - 1, 1) ** 2 * np.where(c > 2, c - 2, 1)), np.inf))
+        return self._t(np.where(c > 2, r ** 2 / (np.where(c > 2, c - 1, 1) ** 2 * np.where(c > 2, c - 2, 1)), np.inf))
 
     def entropy(self):
         c, r = self.c_np, self.r_np
-        return _wrap(c + np.log(r) + _lg(c) - (1 + c) * _dg(c))
+        return self._t(c + np.log(r) + _lg(c) - (1 + c) * _dg(c))
 
 
 class Pareto(Distribution):
@@ -2013,15 +2102,15 @@ class Pareto(Distribution):
     @property
     def mean(self):
         a = self.alpha_np
-        return _wrap(np.where(a > 1, a * self.scale_np / np.where(a > 1, a - 1, 1), np.inf))
+        return self._t(np.where(a > 1, a * self.scale_np / np.where(a > 1, a - 1, 1), np.inf))
 
     @property
     def variance(self):
         a = self.alpha_np
-        return _wrap(np.where(a > 2, self.scale_np ** 2 * a / (np.where(a > 2, a - 1, 1) ** 2 * np.where(a > 2, a - 2, 1)), np.inf))
+        return self._t(np.where(a > 2, self.scale_np ** 2 * a / (np.where(a > 2, a - 1, 1) ** 2 * np.where(a > 2, a - 2, 1)), np.inf))
 
     def entropy(self):
-        return _wrap(np.log(self.scale_np / self.alpha_np) + 1 / self.alpha_np + 1)
+        return self._t(np.log(self.scale_np / self.alpha_np) + 1 / self.alpha_np + 1)
 
 
 class Kumaraswamy(Distribution):
@@ -2041,16 +2130,16 @@ class Kumaraswamy(Distribution):
 
     @property
     def mean(self):
-        return _wrap(self._moment(1))
+        return self._t(self._moment(1))
 
     @property
     def variance(self):
-        return _wrap(self._moment(2) - self._moment(1) ** 2)
+        return self._t(self._moment(2) - self._moment(1) ** 2)
 
     def entropy(self):
         a, b = self.a_np, self.b_np
         h0 = _dg(b + 1) + _EULER
-        return _wrap((1 - 1 / b) + (1 - 1 / a) * h0 - np.log(b) - np.log(a))
+        return self._t((1 - 1 / b) + (1 - 1 / a) * h0 - np.log(b) - np.log(a))
 
 
 class FisherSnedecor(Distribution):
@@ -2067,14 +2156,14 @@ class FisherSnedecor(Distribution):
     @property
     def mean(self):
         d2 = self.d2
-        return _wrap(np.where(d2 > 2, d2 / np.where(d2 > 2, d2 - 2, 1), np.nan))
+        return self._t(np.where(d2 > 2, d2 / np.where(d2 > 2, d2 - 2, 1), np.nan))
 
     @property
     def variance(self):
         d1, d2 = self.d1, self.d2
         ok = d2 > 4
         s = np.where(ok, d2, 5)
-        return _wrap(np.where(ok, 2 * s ** 2 * (d1 + s - 2) / (d1 * (s - 2) ** 2 * (s - 4)), np.nan))
+        return self._t(np.where(ok, 2 * s ** 2 * (d1 + s - 2) / (d1 * (s - 2) ** 2 * (s - 4)), np.nan))
 
 
 class GeneralizedPareto(Distribution):
@@ -2091,17 +2180,17 @@ class GeneralizedPareto(Distribution):
     @property
     def mean(self):
         c = self.c_np
-        return _wrap(np.where(c < 1, self.loc_np + self.scale_np / (1 - np.where(c < 1, c, 0)), np.inf))
+        return self._t(np.where(c < 1, self.loc_np + self.scale_np / (1 - np.where(c < 1, c, 0)), np.inf))
 
     @property
     def variance(self):
         c = self.c_np
         ok = c < 0.5
         s = np.where(ok, c, 0)
-        return _wrap(np.where(ok, self.scale_np ** 2 / ((1 - s) ** 2 * (1 - 2 * s)), np.inf))
+        return self._t(np.where(ok, self.scale_np ** 2 / ((1 - s) ** 2 * (1 - 2 * s)), np.inf))
 
     def entropy(self):
-        return _wrap(np.log(self.scale_np) + self.c_np + 1)
+        return self._t(np.log(self.scale_np) + self.c_np + 1)
 
 
 def _probs_logits(probs, logits, categorical: bool):
@@ -2131,11 +2220,11 @@ class NegativeBinomial(Distribution):
 
     @property
     def mean(self):
-        return _wrap(self.count_np * np.exp(self.logits_np))
+        return self._t(self.count_np * np.exp(self.logits_np))
 
     @property
     def variance(self):
-        return _wrap(self.count_np * np.exp(self.logits_np) / (1 - self.probs_np))
+        return self._t(self.count_np * np.exp(self.logits_np) / (1 - self.probs_np))
 
 
 class OneHotCategorical(Distribution):
@@ -2150,22 +2239,22 @@ class OneHotCategorical(Distribution):
 
     def entropy(self):
         p = self.probs_np
-        return _wrap(-(np.where(p > 0, p * self.logits_np, 0.0)).sum(-1))
+        return self._t(-(np.where(p > 0, p * self.logits_np, 0.0)).sum(-1))
 
     @property
     def mean(self):
-        return _wrap(self.probs_np)
+        return self._t(self.probs_np)
 
     @property
     def variance(self):
-        return _wrap(self.probs_np * (1 - self.probs_np))
+        return self._t(self.probs_np * (1 - self.probs_np))
 
     def enumerate_support(self, expand: bool = True):
         k = self.probs_np.shape[-1]
         vals = np.eye(k).reshape((k,) + (1,) * len(self.batch_shape) + (k,))
         if expand:
             vals = np.broadcast_to(vals, (k,) + self.batch_shape + (k,))
-        return _wrap(vals)
+        return self._t(vals)
 
 
 class OneHotCategoricalStraightThrough(OneHotCategorical):
@@ -2238,6 +2327,10 @@ class LogisticNormal(TransformedDistribution):
     has_rsample = True
 
     def __init__(self, loc: Any, scale: Any):
+        if not np.broadcast_shapes(np.shape(_to_np(loc)), np.shape(_to_np(scale))):
+            # scalar parameters describe one normal coordinate (two simplex outputs), as in the reference library
+            one = lambda v: v.reshape([1]) if isinstance(v, _Tensor) else np.atleast_1d(np.asarray(v, dtype=np.float64))
+            loc, scale = one(loc), one(scale)
         base = Independent(Normal(loc, scale), 1)
         super().__init__(base, StickBreakingTransform())
         self.loc, self.scale = base.base_dist.loc, base.base_dist.scale
@@ -2263,7 +2356,7 @@ class MixtureSameFamily(Distribution):
     @property
     def mean(self):
         p = self._mix_probs()
-        return _wrap((p * _f64(self.component_distribution.mean)).sum(-1 - len(self.event_shape)))
+        return self._t((p * _f64(self.component_distribution.mean)).sum(-1 - len(self.event_shape)))
 
     @property
     def variance(self):
@@ -2272,7 +2365,7 @@ class MixtureSameFamily(Distribution):
         m = _f64(self.component_distribution.mean)
         v = _f64(self.component_distribution.variance)
         mean = (p * m).sum(ax, keepdims=True)
-        return _wrap((p * v).sum(ax) + (p * (m - mean) ** 2).sum(ax))
+        return self._t((p * v).sum(ax) + (p * (m - mean) ** 2).sum(ax))
 
 
 def _log_i0(k: np.ndarray) -> np.ndarray:
@@ -2297,12 +2390,12 @@ class VonMises(Distribution):
 
     @property
     def mean(self):
-        return _wrap(self.loc_np)
+        return self._t(self.loc_np)
 
     @property
     def variance(self):
         """The circular variance 1 - I1(k) / I0(k)."""
-        return _wrap(1 - np.exp(_log_i1(self.k_np) - _log_i0(self.k_np)))
+        return self._t(1 - np.exp(_log_i1(self.k_np) - _log_i0(self.k_np)))
 
 
 def _mvlgamma_np(a: np.ndarray, p: int) -> np.ndarray:
@@ -2341,18 +2434,18 @@ class Wishart(Distribution):
 
     @property
     def mean(self):
-        return _wrap(self.df_np[..., None, None] * self.cov_np)
+        return self._t(self.df_np[..., None, None] * self.cov_np)
 
     @property
     def variance(self):
         d = np.diagonal(self.cov_np, axis1=-2, axis2=-1)
-        return _wrap(self.df_np[..., None, None] * (self.cov_np ** 2 + d[..., :, None] * d[..., None, :]))
+        return self._t(self.df_np[..., None, None] * (self.cov_np ** 2 + d[..., :, None] * d[..., None, :]))
 
     def entropy(self):
         p = self.event_shape[-1]
         nu = self.df_np
         logdiag = np.log(np.diagonal(self.tril_np, axis1=-2, axis2=-1)).sum(-1)
-        return _wrap((p + 1) * logdiag + 0.5 * p * (p + 1) * math.log(2) + _mvlgamma_np(0.5 * nu, p)
+        return self._t((p + 1) * logdiag + 0.5 * p * (p + 1) * math.log(2) + _mvlgamma_np(0.5 * nu, p)
                      - 0.5 * (nu - p - 1) * _mvdigamma_np(0.5 * nu, p) + 0.5 * nu * p)
 
 
@@ -2433,14 +2526,14 @@ def _logsumexp_last(t: _Tensor, keepdim: bool = False) -> _Tensor:
 # InverseGamma
 def _ig_rsample(self, sample_shape=()):
     shape = _shape(self, sample_shape)
-    return _f32(_expand(_P(self.r_np), shape) / _gamma(_P(self.c_np), shape))
+    return _out(self, _expand(_P(self.r_np), shape) / _gamma(_P(self.c_np), shape))
 
 
 def _ig_log_prob(self, value):
     v, c, r = _P(value), _P(self.c_np), _P(self.r_np)
     vs = _where(v > 0, v, v * 0.0 + 1.0)
     out = c * r.log() - c.lgamma() - (c + 1.0) * vs.log() - r / vs
-    return _f32(_where(v > 0, out, _neg_inf_like(out)))
+    return _out(self, _where(v > 0, out, _neg_inf_like(out)))
 
 
 InverseGamma.rsample = InverseGamma.sample = _ig_rsample
@@ -2451,24 +2544,24 @@ InverseGamma.log_prob = _ig_log_prob
 def _pareto_rsample(self, sample_shape=()):
     shape = _shape(self, sample_shape)
     u = _uniform(shape)
-    return _f32(_expand(_P(self.scale_np), shape) * (1.0 - u).pow(_expand(-1.0 / _P(self.alpha_np), shape)))
+    return _out(self, _expand(_P(self.scale_np), shape) * (1.0 - u).pow(_expand(-1.0 / _P(self.alpha_np), shape)))
 
 
 def _pareto_log_prob(self, value):
     v, s, a = _P(value), _P(self.scale_np), _P(self.alpha_np)
     vs = _where(v >= s, v, s + v * 0.0)
     out = a.log() + a * s.log() - (a + 1.0) * vs.log()
-    return _f32(_where(v >= s, out, _neg_inf_like(out)))
+    return _out(self, _where(v >= s, out, _neg_inf_like(out)))
 
 
 def _pareto_cdf(self, value):
     v, s, a = _P(value), _P(self.scale_np), _P(self.alpha_np)
     vs = _where(v >= s, v, s + v * 0.0)
-    return _f32(_where(v >= s, 1.0 - (s / vs).pow(a), vs * 0.0))
+    return _out(self, _where(v >= s, 1.0 - (s / vs).pow(a), vs * 0.0))
 
 
 def _pareto_icdf(self, value):
-    return _f32(_P(self.scale_np) * (1.0 - _P(value)).pow(-1.0 / _P(self.alpha_np)))
+    return _out(self, _P(self.scale_np) * (1.0 - _P(value)).pow(-1.0 / _P(self.alpha_np)))
 
 
 Pareto.rsample = Pareto.sample = _pareto_rsample
@@ -2480,7 +2573,7 @@ def _kuma_rsample(self, sample_shape=()):
     shape = _shape(self, sample_shape)
     a, b = _expand(_P(self.a_np), shape), _expand(_P(self.b_np), shape)
     u = _uniform(shape)
-    return _f32((1.0 - (1.0 - u).pow(1.0 / b)).pow(1.0 / a))
+    return _out(self, (1.0 - (1.0 - u).pow(1.0 / b)).pow(1.0 / a))
 
 
 def _kuma_log_prob(self, value):
@@ -2488,12 +2581,12 @@ def _kuma_log_prob(self, value):
     inside = (v > 0) & (v < 1)
     vs = _where(inside, v, v * 0.0 + 0.5)
     out = a.log() + b.log() + (a - 1.0) * vs.log() + (b - 1.0) * (-(vs.pow(a))).log1p()
-    return _f32(_where(inside, out, _neg_inf_like(out)))
+    return _out(self, _where(inside, out, _neg_inf_like(out)))
 
 
 def _kuma_cdf(self, value):
     v = _P(value).clamp(0.0, 1.0)
-    return _f32(1.0 - (1.0 - v.pow(_P(self.a_np))).pow(_P(self.b_np)))
+    return _out(self, 1.0 - (1.0 - v.pow(_P(self.a_np))).pow(_P(self.b_np)))
 
 
 Kumaraswamy.rsample = Kumaraswamy.sample = _kuma_rsample
@@ -2506,7 +2599,7 @@ def _f_rsample(self, sample_shape=()):
     d1, d2 = _expand(_P(self.d1), shape), _expand(_P(self.d2), shape)
     x1 = _gamma(d1 * 0.5, shape) * 2.0 / d1
     x2 = _gamma(d2 * 0.5, shape) * 2.0 / d2
-    return _f32(x1 / x2)
+    return _out(self, x1 / x2)
 
 
 def _f_log_prob(self, value):
@@ -2515,7 +2608,7 @@ def _f_log_prob(self, value):
     ratio = d1 / d2
     vs = _where(v > 0, v, v * 0.0 + 1.0)
     out = (c1 + c2).lgamma() - c1.lgamma() - c2.lgamma() + c1 * ratio.log() + (c1 - 1.0) * vs.log() - (c1 + c2) * (ratio * vs).log1p()
-    return _f32(_where(v > 0, out, _neg_inf_like(out)))
+    return _out(self, _where(v > 0, out, _neg_inf_like(out)))
 
 
 FisherSnedecor.rsample = FisherSnedecor.sample = _f_rsample
@@ -2529,7 +2622,7 @@ def _gpd_icdf(self, value):
     safe = _where(zero, c * 0.0 + 1.0, c)
     log1mu = (-u).log1p()
     out = _where(zero, -log1mu, (-(safe * log1mu)).expm1() / safe)
-    return _f32(_P(self.loc_np) + _P(self.scale_np) * out)
+    return _out(self, _P(self.loc_np) + _P(self.scale_np) * out)
 
 
 def _gpd_rsample(self, sample_shape=()):
@@ -2555,7 +2648,7 @@ def _gpd_log_prob(self, value):
     zero = c == 0
     safe = _where(zero, c * 0.0 + 1.0, c)
     out = -(_P(self.scale_np).log()) - _where(zero, zs, (1.0 / safe + 1.0) * (c * zs).log1p())
-    return _f32(_where(ok, out, _neg_inf_like(out)))
+    return _out(self, _where(ok, out, _neg_inf_like(out)))
 
 
 def _gpd_cdf(self, value):
@@ -2565,7 +2658,7 @@ def _gpd_cdf(self, value):
     safe = _where(zero, c * 0.0 + 1.0, c)
     inside = (c * zs + 1.0).clamp_min(0.0)
     out = _where(zero, -((-zs).expm1()), -((-(inside.log() / safe)).expm1()))
-    return _f32(_where(z < 0, z * 0.0, out).clamp(0.0, 1.0))
+    return _out(self, _where(z < 0, z * 0.0, out).clamp(0.0, 1.0))
 
 
 GeneralizedPareto.icdf, GeneralizedPareto.log_prob, GeneralizedPareto.cdf = _gpd_icdf, _gpd_log_prob, _gpd_cdf
@@ -2578,7 +2671,7 @@ def _nb_sample(self, sample_shape=()):
     shape = _shape(self, sample_shape)
     p = _expand(_P(self.probs_np), shape)
     rate = _gamma(_P(self.count_np), shape) * (p / (1.0 - p))
-    return _f32(_poisson(rate))
+    return _out(self, _poisson(rate))
 
 
 def _nb_log_prob(self, value):
@@ -2588,7 +2681,7 @@ def _nb_log_prob(self, value):
     ks = _where(k >= 0, k, k * 0.0)
     out = (ks + r).lgamma() - r.lgamma() - (ks + 1.0).lgamma() + r * log1mp + _where(ks == 0, ks * 0.0, ks * logp)
     ok = (k >= 0) & (k == k.floor())
-    return _f32(_where(ok, out, _neg_inf_like(out)))
+    return _out(self, _where(ok, out, _neg_inf_like(out)))
 
 
 NegativeBinomial.sample = _nb_sample
@@ -2605,12 +2698,12 @@ def _ohc_sample(self, sample_shape=()):
     u = rand(list(shape[:-1]) + [1]).double() * cum.narrow(len(shape) - 1, k - 1, 1)
     idx = (u > cum).double().sum(len(shape) - 1, keepdim=True).clamp_max(k - 1)
     arange = _from_numpy(np.arange(k, dtype=np.float64))
-    return _f32((idx == arange).double())
+    return _out(self, (idx == arange).double())
 
 
 def _ohc_log_prob(self, value):
     prod = _P(value) * _P(self.logits_np)
-    return _f32(prod.sum(len(prod.shape) - 1))
+    return _out(self, prod.sum(len(prod.shape) - 1))
 
 
 OneHotCategorical.sample = _ohc_sample
@@ -2621,13 +2714,13 @@ OneHotCategorical.log_prob = _ohc_log_prob
 def _lrb_rsample(self, sample_shape=()):
     shape = _shape(self, sample_shape)
     u = _uniform(shape)
-    return _f32((_expand(_P(self.logits_np), shape) + u.log() - (-u).log1p()) / _P(self.temperature_np))
+    return _out(self, (_expand(_P(self.logits_np), shape) + u.log() - (-u).log1p()) / _P(self.temperature_np))
 
 
 def _lrb_log_prob(self, value):
     t = _P(self.temperature_np)
     diff = _P(self.logits_np) - _P(value) * t
-    return _f32(t.log() + diff - _softplus_t(diff) * 2.0)
+    return _out(self, t.log() + diff - _softplus_t(diff) * 2.0)
 
 
 LogitRelaxedBernoulli.rsample = LogitRelaxedBernoulli.sample = _lrb_rsample
@@ -2639,7 +2732,7 @@ def _erc_rsample(self, sample_shape=()):
     shape = _shape(self, sample_shape)
     u = _uniform(shape)
     scores = (_expand(_P(self.logits_np), shape) - (-(u.log())).log()) / _P(self.temperature_np)
-    return _f32(scores - _logsumexp_last(scores, keepdim=True))
+    return _out(self, scores - _logsumexp_last(scores, keepdim=True))
 
 
 def _erc_log_prob(self, value):
@@ -2649,7 +2742,7 @@ def _erc_log_prob(self, value):
     log_scale = math.lgamma(k) - t.log() * float(-(k - 1))
     score = _P(self.logits_np) - v * t
     score = (score - _logsumexp_last(score, keepdim=True)).sum(len(score.shape) - 1)
-    return _f32(score + log_scale)
+    return _out(self, score + log_scale)
 
 
 ExpRelaxedCategorical.rsample = ExpRelaxedCategorical.sample = _erc_rsample
@@ -2663,7 +2756,7 @@ def _msf_log_prob(self, value):
     v = v.unsqueeze(len(v.shape) - n_ev)  # sample + batch + (1,) + event
     lp = _P(self.component_distribution.log_prob(v.float()))
     log_mix = _P(np.log(np.clip(self.mixture_distribution.probs_np, 1e-300, None)))
-    return _f32(_logsumexp_last(lp + log_mix))
+    return _out(self, _logsumexp_last(lp + log_mix))
 
 
 def _msf_sample(self, sample_shape=()):
@@ -2676,7 +2769,7 @@ def _msf_sample(self, sample_shape=()):
     target = list(comps.shape)
     target[axis] = 1
     idx = idx.expand(target).contiguous()
-    return _f32(comps.gather(axis, idx).squeeze(axis))
+    return _out(self, comps.gather(axis, idx).squeeze(axis))
 
 
 MixtureSameFamily.log_prob = _msf_log_prob
@@ -2688,13 +2781,13 @@ def _vm_log_prob(self, value):
     from .special import i0e
     k = _P(self.k_np)
     log_i0 = _P(i0e(k)).log() + k.abs()
-    return _f32(k * (_P(value) - _P(self.loc_np)).cos() - math.log(2 * math.pi) - log_i0)
+    return _out(self, k * (_P(value) - _P(self.loc_np)).cos() - math.log(2 * math.pi) - log_i0)
 
 
 def _vm_sample(self, sample_shape=()):
     from .oxideon import _von_mises
     shape = _shape(self, sample_shape)
-    return _f32(_von_mises(_expand(_P(self.loc_np), shape), _expand(_P(self.k_np), shape)))
+    return _out(self, _von_mises(_expand(_P(self.loc_np), shape), _expand(_P(self.k_np), shape)))
 
 
 VonMises.log_prob = _vm_log_prob
@@ -2720,7 +2813,7 @@ def _wishart_rsample(self, sample_shape=()):
     eye = _from_numpy(np.eye(p))
     a = below + chi.unsqueeze(len(shape) + 1) * eye
     la = _P(self.tril_np).matmul(a)
-    return _f32(la.matmul(la.transpose(-2, -1)))
+    return _out(self, la.matmul(la.transpose(-2, -1)))
 
 
 def _wishart_log_prob(self, value):
@@ -2734,7 +2827,7 @@ def _wishart_log_prob(self, value):
     tr = linalg.diagonal(linalg.solve(_P(self.cov_np), x), 0, -2, -1)
     tr = tr.sum(len(tr.shape) - 1)
     out = (nu - p - 1.0) * 0.5 * logdet_x - tr * 0.5 - nu * (p / 2 * math.log(2)) - nu * 0.5 * logdet_s - _mvlgamma_t(nu * 0.5, p)
-    return _f32(out)
+    return _out(self, out)
 
 
 Wishart.rsample = Wishart.sample = _wishart_rsample
@@ -2759,7 +2852,7 @@ def _lkj_sample(self, sample_shape=()):
     u = u * first_row  # the first row of the onion is empty
     w = y.sqrt() * u
     diag = (1.0 - (w * w).sum(len(shape) + 1)).clamp_min(float(np.finfo(np.float64).tiny)).sqrt()
-    return _f32(w + diag.unsqueeze(len(shape) + 1) * _from_numpy(np.eye(d)))
+    return _out(self, w + diag.unsqueeze(len(shape) + 1) * _from_numpy(np.eye(d)))
 
 
 def _lkj_log_prob(self, value):
@@ -2774,7 +2867,7 @@ def _lkj_log_prob(self, value):
     dm1 = d - 1
     alpha = conc + 0.5 * dm1
     norm = 0.5 * dm1 * math.log(math.pi) + _mvlgamma_t(alpha - 0.5, dm1) - alpha.lgamma() * float(dm1)
-    return _f32(unnorm - norm)
+    return _out(self, unnorm - norm)
 
 
 LKJCholesky.sample = _lkj_sample
@@ -2791,3 +2884,818 @@ __all__ += [
     "IndependentTransform", "ReshapeTransform", "CatTransform", "StackTransform", "CumulativeDistributionTransform",
     "CorrCholeskyTransform", "LowerCholeskyTransform", "PositiveDefiniteTransform",
 ]
+
+
+# ---------------------------------------------------------------------------
+# mode, the missing cdf / icdf, and more closed-form KL divergences (reference formulas)
+# ---------------------------------------------------------------------------
+
+def _par(t: Any, arr: Any) -> _Tensor:
+    """A parameter in float64: the user's Tensor (kept on the tape) when it requires grad, else its numpy copy."""
+    return t.double() if isinstance(t, _Tensor) and t.requires_grad else _P(arr)
+
+
+def _val(value: Any) -> _Tensor:
+    return value.double() if isinstance(value, _Tensor) and value.requires_grad else _P(_f64(value))
+
+
+def _out(d: Distribution, t: _Tensor) -> _Tensor:
+    """Back to the distribution's dtype (float32 unless its parameters are float64)."""
+    return t if getattr(d, "_dt", None) == "f64" else t.float()
+
+
+Distribution.mode = _no_moment("mode")
+
+
+def _mode(cls, fn):
+    def get(self) -> _Tensor:
+        with np.errstate(invalid="ignore", divide="ignore"):  # NaN where the reference mode is undefined
+            return self._t(np.asarray(fn(self), dtype=np.float64))
+    cls.mode = property(get)
+
+
+def _dirichlet_mode(conc):
+    conc = np.asarray(conc, dtype=np.float64)
+    cm1 = np.clip(conc - 1, 0.0, None)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mode = cm1 / cm1.sum(-1, keepdims=True)
+    all_below = (conc < 1).all(-1)
+    one_hot = np.eye(conc.shape[-1])[cm1.argmax(-1)]
+    return np.where(all_below[..., None], one_hot, mode)
+
+
+def _bernoulli_mode(d):
+    p = d.probs_np
+    return np.where(p == 0.5, np.nan, (p >= 0.5).astype(np.float64))
+
+
+def _kuma_mode(d):
+    a, b = d.a_np, d.b_np
+    with np.errstate(invalid="ignore", divide="ignore"):
+        m = np.exp((np.log(a - 1) - np.log(a * b - 1)) / a)
+    return np.where((a < 1) | (b < 1), np.nan, m)
+
+
+def _fisher_mode(d):
+    with np.errstate(invalid="ignore", divide="ignore"):
+        m = (d.d1 - 2) / d.d1
+    return np.where(d.d1 <= 2, np.nan, m) * d.d2 / (d.d2 + 2)
+
+
+_zeros = lambda arr: np.zeros(np.shape(arr))
+for _cls, _fn in (
+    (Normal, lambda d: d.loc_np), (Laplace, lambda d: d.loc_np), (Cauchy, lambda d: d.loc_np),
+    (Gumbel, lambda d: d.loc_np), (StudentT, lambda d: np.broadcast_to(d.loc_np, d.batch_shape)),
+    (LogNormal, lambda d: np.exp(d.base.loc_np - d.base.scale_np ** 2)),
+    (HalfNormal, lambda d: _zeros(d.scale_np)), (HalfCauchy, lambda d: _zeros(d.scale_np)),
+    (Exponential, lambda d: _zeros(d.rate_np)), (Geometric, lambda d: _zeros(d.probs_np)),
+    (Gamma, lambda d: np.clip((d.c_np - 1) / d.r_np, 0.0, None)),
+    (InverseGamma, lambda d: d.r_np / (d.c_np + 1)),
+    (Beta, lambda d: _dirichlet_mode(np.stack([d.alpha_np, d.beta_np], -1))[..., 0]),
+    (Dirichlet, lambda d: _dirichlet_mode(d.conc_np)), (Kumaraswamy, _kuma_mode), (FisherSnedecor, _fisher_mode),
+    (Uniform, lambda d: np.full(d.batch_shape, np.nan)), (Pareto, lambda d: d.scale_np),
+    (GeneralizedPareto, lambda d: d.loc_np),
+    (Weibull, lambda d: d.scale_np * ((d.conc_np - 1) / d.conc_np) ** (1 / d.conc_np)),
+    (VonMises, lambda d: d.loc_np), (Bernoulli, _bernoulli_mode), (Poisson, lambda d: np.floor(d.rate_np)),
+    (Binomial, lambda d: np.minimum(np.floor((d.count_np + 1) * d.probs_np), d.count_np)),
+    (NegativeBinomial, lambda d: np.clip(np.floor((d.count_np - 1) * np.exp(d.logits_np)), 0.0, None)),
+    (Categorical, lambda d: np.argmax(d.probs_np, -1).astype(np.float64)),
+    (OneHotCategorical, lambda d: np.eye(d.probs_np.shape[-1])[np.argmax(d.probs_np, -1)]),
+    (MultivariateNormal, lambda d: np.broadcast_to(d.loc_np, d.batch_shape + d.event_shape)),
+    (LowRankMultivariateNormal, lambda d: d.loc_np),
+):
+    _mode(_cls, _fn)
+Independent.mode = property(lambda self: self.base_dist.mode)
+
+
+def _laplace_cdf(self, value: Any) -> _Tensor:
+    loc, scale, v = _par(self.loc, self.loc_np), _par(self.scale, self.scale_np), _val(value)
+    z = v - loc
+    return _out(self, 0.5 - 0.5 * z.sign() * (-(z.abs() / scale)).expm1())
+
+
+def _laplace_icdf(self, value: Any) -> _Tensor:
+    loc, scale, t = _par(self.loc, self.loc_np), _par(self.scale, self.scale_np), _val(value) - 0.5
+    return _out(self, loc - scale * t.sign() * (t.abs() * -2.0).log1p())
+
+
+def _exponential_cdf(self, value: Any) -> _Tensor:
+    rate = _par(getattr(self, "rate", None), self.rate_np)
+    return _out(self, 1.0 - (-(rate * _val(value))).exp())
+
+
+def _exponential_icdf(self, value: Any) -> _Tensor:
+    rate = _par(getattr(self, "rate", None), self.rate_np)
+    return _out(self, -((-_val(value)).log1p()) / rate)
+
+
+def _uniform_cdf(self, value: Any) -> _Tensor:
+    low, high = _par(getattr(self, "low", None), self.low_np), _par(getattr(self, "high", None), self.high_np)
+    return _out(self, ((_val(value) - low) / (high - low)).clamp(0.0, 1.0))
+
+
+def _uniform_icdf(self, value: Any) -> _Tensor:
+    low, high = _par(getattr(self, "low", None), self.low_np), _par(getattr(self, "high", None), self.high_np)
+    return _out(self, _val(value) * (high - low) + low)
+
+
+def _halfnormal_cdf(self, value: Any) -> _Tensor:
+    scale = _par(self.scale, self.scale_np)
+    return _out(self, (_val(value) / (scale * math.sqrt(2.0))).erf())
+
+
+def _halfnormal_icdf(self, value: Any) -> _Tensor:
+    scale = _par(self.scale, self.scale_np)
+    return _out(self, scale * math.sqrt(2.0) * _val(value).erfinv())
+
+
+def _halfcauchy_cdf(self, value: Any) -> _Tensor:
+    return _out(self, (_val(value) / _P(self.scale_np)).atan() * (2.0 / math.pi))
+
+
+def _halfcauchy_icdf(self, value: Any) -> _Tensor:
+    return _out(self, _P(self.scale_np) * (_val(value) * (math.pi / 2.0)).tan())
+
+
+def _weibull_cdf(self, value: Any) -> _Tensor:
+    scale, conc = _par(self.scale, self.scale_np), _par(self.concentration, self.conc_np)
+    return _out(self, 1.0 - (-((_val(value) / scale).pow(conc))).exp())
+
+
+def _weibull_icdf(self, value: Any) -> _Tensor:
+    scale, conc = _par(self.scale, self.scale_np), _par(self.concentration, self.conc_np)
+    return _out(self, scale * (-((-_val(value)).log1p())).pow(conc.reciprocal()))
+
+
+def _gamma_cdf(self, value: Any) -> _Tensor:
+    from .special import gammainc
+    conc, rate = _par(self.concentration, self.c_np), _par(self.rate, self.r_np)
+    return _out(self, gammainc(conc, rate * _val(value)))
+
+
+def _invgamma_cdf(self, value: Any) -> _Tensor:
+    from .special import gammaincc
+    return _out(self, gammaincc(_P(self.c_np), _P(self.r_np) / _val(value)))
+
+
+def _kuma_icdf(self, value: Any) -> _Tensor:
+    a, b = _P(self.a_np), _P(self.b_np)
+    return _out(self, (1.0 - (1.0 - _val(value)).pow(b.reciprocal())).pow(a.reciprocal()))
+
+
+def _lognormal_cdf(self, value: Any) -> _Tensor:
+    v = value if isinstance(value, _Tensor) and value.requires_grad else self.base._t(_f64(value))
+    return self.base.cdf(v.log())
+
+
+def _lognormal_icdf(self, value: Any) -> _Tensor:
+    return self.base.icdf(value).exp()
+
+
+def _cb_cdf(self, value: Any) -> _Tensor:
+    p, outside, cut, _ = _cb_parts(self)
+    v = _f64(value)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cdfs = (cut ** v * (1.0 - cut) ** (1.0 - v) + cut - 1.0) / (2.0 * cut - 1.0)
+    out = np.where(outside, cdfs, v)
+    return self._t(np.where(v <= 0.0, 0.0, np.where(v >= 1.0, 1.0, out)))
+
+
+def _cb_icdf(self, value: Any) -> _Tensor:
+    p, outside, cut, _ = _cb_parts(self)
+    v = _f64(value)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        x = (np.log1p(-cut + v * (2.0 * cut - 1.0)) - np.log1p(-cut)) / (np.log(cut) - np.log1p(-cut))
+    return self._t(np.where(outside, x, v))
+
+
+for _cls, _cdf, _icdf in (
+    (Laplace, _laplace_cdf, _laplace_icdf), (Exponential, _exponential_cdf, _exponential_icdf),
+    (Uniform, _uniform_cdf, _uniform_icdf), (HalfNormal, _halfnormal_cdf, _halfnormal_icdf),
+    (HalfCauchy, _halfcauchy_cdf, _halfcauchy_icdf), (Weibull, _weibull_cdf, _weibull_icdf),
+    (Gamma, _gamma_cdf, None), (InverseGamma, _invgamma_cdf, None), (Kumaraswamy, None, _kuma_icdf),
+    (LogNormal, _lognormal_cdf, _lognormal_icdf), (ContinuousBernoulli, _cb_cdf, _cb_icdf),
+):
+    # only fill gaps: a class's own cdf / icdf stays
+    if _cdf is not None and _cls.cdf is Distribution.cdf:
+        _cls.cdf = _cdf
+    if _icdf is not None and _cls.icdf is Distribution.icdf:
+        _cls.icdf = _icdf
+
+
+@register_kl(Gamma, Gamma)
+def _kl_gamma_gamma(p: Gamma, q: Gamma) -> _Tensor:
+    pc, pr = _par(p.concentration, p.c_np), _par(p.rate, p.r_np)
+    qc, qr = _par(q.concentration, q.c_np), _par(q.rate, q.r_np)
+    return _out(p, qc * (pr / qr).log() + qc.lgamma() - pc.lgamma() + (pc - qc) * pc.digamma() + (qr - pr) * (pc / pr))
+
+
+@register_kl(Beta, Beta)
+def _kl_beta_beta(p: Beta, q: Beta) -> _Tensor:
+    pa, pb = _par(p.concentration1, p.alpha_np), _par(p.concentration0, p.beta_np)
+    qa, qb = _par(q.concentration1, q.alpha_np), _par(q.concentration0, q.beta_np)
+    sp, sq = pa + pb, qa + qb
+    t1 = qa.lgamma() + qb.lgamma() + sp.lgamma()
+    t2 = pa.lgamma() + pb.lgamma() + sq.lgamma()
+    return _out(p, t1 - t2 + (pa - qa) * pa.digamma() + (pb - qb) * pb.digamma() + (sq - sp) * sp.digamma())
+
+
+@register_kl(Dirichlet, Dirichlet)
+def _kl_dirichlet_dirichlet(p: Dirichlet, q: Dirichlet) -> _Tensor:
+    pc, qc = _par(p.concentration, p.conc_np), _par(q.concentration, q.conc_np)
+    sp, sq = pc.sum(-1), qc.sum(-1)
+    t1 = sp.lgamma() - sq.lgamma()
+    t2 = (pc.lgamma() - qc.lgamma()).sum(-1)
+    return _out(p, t1 - t2 + ((pc - qc) * (pc.digamma() - sp.digamma().unsqueeze(-1))).sum(-1))
+
+
+@register_kl(Poisson, Poisson)
+def _kl_poisson_poisson(p: Poisson, q: Poisson) -> _Tensor:
+    pr, qr = _par(p.rate, p.rate_np), _par(q.rate, q.rate_np)
+    return _out(p, pr * (pr.log() - qr.log()) - (pr - qr))
+
+
+@register_kl(Geometric, Geometric)
+def _kl_geometric_geometric(p: Geometric, q: Geometric) -> _Tensor:
+    pp, qp = _P(p.probs_np), _P(q.probs_np)
+    neg_entropy = ((1.0 - pp) * (-pp).log1p() + pp * pp.log()) / pp
+    return _out(p, neg_entropy - (-qp).log1p() / pp - (qp.log() - (-qp).log1p()))
+
+
+@register_kl(Gumbel, Gumbel)
+def _kl_gumbel_gumbel(p: Gumbel, q: Gumbel) -> _Tensor:
+    ps, qs = _par(p.scale, p.scale_np), _par(q.scale, q.scale_np)
+    pl, ql = _par(p.loc, p.loc_np), _par(q.loc, q.loc_np)
+    ct1, ct2, ct3 = ps / qs, ql / qs, pl / qs
+    t3 = (ct2 + (ct1 + 1.0).lgamma() - ct3).exp()
+    return _out(p, -ct1.log() - ct2 + ct3 + ct1 * _EULER + t3 - (1.0 + _EULER))
+
+
+# ---------------------------------------------------------------------------
+# Categorical moments and Multinomial entropy (parity with the reference library)
+# ---------------------------------------------------------------------------
+
+# a categorical outcome has no numeric order, so the reference library reports NaN moments instead of raising
+Categorical.mean = property(lambda self: self._t(np.full(self._batch_shape, np.nan)))
+Categorical.variance = property(lambda self: self._t(np.full(self._batch_shape, np.nan)))
+
+
+def _multinomial_entropy(self) -> _Tensor:
+    """Exact entropy: `n H(p) - log n! + sum_k E[log X_k!]` with `X_k ~ Binomial(n, p_k)`, summed over the support."""
+    from math import lgamma
+    n = self.total_count
+    p = np.clip(self.probs_np, 0.0, 1.0)
+    cat = -np.sum(np.where(p > 0, p * np.log(np.where(p > 0, p, 1.0)), 0.0), axis=-1)
+    j = np.arange(n + 1, dtype=np.float64)
+    log_fact = np.array([lgamma(v + 1.0) for v in j])
+    log_c = lgamma(n + 1.0) - log_fact - log_fact[::-1]
+    pk = p[..., None]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t_hit = np.where((j == 0) & (pk == 0), 0.0, j * np.log(pk))
+        t_miss = np.where(((n - j) == 0) & (pk == 1), 0.0, (n - j) * np.log1p(-pk))
+    pmf = np.exp(log_c + t_hit + t_miss)
+    term2 = np.sum(pmf * log_fact, axis=(-1, -2))
+    return self._t(n * cat - lgamma(n + 1.0) + term2)
+
+
+Multinomial.entropy = _multinomial_entropy
+
+
+# ---------------------------------------------------------------------------
+# Closed-form KL divergences between different families (and a few same-family pairs)
+# ---------------------------------------------------------------------------
+
+_LOG_2PI = float(np.log(2.0 * np.pi))
+
+
+def _inf_like(t: _Tensor) -> _Tensor:
+    return t * 0.0 + float("inf")
+
+
+def _entropy_t(d) -> _Tensor:
+    """The distribution's entropy as a float64 tensor."""
+    return _P(d.entropy())
+
+
+def _beta_entropy(p: Beta) -> _Tensor:
+    a, b = _par(p.concentration1, p.alpha_np), _par(p.concentration0, p.beta_np)
+    s = a + b
+    return a.lgamma() + b.lgamma() - s.lgamma() - (a - 1.0) * a.digamma() - (b - 1.0) * b.digamma() + (s - 2.0) * s.digamma()
+
+
+def _gamma_entropy(p: Gamma) -> _Tensor:
+    c, r = _par(p.concentration, p.c_np), _par(p.rate, p.r_np)
+    return c - r.log() + c.lgamma() + (1.0 - c) * c.digamma()
+
+
+def _cb_lognorm_probs(probs: np.ndarray) -> np.ndarray:
+    """`log C(lambda)` of the continuous Bernoulli normaliser, with a Taylor expansion around lambda = 1/2."""
+    lam = np.asarray(probs, dtype=np.float64)
+    near = np.abs(lam - 0.5) < 0.001
+    safe = np.where(near, 0.25, lam)
+    exact = np.log(np.abs(2.0 * np.arctanh(1.0 - 2.0 * safe) / (1.0 - 2.0 * safe)))
+    d = lam - 0.5
+    taylor = np.log(2.0) + 4.0 / 3.0 * d ** 2 + 104.0 / 45.0 * d ** 4
+    return np.where(near, taylor, exact)
+
+
+@register_kl(Bernoulli, Poisson)
+def _kl_bernoulli_poisson(p: Bernoulli, q: Poisson) -> _Tensor:
+    pr = _P(p.probs_np)
+    rate = _par(q.rate, q.rate_np)
+    return _out(p, -_entropy_t(p) - (pr * rate.log() - rate))
+
+
+@register_kl(Beta, ContinuousBernoulli)
+def _kl_beta_continuous_bernoulli(p: Beta, q: ContinuousBernoulli) -> _Tensor:
+    a, b = _par(p.concentration1, p.alpha_np), _par(p.concentration0, p.beta_np)
+    qp = _P(q.probs_np)
+    logits = qp.log() - (1.0 - qp).log()
+    return _out(p, -_beta_entropy(p) - (a / (a + b)) * logits - (-qp).log1p() - _P(_cb_lognorm_probs(q.probs_np)))
+
+
+@register_kl(Beta, Exponential)
+def _kl_beta_exponential(p: Beta, q: Exponential) -> _Tensor:
+    a, b = _par(p.concentration1, p.alpha_np), _par(p.concentration0, p.beta_np)
+    rate = _par(q.rate, q.rate_np)
+    return _out(p, -_beta_entropy(p) - rate.log() + rate * (a / (a + b)))
+
+
+@register_kl(Beta, Gamma)
+def _kl_beta_gamma(p: Beta, q: Gamma) -> _Tensor:
+    a, b = _par(p.concentration1, p.alpha_np), _par(p.concentration0, p.beta_np)
+    qc, qr = _par(q.concentration, q.c_np), _par(q.rate, q.r_np)
+    t2 = qc.lgamma() - qc * qr.log()
+    t3 = (qc - 1.0) * (a.digamma() - (a + b).digamma())
+    return _out(p, -_beta_entropy(p) + t2 - t3 + qr * a / (a + b))
+
+
+@register_kl(Beta, Normal)
+def _kl_beta_normal(p: Beta, q: Normal) -> _Tensor:
+    a, b = _par(p.concentration1, p.alpha_np), _par(p.concentration0, p.beta_np)
+    loc, scale = _par(q.loc, q.loc_np), _par(q.scale, q.scale_np)
+    e = a / (a + b)
+    var = scale * scale
+    t3 = (e * (1.0 - e) / (a + b + 1.0) + e * e) * 0.5
+    return _out(p, -_beta_entropy(p) + 0.5 * (var * (2.0 * np.pi)).log() + (t3 - loc * e + loc * loc * 0.5) / var)
+
+
+@register_kl(Cauchy, Cauchy)
+def _kl_cauchy_cauchy(p: Cauchy, q: Cauchy) -> _Tensor:
+    ps, qs = _par(p.scale, p.scale_np), _par(q.scale, q.scale_np)
+    pl, ql = _par(p.loc, p.loc_np), _par(q.loc, q.loc_np)
+    return _out(p, ((ps + qs) ** 2 + (pl - ql) ** 2).log() - (4.0 * ps * qs).log())
+
+
+@register_kl(ContinuousBernoulli, ContinuousBernoulli)
+def _kl_continuous_bernoulli_continuous_bernoulli(p: ContinuousBernoulli, q: ContinuousBernoulli) -> _Tensor:
+    pp, qp = _P(p.probs_np), _P(q.probs_np)
+    p_logits, q_logits = pp.log() - (1.0 - pp).log(), qp.log() - (1.0 - qp).log()
+    t1 = _P(p.mean) * (p_logits - q_logits)
+    t2 = _P(_cb_lognorm_probs(p.probs_np)) + (-pp).log1p()
+    t3 = -_P(_cb_lognorm_probs(q.probs_np)) - (-qp).log1p()
+    return _out(p, t1 + t2 + t3)
+
+
+@register_kl(ContinuousBernoulli, Exponential)
+def _kl_continuous_bernoulli_exponential(p: ContinuousBernoulli, q: Exponential) -> _Tensor:
+    rate = _par(q.rate, q.rate_np)
+    return _out(p, -_entropy_t(p) - rate.log() + rate * _P(p.mean))
+
+
+@register_kl(ContinuousBernoulli, Normal)
+def _kl_continuous_bernoulli_normal(p: ContinuousBernoulli, q: Normal) -> _Tensor:
+    loc, scale = _par(q.loc, q.loc_np), _par(q.scale, q.scale_np)
+    mean, var = _P(p.mean), _P(p.variance)
+    t2 = 0.5 * (_LOG_2PI + (loc / scale) ** 2) + scale.log()
+    t3 = (var + mean * mean - 2.0 * loc * mean) / (2.0 * scale * scale)
+    return _out(p, -_entropy_t(p) + t2 + t3)
+
+
+@register_kl(Exponential, Gamma)
+def _kl_exponential_gamma(p: Exponential, q: Gamma) -> _Tensor:
+    pr = _par(p.rate, p.rate_np)
+    qc, qr = _par(q.concentration, q.c_np), _par(q.rate, q.r_np)
+    ratio = qr / pr
+    return _out(p, -qc * ratio.log() + ratio + qc.lgamma() + qc * _EULER - (1.0 + _EULER))
+
+
+@register_kl(Exponential, Gumbel)
+def _kl_exponential_gumbel(p: Exponential, q: Gumbel) -> _Tensor:
+    pr = _par(p.rate, p.rate_np)
+    ql, qs = _par(q.loc, q.loc_np), _par(q.scale, q.scale_np)
+    prod, ratio = pr * qs, ql / qs
+    return _out(p, prod.log() - 1.0 - ratio + ratio.exp() * prod / (prod + 1.0) + prod.reciprocal())
+
+
+@register_kl(Exponential, Normal)
+def _kl_exponential_normal(p: Exponential, q: Normal) -> _Tensor:
+    pr = _par(p.rate, p.rate_np)
+    loc, scale = _par(q.loc, q.loc_np), _par(q.scale, q.scale_np)
+    var, rate_sqr = scale * scale, pr * pr
+    t1 = 0.5 * (rate_sqr * var * (2.0 * np.pi)).log()
+    return _out(p, t1 - 1.0 + (rate_sqr.reciprocal() - loc / pr + loc * loc * 0.5) / var)
+
+
+@register_kl(Gamma, Exponential)
+def _kl_gamma_exponential(p: Gamma, q: Exponential) -> _Tensor:
+    pc, pr = _par(p.concentration, p.c_np), _par(p.rate, p.r_np)
+    rate = _par(q.rate, q.rate_np)
+    return _out(p, -_gamma_entropy(p) - rate.log() + rate * pc / pr)
+
+
+@register_kl(Gamma, Gumbel)
+def _kl_gamma_gumbel(p: Gamma, q: Gumbel) -> _Tensor:
+    pc, pr = _par(p.concentration, p.c_np), _par(p.rate, p.r_np)
+    ql, qs = _par(q.loc, q.loc_np), _par(q.scale, q.scale_np)
+    prod, ratio = pr * qs, ql / qs
+    t1 = (pc - 1.0) * pc.digamma() - pc.lgamma() - pc
+    t2 = prod.log() + pc / prod
+    t3 = ratio.exp() * (1.0 + prod.reciprocal()).pow(-pc) - ratio
+    return _out(p, t1 + t2 + t3)
+
+
+@register_kl(Gamma, Normal)
+def _kl_gamma_normal(p: Gamma, q: Normal) -> _Tensor:
+    pc, pr = _par(p.concentration, p.c_np), _par(p.rate, p.r_np)
+    loc, scale = _par(q.loc, q.loc_np), _par(q.scale, q.scale_np)
+    var, beta_sqr = scale * scale, pr * pr
+    t1 = 0.5 * (beta_sqr * var * (2.0 * np.pi)).log() - pc - pc.lgamma()
+    t2 = 0.5 * (pc * pc + pc) / beta_sqr
+    t3 = loc * pc / pr
+    return _out(p, t1 + (pc - 1.0) * pc.digamma() + (t2 - t3 + 0.5 * loc * loc) / var)
+
+
+@register_kl(Gumbel, Normal)
+def _kl_gumbel_normal(p: Gumbel, q: Normal) -> _Tensor:
+    pl, ps = _par(p.loc, p.loc_np), _par(p.scale, p.scale_np)
+    ql, qs = _par(q.loc, q.loc_np), _par(q.scale, q.scale_np)
+    ratio = ps / qs
+    t1 = (ratio / float(np.sqrt(2.0 * np.pi))).log()
+    t2 = (np.pi * ratio * 0.5) ** 2 / 3.0
+    t3 = ((pl + ps * _EULER - ql) / qs) ** 2 * 0.5
+    return _out(p, -t1 + t2 + t3 - (_EULER + 1.0))
+
+
+@register_kl(Laplace, Normal)
+def _kl_laplace_normal(p: Laplace, q: Normal) -> _Tensor:
+    pl, ps = _par(p.loc, p.loc_np), _par(p.scale, p.scale_np)
+    ql, qs = _par(q.loc, q.loc_np), _par(q.scale, q.scale_np)
+    var = qs * qs
+    ratio = ps * ps / var
+    t1 = 0.5 * (2.0 * ratio / np.pi).log()
+    return _out(p, -t1 + ratio + (0.5 * pl * pl - pl * ql + 0.5 * ql * ql) / var - 1.0)
+
+
+@register_kl(Normal, Gumbel)
+def _kl_normal_gumbel(p: Normal, q: Gumbel) -> _Tensor:
+    pl, ps = _par(p.loc, p.loc_np), _par(p.scale, p.scale_np)
+    ql, qs = _par(q.loc, q.loc_np), _par(q.scale, q.scale_np)
+    mean_ratio, var_ratio, loc_ratio = pl / qs, (ps / qs) ** 2, ql / qs
+    t3 = (-mean_ratio + 0.5 * var_ratio + loc_ratio).exp()
+    return _out(p, -0.5 * var_ratio.log() + (mean_ratio - loc_ratio) + t3 - 0.5 * (1.0 + _LOG_2PI))
+
+
+@register_kl(Normal, Laplace)
+def _kl_normal_laplace(p: Normal, q: Laplace) -> _Tensor:
+    pl, ps = _par(p.loc, p.loc_np), _par(p.scale, p.scale_np)
+    ql, qs = _par(q.loc, q.loc_np), _par(q.scale, q.scale_np)
+    diff = pl - ql
+    z = diff / ps
+    t2 = float(np.sqrt(2.0 / np.pi)) * ps * (-0.5 * z * z).exp()
+    t3 = diff * (z * float(np.sqrt(0.5))).erf()
+    return _out(p, -(ps / qs).log() + (t2 + t3) / qs - 0.5 * (1.0 + float(np.log(0.5 * np.pi))))
+
+
+@register_kl(Pareto, Exponential)
+def _kl_pareto_exponential(p: Pareto, q: Exponential) -> _Tensor:
+    pa, ps = _par(p.alpha, p.alpha_np), _par(p.scale, p.scale_np)
+    rate = _par(q.rate, q.rate_np)
+    prod = ps * rate
+    # alpha <= 1 has an infinite mean: guard the division, then mask
+    safe_a = _where(pa > 1.0, pa, pa * 0.0 + 2.0)
+    out = (pa / prod).log() - pa.reciprocal() + pa * prod / (safe_a - 1.0) - 1.0
+    return _out(p, _where(pa > 1.0, out, _inf_like(out)))
+
+
+@register_kl(Pareto, Gamma)
+def _kl_pareto_gamma(p: Pareto, q: Gamma) -> _Tensor:
+    pa, ps = _par(p.alpha, p.alpha_np), _par(p.scale, p.scale_np)
+    qc, qr = _par(q.concentration, q.c_np), _par(q.rate, q.r_np)
+    common = ps.log() + pa.reciprocal()
+    safe_a = _where(pa > 1.0, pa, pa * 0.0 + 2.0)
+    out = pa.log() - common + qc.lgamma() - qc * qr.log() + (1.0 - qc) * common + qr * pa * ps / (safe_a - 1.0) - 1.0
+    return _out(p, _where(pa > 1.0, out, _inf_like(out)))
+
+
+@register_kl(Pareto, Pareto)
+def _kl_pareto_pareto(p: Pareto, q: Pareto) -> _Tensor:
+    pa, ps = _par(p.alpha, p.alpha_np), _par(p.scale, p.scale_np)
+    qa, qs = _par(q.alpha, q.alpha_np), _par(q.scale, q.scale_np)
+    alpha_ratio = qa / pa
+    out = qa * (ps / qs).log() - alpha_ratio.log() + alpha_ratio - 1.0
+    return _out(p, _where(ps >= qs, out, _inf_like(out)))
+
+
+@register_kl(HalfNormal, HalfNormal)
+def _kl_halfnormal_halfnormal(p: HalfNormal, q: HalfNormal) -> _Tensor:
+    ps, qs = _par(p.scale, p.scale_np), _par(q.scale, q.scale_np)
+    return _out(p, (qs / ps).log() + (ps * ps) / (2.0 * qs * qs) - 0.5)
+
+
+@register_kl(OneHotCategorical, OneHotCategorical)
+def _kl_onehotcategorical_onehotcategorical(p: OneHotCategorical, q: OneHotCategorical) -> _Tensor:
+    pp, qp = np.clip(p.probs_np, 1e-30, None), np.clip(q.probs_np, 1e-30, None)
+    return _wrap(np.sum(p.probs_np * (np.log(pp) - np.log(qp)), axis=-1))
+
+
+# ---------------------------------------------------------------------------
+# `support`: the constraint a value must satisfy to have non-zero probability (parity with the reference library)
+# ---------------------------------------------------------------------------
+
+from . import constraints  # noqa: E402  (re-exported: `from oxideon.distributions import constraints`)
+
+
+def _no_support(self):
+    raise NotImplementedError(f"{type(self).__name__} does not define a support constraint")
+
+
+Distribution.support = property(_no_support)
+
+_SUPPORTS = {
+    "Normal": constraints.real, "Cauchy": constraints.real, "Gumbel": constraints.real, "Laplace": constraints.real,
+    "StudentT": constraints.real, "VonMises": constraints.real, "LogitRelaxedBernoulli": constraints.real,
+    "Chi2": constraints.positive, "FisherSnedecor": constraints.positive, "InverseGamma": constraints.positive,
+    "LogNormal": constraints.positive, "Weibull": constraints.positive,
+    "Exponential": constraints.nonnegative, "Gamma": constraints.nonnegative, "HalfCauchy": constraints.nonnegative,
+    "HalfNormal": constraints.nonnegative,
+    "Beta": constraints.unit_interval, "ContinuousBernoulli": constraints.unit_interval,
+    "Kumaraswamy": constraints.unit_interval, "RelaxedBernoulli": constraints.unit_interval,
+    "Bernoulli": constraints.boolean,
+    "Dirichlet": constraints.simplex, "LogisticNormal": constraints.simplex, "RelaxedOneHotCategorical": constraints.simplex,
+    "OneHotCategorical": constraints.one_hot, "OneHotCategoricalStraightThrough": constraints.one_hot,
+    "Geometric": constraints.nonnegative_integer, "NegativeBinomial": constraints.nonnegative_integer,
+    "Poisson": constraints.nonnegative_integer,
+    "MultivariateNormal": constraints.real_vector, "LowRankMultivariateNormal": constraints.real_vector,
+    "ExpRelaxedCategorical": constraints.real_vector,
+    "LKJCholesky": constraints.corr_cholesky, "Wishart": constraints.positive_definite,
+}
+for _name, _con in _SUPPORTS.items():
+    if _name in globals():
+        setattr(globals()[_name], "support", _con)
+
+
+def _param_support(name, fn):
+    if name in globals():
+        setattr(globals()[name], "support", property(fn))
+
+
+_param_support("Uniform", lambda self: constraints.interval(_P(self.low_np), _P(self.high_np)))
+_param_support("Binomial", lambda self: constraints.integer_interval(0, _from_numpy(self.count_np)))
+_param_support("Multinomial", lambda self: constraints.multinomial(self.total_count))
+_param_support("Categorical", lambda self: constraints.integer_interval(0, self.probs_np.shape[-1] - 1))
+_param_support("Pareto", lambda self: constraints.greater_than_eq(_P(self.scale_np)))
+_param_support("Independent", lambda self: constraints.independent(self.base_dist.support, self.reinterpreted_batch_ndims))
+_param_support("MixtureSameFamily", lambda self: self.component_distribution.support)
+
+
+def _mvn_precision_matrix(self) -> _Tensor:
+    return _wrap(np.linalg.inv(self.cov_np))
+
+
+MultivariateNormal.precision_matrix = property(_mvn_precision_matrix)
+LowRankMultivariateNormal.covariance_matrix = property(lambda self: self.mvn.covariance_matrix)
+LowRankMultivariateNormal.scale_tril = property(lambda self: self.mvn.scale_tril)
+LowRankMultivariateNormal.precision_matrix = property(lambda self: self.mvn.precision_matrix)
+LowRankMultivariateNormal.entropy = lambda self: self.mvn.entropy()
+LowRankMultivariateNormal.cov_factor = property(lambda self: _wrap(self.w_np))
+LowRankMultivariateNormal.cov_diag = property(lambda self: _wrap(self.d_np))
+
+
+# ---------------------------------------------------------------------------
+# Remaining base-class API and parameter attributes of the reference library
+# ---------------------------------------------------------------------------
+
+def _perplexity(self) -> _Tensor:
+    """`exp(entropy)`."""
+    return self.entropy().exp()
+
+
+def _sample_n(self, n: int) -> _Tensor:
+    return self.sample((int(n),))
+
+
+def _set_default_validate_args(value: bool) -> None:
+    if value not in (True, False):
+        raise ValueError("set_default_validate_args expects a bool")
+    Distribution._default_validate_args = bool(value)
+
+
+def _dist_expand(self, batch_shape, _instance=None):
+    """A copy of this distribution broadcast to `batch_shape` (distributions with a scalar event only)."""
+    import copy
+
+    if self._event_shape:
+        raise NotImplementedError(f"{type(self).__name__}.expand is only available for scalar-event distributions")
+    batch_shape = tuple(int(b) for b in batch_shape)
+    try:
+        np.broadcast_shapes(tuple(self._batch_shape), batch_shape)
+    except ValueError as err:
+        raise RuntimeError(f"The expanded size {batch_shape} does not match the batch shape {tuple(self._batch_shape)}") from err
+    if np.broadcast_shapes(tuple(self._batch_shape), batch_shape) != batch_shape:
+        raise RuntimeError(f"The expanded size {batch_shape} does not match the batch shape {tuple(self._batch_shape)}")
+    new = copy.copy(self)
+    for key, val in list(vars(self).items()):
+        if isinstance(val, np.ndarray) and val.ndim <= len(batch_shape):
+            setattr(new, key, np.ascontiguousarray(np.broadcast_to(val, batch_shape)))
+        elif isinstance(val, _Tensor) and val.ndim <= len(batch_shape) and key != "base":
+            setattr(new, key, val.expand(list(batch_shape)).contiguous())
+        elif isinstance(val, Distribution):
+            setattr(new, key, val.expand(batch_shape))
+    new._batch_shape = batch_shape
+    return new
+
+
+def _enumerate_values(self, values: np.ndarray, expand: bool) -> _Tensor:
+    bs = tuple(self._batch_shape)
+    arr = values.reshape((-1,) + (1,) * len(bs))
+    if expand:
+        arr = np.broadcast_to(arr, (arr.shape[0],) + bs)
+    return self._t(np.ascontiguousarray(arr))
+
+
+def _bernoulli_enumerate_support(self, expand: bool = True) -> _Tensor:
+    return _enumerate_values(self, np.arange(2, dtype=np.float64), expand)
+
+
+def _categorical_enumerate_support(self, expand: bool = True) -> _Tensor:
+    return _enumerate_values(self, np.arange(self.probs_np.shape[-1], dtype=np.float64), expand)
+
+
+def _binomial_enumerate_support(self, expand: bool = True) -> _Tensor:
+    n = np.unique(self.count_np)
+    if n.size != 1:
+        raise NotImplementedError("Inhomogeneous total count not supported by `enumerate_support`.")
+    return _enumerate_values(self, np.arange(int(n[0]) + 1, dtype=np.float64), expand)
+
+
+Distribution.perplexity = _perplexity
+Distribution.sample_n = _sample_n
+Distribution.set_default_validate_args = staticmethod(_set_default_validate_args)
+Distribution.expand = _dist_expand
+for _cls, _fn in ((Bernoulli, _bernoulli_enumerate_support), (Categorical, _categorical_enumerate_support), (Binomial, _binomial_enumerate_support)):
+    _cls.enumerate_support = _fn
+    _cls.has_enumerate_support = True
+
+
+def _logit_of(p: np.ndarray) -> np.ndarray:
+    with np.errstate(divide="ignore"):
+        return np.log(p) - np.log1p(-p)
+
+
+Binomial.total_count = property(lambda self: self._t(np.broadcast_to(self.count_np, self._batch_shape).astype(np.float64)))
+Binomial.probs = property(lambda self: self._t(np.broadcast_to(self.probs_np, self._batch_shape)))
+Binomial.logits = property(lambda self: self._t(np.broadcast_to(self.logits_np, self._batch_shape)))
+Geometric.logits = property(lambda self: self._t(_logit_of(self.probs_np)))
+ContinuousBernoulli.probs = property(lambda self: self._t(self.probs_np))
+ContinuousBernoulli.logits = property(lambda self: self._t(_logit_of(self.probs_np)))
+Multinomial.probs = property(lambda self: self._t(self.probs_np))
+Multinomial.logits = property(lambda self: self._t(np.log(self.probs_np)))
+HalfCauchy.scale = property(lambda self: self._t(self.scale_np))
+LogNormal.loc = property(lambda self: self.base.loc)
+LogNormal.scale = property(lambda self: self.base.scale)
+Weibull.concentration_reciprocal = property(lambda self: self.concentration.reciprocal())
+
+
+# ---------------------------------------------------------------------------
+# Transform `domain` / `codomain` and the `biject_to` / `transform_to` registries
+# ---------------------------------------------------------------------------
+
+def _set_ranges(cls, domain, codomain):
+    cls.domain = domain if callable(domain) and isinstance(domain, property) else domain
+    cls.codomain = codomain
+
+
+def _ind(base, n):
+    return constraints.independent(base, n)
+
+
+def _affine_domain(self):
+    return _ind(constraints.real, self.event_dim) if self.event_dim else constraints.real
+
+
+ExpTransform.domain, ExpTransform.codomain = constraints.real, constraints.positive
+PowerTransform.domain, PowerTransform.codomain = constraints.positive, constraints.positive
+SigmoidTransform.domain, SigmoidTransform.codomain = constraints.real, constraints.unit_interval
+TanhTransform.domain, TanhTransform.codomain = constraints.real, constraints.interval(-1.0, 1.0)
+AbsTransform.domain, AbsTransform.codomain = constraints.real, constraints.positive
+SoftplusTransform.domain, SoftplusTransform.codomain = constraints.real, constraints.positive
+SoftmaxTransform.domain, SoftmaxTransform.codomain = constraints.real_vector, constraints.simplex
+StickBreakingTransform.domain, StickBreakingTransform.codomain = constraints.real_vector, constraints.simplex
+CorrCholeskyTransform.domain, CorrCholeskyTransform.codomain = constraints.real_vector, constraints.corr_cholesky
+LowerCholeskyTransform.domain, LowerCholeskyTransform.codomain = _ind(constraints.real, 2), constraints.lower_cholesky
+PositiveDefiniteTransform.domain, PositiveDefiniteTransform.codomain = _ind(constraints.real, 2), constraints.positive_definite
+AffineTransform.domain = property(_affine_domain)
+AffineTransform.codomain = property(_affine_domain)
+# the reference library marks these two as not strictly bijective (the matrix is only determined up to its triangle)
+LowerCholeskyTransform.bijective = False
+PositiveDefiniteTransform.bijective = False
+
+
+def _compose_domain(self):
+    if not self.parts:
+        return constraints.real
+    domain = self.parts[0].domain
+    # a later part with a larger event_dim than the first one turns batch dims of the domain into event dims
+    event_dim = self.parts[-1].codomain.event_dim
+    for part in reversed(self.parts):
+        event_dim += part.domain.event_dim - part.codomain.event_dim
+        event_dim = max(event_dim, part.domain.event_dim)
+    if event_dim > domain.event_dim:
+        domain = _ind(domain, event_dim - domain.event_dim)
+    return domain
+
+
+def _compose_codomain(self):
+    if not self.parts:
+        return constraints.real
+    codomain = self.parts[-1].codomain
+    event_dim = self.parts[0].domain.event_dim
+    for part in self.parts:
+        event_dim += part.codomain.event_dim - part.domain.event_dim
+        event_dim = max(event_dim, part.codomain.event_dim)
+    if event_dim > codomain.event_dim:
+        codomain = _ind(codomain, event_dim - codomain.event_dim)
+    return codomain
+
+
+ComposeTransform.domain = property(_compose_domain)
+ComposeTransform.codomain = property(_compose_codomain)
+IndependentTransform.domain = property(lambda self: _ind(self.base_transform.domain, self.reinterpreted_batch_ndims))
+IndependentTransform.codomain = property(lambda self: _ind(self.base_transform.codomain, self.reinterpreted_batch_ndims))
+ReshapeTransform.domain = property(lambda self: _ind(constraints.real, len(self.in_shape)))
+ReshapeTransform.codomain = property(lambda self: _ind(constraints.real, len(self.out_shape)))
+CatTransform.domain = property(lambda self: constraints.cat([t.domain for t in self.transforms], self.dim, self.lengths))
+CatTransform.codomain = property(lambda self: constraints.cat([t.codomain for t in self.transforms], self.dim, self.lengths))
+StackTransform.domain = property(lambda self: constraints.stack([t.domain for t in self.transforms], self.dim))
+StackTransform.codomain = property(lambda self: constraints.stack([t.codomain for t in self.transforms], self.dim))
+CumulativeDistributionTransform.domain = property(lambda self: self.distribution.support)
+CumulativeDistributionTransform.codomain = constraints.unit_interval
+_InverseTransform.domain = property(lambda self: self._base.codomain)
+_InverseTransform.codomain = property(lambda self: self._base.domain)
+
+
+class ConstraintRegistry:
+    """Maps a constraint to a transform from unconstrained reals onto it (`biject_to`) or onto a related space
+    (`transform_to`). Register a constraint class, or one singleton instance such as `constraints.real`."""
+
+    def __init__(self):
+        self._by_type: Dict[type, Callable[[Any], Transform]] = {}
+        self._by_id: Dict[int, Callable[[Any], Transform]] = {}
+
+    def register(self, constraint, factory=None):
+        if factory is None:
+            return lambda f: self.register(constraint, f)
+        if isinstance(constraint, type):
+            self._by_type[constraint] = factory
+        else:
+            self._by_id[id(constraint)] = factory
+        return factory
+
+    def __call__(self, constraint):
+        factory = self._by_id.get(id(constraint)) or self._by_type.get(type(constraint))
+        if factory is None:
+            raise NotImplementedError(f"Cannot transform {type(constraint).__name__} constraints")
+        return factory(constraint)
+
+
+def _make_registry(simplex_transform) -> ConstraintRegistry:
+    reg = ConstraintRegistry()
+    cn = constraints
+
+    def affine_from(c, lower):
+        return ComposeTransform([ExpTransform(), AffineTransform(lower, 1.0)])
+
+    def interval_t(c):
+        return ComposeTransform([SigmoidTransform(), AffineTransform(c.lower_bound, c.upper_bound - c.lower_bound)])
+
+    reg.register(cn.real, lambda c: ComposeTransform([]))
+    reg.register(cn.positive, lambda c: ExpTransform())
+    reg.register(cn.nonnegative, lambda c: ExpTransform())
+    reg.register(cn._GreaterThan, lambda c: affine_from(c, c.lower_bound))
+    reg.register(cn._GreaterThanEq, lambda c: affine_from(c, c.lower_bound))
+    reg.register(cn._LessThan, lambda c: ComposeTransform([ExpTransform(), AffineTransform(c.upper_bound, -1.0)]))
+    reg.register(cn._Interval, interval_t)
+    reg.register(cn._HalfOpenInterval, interval_t)
+    reg.register(cn._IndependentConstraint, lambda c: IndependentTransform(reg(c.base_constraint), c.reinterpreted_batch_ndims))
+    reg.register(cn._LowerCholesky, lambda c: LowerCholeskyTransform())
+    reg.register(cn._PositiveDefinite, lambda c: PositiveDefiniteTransform())
+    reg.register(cn._CorrCholesky, lambda c: CorrCholeskyTransform())
+    reg.register(cn._Cat, lambda c: CatTransform([reg(s) for s in c.cseq], c.dim, c.lengths))
+    reg.register(cn._Stack, lambda c: StackTransform([reg(s) for s in c.cseq], c.dim))
+    reg.register(cn.simplex, lambda c: simplex_transform())
+    return reg
+
+
+biject_to = _make_registry(StickBreakingTransform)
+transform_to = _make_registry(SoftmaxTransform)

@@ -314,7 +314,9 @@ fn float_to_i64_reference(v: f64) -> i64 {
 /// would wrap the low bits to 0 instead).
 #[inline]
 fn float_to_i32_reference(v: f64) -> i32 {
-    if v.is_finite() && v > (i32::MIN as f64) && v < (i32::MAX as f64) {
+    // Range check is on the truncated value: 2147483647.9 and -2147483648.9
+    // are valid (truncate to MAX / MIN); exact i32 bounds are representable in f64.
+    if v.is_finite() && v > (i32::MIN as f64) - 1.0 && v < (i32::MAX as f64) + 1.0 {
         v as i32
     } else {
         i32::MIN

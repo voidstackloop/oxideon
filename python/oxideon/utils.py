@@ -53,15 +53,109 @@ def set_seed(seed: int = 42):
 set_random_seed = set_seed
 
 
+def _cuda_groups(grads):
+    """`grads` grouped by (device, dtype) when every one is a contiguous CUDA float tensor, else None."""
+    groups = {}
+    for i, g in enumerate(grads):
+        dev, dt = str(g.device), str(g.dtype)
+        if not dev.startswith("cuda") or dt not in ("f16", "bf16", "f32", "f64") or not g.is_contiguous():
+            return None
+        groups.setdefault((dev, dt), []).append(i)
+    return groups
+
+
+def _cuda_fused_norm(grads, norm_type: float):
+    """The sum of |g|^p (max |g| for p = inf) over CUDA gradients with the multi-tensor kernel: one launch per 128
+    gradients and one read-back per (device, dtype). None when it does not apply."""
+    groups = _cuda_groups(grads)
+    if not groups:
+        return None
+    from .oxideon import _cuda_norm_multi
+    vals = []
+    for idx in groups.values():
+        v = _cuda_norm_multi([grads[i] for i in idx], float(norm_type))
+        if v is None:
+            return None
+        vals.append(v)
+    if norm_type == float("inf"):
+        return float("nan") if any(math.isnan(v) for v in vals) else max(vals)
+    return sum(vals)
+
+
+def _cuda_scale_all(grads, c: float):
+    """`g * c` for every gradient with the multi-tensor CUDA kernel (fresh tensors, same dtype and device), or None
+    when the gradients are not all contiguous CUDA floats."""
+    groups = _cuda_groups(grads)
+    if not groups:
+        return None
+    from .oxideon import _cuda_scale_multi
+    scaled = [None] * len(grads)
+    for idx in groups.values():
+        outs = _cuda_scale_multi([grads[i] for i in idx], float(c))
+        if outs is None:
+            return None
+        for i, o in zip(idx, outs):
+            scaled[i] = o
+    return scaled
+
+
+def _total_grad_norm(grads, norm_type: float) -> float:
+    """The joint Lp norm of `grads`. Each gradient's partial (sum of |g|^p, or max |g|) stays on its device and the
+    partials of a device are combined there in f64, so a GPU pays one read-back per device instead of one per gradient
+    (96 small CUDA gradients took 3 ms, 8x the CPU). Half-precision gradients are upcast first (|g|^2 overflowed f16
+    from 256)."""
+    from .primitives import stack
+    inf = norm_type == float("inf")
+    fused = _cuda_fused_norm(grads, norm_type)
+    if fused is not None:
+        return fused if inf else fused ** (1.0 / norm_type)
+    by_dev = {}
+    for g in grads:
+        if str(g.dtype) in ("f16", "bf16"):
+            g = g.to_dtype("f32")
+        a = g.abs()
+        if inf:
+            part = a.max()
+        elif norm_type == 2.0:
+            part = (a * a).sum()
+        elif norm_type == 1.0:
+            part = a.sum()
+        else:
+            part = a.powf(norm_type).sum()
+        by_dev.setdefault(str(g.device), []).append(part)
+    vals = []
+    for dev, parts in by_dev.items():
+        if dev.startswith("cpu"):
+            vals.extend(float(p.item()) for p in parts)
+            continue
+        joint = stack([p.reshape([1]) for p in parts]).to_dtype("f64")
+        vals.append(float((joint.max() if inf else joint.sum()).item()))
+    if inf:  # NaN-aware: Python's max() ignored a NaN that was not first, hiding a non-finite gradient
+        return float("nan") if any(math.isnan(v) for v in vals) else max(vals)
+    return sum(vals) ** (1.0 / norm_type)
+
+
+class _Norm(float):
+    """The total norm `clip_grad_norm_` returns: a float that also answers `.item()` (the reference library returns a
+    0-d tensor, and training loops call `.item()` on it)."""
+
+    def item(self) -> float:
+        return float(self)
+
+
 def clip_grad_norm_(
     parameters,
     max_norm: float,
     norm_type: float = 2.0,
     error_if_nonfinite: bool = False,
+    foreach: Optional[bool] = None,
 ) -> float:
-    """Clips the joint Lp norm of gradients across `parameters` to at most `max_norm`."""
+    """Clips the joint Lp norm of gradients across `parameters` to at most `max_norm` and returns the norm before
+    clipping. `foreach` is accepted for compatibility (the gradients are always processed together)."""
     max_norm = float(max_norm)
     norm_type = float(norm_type)
+    if hasattr(parameters, "to_numpy"):  # a single tensor (iterating it walked its rows as separate "parameters")
+        parameters = [parameters]
 
     param_list = []
     grads = []
@@ -72,34 +166,63 @@ def clip_grad_norm_(
             grads.append(g)
 
     if not grads:
-        return 0.0
+        return _Norm(0.0)
 
-    if norm_type == float("inf"):
-        total = max(float(g.abs().max().item()) for g in grads)
-    elif norm_type <= 0.0 or math.isnan(norm_type):
+    if norm_type != float("inf") and (norm_type <= 0.0 or math.isnan(norm_type)):
         raise ValueError(f"clip_grad_norm_ requires norm_type > 0 or inf, got {norm_type}")
-    else:
-        total = 0.0
-        for g in grads:
-            total += float(g.abs().powf(norm_type).sum().item())
-        total = total ** (1.0 / norm_type)
+    total = _Norm(_total_grad_norm(grads, norm_type))
 
     if error_if_nonfinite and (math.isnan(total) or math.isinf(total)):
         raise RuntimeError(f"The total norm of order {norm_type} for gradients is non-finite ({total}).")
 
     clip_coef = max_norm / (total + 1e-6)
     if clip_coef < 1.0:
-        for p, g in zip(param_list, grads):
-            scaled_g = g.mul_scalar(clip_coef)
+        scaled = _cuda_scale_all(grads, clip_coef)  # CUDA: one launch per 128 gradients instead of one per gradient
+        for k, (p, g) in enumerate(zip(param_list, grads)):
+            scaled_g = scaled[k] if scaled is not None else g.mul_scalar(clip_coef)
             if hasattr(p, "set_grad"):
                 p.set_grad(scaled_g)
 
     return total
 
 
-def clip_grad_value_(parameters, clip_value: float):
+def get_total_norm(tensors, norm_type: float = 2.0, error_if_nonfinite: bool = False, foreach: Optional[bool] = None) -> float:
+    """The joint Lp norm of `tensors` (a tensor or an iterable of them, e.g. gradients), as `clip_grad_norm_` computes
+    it; with `clip_grads_with_norm_` the two halves of `clip_grad_norm_` can run separately (e.g. after combining the
+    norms of several shards)."""
+    norm_type = float(norm_type)
+    ts = [tensors] if hasattr(tensors, "to_numpy") else [t for t in tensors if t is not None]
+    if not ts:
+        return _Norm(0.0)
+    if norm_type != float("inf") and (norm_type <= 0.0 or math.isnan(norm_type)):
+        raise ValueError(f"get_total_norm requires norm_type > 0 or inf, got {norm_type}")
+    total = _total_grad_norm([t.detach() if hasattr(t, "detach") else t for t in ts], norm_type)
+    if error_if_nonfinite and (math.isnan(total) or math.isinf(total)):
+        raise RuntimeError(f"The total norm of order {norm_type} is non-finite ({total}).")
+    return _Norm(total)
+
+
+def clip_grads_with_norm_(parameters, max_norm: float, total_norm: float, foreach: Optional[bool] = None) -> None:
+    """Scales every gradient of `parameters` by `min(1, max_norm / (total_norm + 1e-6))`, given a precomputed total
+    norm (see `get_total_norm`)."""
+    total = float(total_norm.item() if hasattr(total_norm, "item") else total_norm)
+    coef = float(max_norm) / (total + 1e-6)
+    if coef >= 1.0:
+        return None
+    if hasattr(parameters, "to_numpy"):
+        parameters = [parameters]
+    for p in parameters:
+        g = p.grad() if hasattr(p, "grad") and callable(p.grad) else getattr(p, "grad", None)
+        if g is not None and hasattr(p, "set_grad"):
+            p.set_grad(g.mul_scalar(coef))
+    return None
+
+
+def clip_grad_value_(parameters, clip_value: float, foreach: Optional[bool] = None):
     """Clips gradient values of an iterable of parameters elementwise to `[-clip_value, clip_value]`."""
     clip_value = float(clip_value)
+    if hasattr(parameters, "to_numpy"):  # a single tensor
+        parameters = [parameters]
     for p in parameters:
         g = p.grad() if hasattr(p, "grad") and callable(p.grad) else getattr(p, "grad", None)
         if g is not None and hasattr(g, "clamp"):
@@ -556,6 +679,8 @@ __all__ = [
     "set_random_seed",
     "clip_grad_norm_",
     "clip_grad_value_",
+    "get_total_norm",
+    "clip_grads_with_norm_",
     "total_norm",
     "model_summary",
     "BenchmarkTimer",

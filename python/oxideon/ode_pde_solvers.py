@@ -307,3 +307,113 @@ class Diffusion1DEquation:
             u = u_next
 
         return _from_numpy(u.astype(np.float32))
+
+
+
+class Poisson2DEquation:
+    """2D Poisson Equation solver: d2u/dx2 + d2u/dy2 = f with Dirichlet boundaries."""
+
+    @staticmethod
+    def solve(
+        rhs: Union[_Tensor, np.ndarray],
+        dx: float = 0.05,
+        dy: float = 0.05,
+        boundary: Optional[Union[_Tensor, np.ndarray]] = None,
+        tol: float = 1e-6,
+        max_iter: int = 5000,
+    ) -> _Tensor:
+        """Solves nabla^2 u = rhs via vectorised red-black Successive Over-Relaxation (SOR)."""
+        f = (rhs.to_numpy() if isinstance(rhs, _Tensor) else np.asarray(rhs, dtype=np.float64)).astype(np.float64)
+        if f.ndim != 2 or f.shape[0] < 3 or f.shape[1] < 3:
+            raise ValueError(f"Poisson2DEquation requires 2D grid >= 3x3, got {f.shape}")
+        if dx <= 0 or dy <= 0:
+            raise ValueError("dx and dy must be positive")
+        u = (
+            (boundary.to_numpy() if isinstance(boundary, _Tensor) else np.asarray(boundary, dtype=np.float64))
+            .astype(np.float64)
+            .copy()
+            if boundary is not None
+            else np.zeros_like(f)
+        )
+        if u.shape != f.shape:
+            raise ValueError(f"boundary shape {u.shape} != rhs shape {f.shape}")
+
+        nx, ny = f.shape
+        dx2, dy2 = dx * dx, dy * dy
+        denom = 2.0 * (dx2 + dy2)
+        # Optimal SOR relaxation factor for rectangular grid
+        rho_jacobi = 0.5 * (math.cos(math.pi / (nx - 1)) + math.cos(math.pi / (ny - 1)))
+        omega = 2.0 / (1.0 + math.sqrt(max(1e-12, 1.0 - rho_jacobi * rho_jacobi)))
+
+        ii, jj = np.ogrid[1 : nx - 1, 1 : ny - 1]
+        red = ((ii + jj) & 1) == 0
+        black = ~red
+
+        for _ in range(max_iter):
+            u_old = u.copy()
+            for mask in (red, black):
+                gs = (
+                    dy2 * (u[2:, 1:-1] + u[:-2, 1:-1])
+                    + dx2 * (u[1:-1, 2:] + u[1:-1, :-2])
+                    - dx2 * dy2 * f[1:-1, 1:-1]
+                ) / denom
+                u_int = u[1:-1, 1:-1]
+                u_int[mask] = (1.0 - omega) * u_int[mask] + omega * gs[mask]
+            if np.max(np.abs(u - u_old)) < tol:
+                break
+
+        return _from_numpy(u.astype(np.float32))
+
+
+
+class ImplicitEuler:
+    """A-stable Backward Euler ODE solver with Newton-Raphson for stiff systems."""
+
+    @staticmethod
+    def solve(
+        f: Callable[[float, np.ndarray], Any],
+        y0: Any,
+        t_span: Tuple[float, float],
+        num_steps: int = 100,
+        tol: float = 1e-8,
+        max_newton: int = 25,
+    ) -> Tuple[np.ndarray, _Tensor]:
+        """Integrates dy/dt = f(t, y) via y_{n+1} = y_n + dt * f(t_{n+1}, y_{n+1})."""
+        if num_steps < 1:
+            raise ValueError("num_steps must be >= 1")
+        y = (y0.to_numpy() if isinstance(y0, _Tensor) else np.asarray(y0, dtype=np.float64)).astype(np.float64).reshape(-1).copy()
+        t0, t1 = float(t_span[0]), float(t_span[1])
+        dt = (t1 - t0) / num_steps
+        times = np.linspace(t0, t1, num_steps + 1, dtype=np.float64)
+        traj = np.empty((num_steps + 1, y.size), dtype=np.float64)
+        traj[0] = y
+        n = y.size
+        eye = np.eye(n, dtype=np.float64)
+
+        def _f(t: float, state: np.ndarray) -> np.ndarray:
+            v = f(t, state)
+            return (v.to_numpy() if isinstance(v, _Tensor) else np.asarray(v, dtype=np.float64)).astype(np.float64).reshape(-1)
+
+        for step in range(num_steps):
+            t_next = float(times[step + 1])
+            y_cur = y.copy()
+            y_next = y + dt * _f(float(times[step]), y)
+            for _ in range(max_newton):
+                f_val = _f(t_next, y_next)
+                res = y_next - y_cur - dt * f_val
+                if np.linalg.norm(res, ord=np.inf) < tol:
+                    break
+                jac = np.zeros((n, n), dtype=np.float64)
+                for i in range(n):
+                    h = 1e-7 * max(1.0, abs(float(y_next[i])))
+                    yp = y_next.copy()
+                    yp[i] += h
+                    jac[:, i] = (_f(t_next, yp) - f_val) / h
+                delta = np.linalg.solve(eye - dt * jac, -res)
+                y_next = y_next + delta
+                if np.linalg.norm(delta, ord=np.inf) < tol:
+                    break
+            y = y_next
+            traj[step + 1] = y
+
+        return times, _from_numpy(traj.astype(np.float32))

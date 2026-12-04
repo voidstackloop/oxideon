@@ -47,7 +47,8 @@ struct TensorInner {
     /// The op that produced this tensor (`None` = leaf). Behind a lock only so `backward(release)` can swap it for a stub
     /// that holds no inputs or saved tensors once it has been used; never held while a backward closure runs.
     node: Mutex<Option<Arc<Node>>>,
-    hooks: Mutex<Vec<GradHook>>,
+    /// (id, hook) pairs; `Arc` so `run_hooks` can call them without holding the lock (a hook may register or remove hooks).
+    hooks: Mutex<Vec<(u64, Arc<dyn Fn(&Tensor) -> Result<Option<Tensor>> + Send + Sync + 'static>)>>,
 }
 
 /// An n-dimensional strided tensor with multi-dtype storage and reverse-mode (and
@@ -241,8 +242,15 @@ impl Tensor {
         Ok(Self::from_storage(storage, Layout::contiguous(shape)))
     }
 
+    /// Creates a contiguous CPU tensor from `data`. A Vec of the storage's own element type becomes the storage as it is
+    /// (no second buffer, no copy).
     pub fn from_vec<T: Element>(data: Vec<T>, shape: &[usize]) -> Result<Self> {
-        Self::from_slice(&data, shape)
+        let expected = crate::layout::checked_numel(shape)?;
+        if data.len() != expected {
+            return Err(Error::ShapeMismatch { op: "from_slice", expected: shape.to_vec(), got: vec![data.len()] });
+        }
+        let storage = Storage::new_cpu(CpuStorage::from_vec(data)?);
+        Ok(Self::from_storage(storage, Layout::contiguous(shape)))
     }
 
     /// Creates a contiguous `C64` tensor from interleaved `[re, im]` pairs on CPU.
@@ -485,6 +493,41 @@ impl Tensor {
         Ok(Self::from_storage(storage, Layout::contiguous(shape)))
     }
 
+    /// `U(low, high)` samples of `dtype` on `device`. CUDA samples on the device (a key from the global generator keeps
+    /// `manual_seed` deterministic, as for [`Tensor::randn_with`]). For f16 / bf16 the [0, 1) draw keeps only the bits the
+    /// type holds exactly (11 / 8, like torch): a 24-bit draw rounded up to `high` (1.0) for about one f16 element in 4000
+    /// and one bf16 element in 500. f32 draws are unchanged.
+    pub fn rand_uniform_with(shape: &[usize], low: f64, high: f64, dtype: DType, device: &Device) -> Result<Self> {
+        let n = crate::limits::check_elements("tensor element count", shape)?;
+        if matches!(device, Device::Cuda(_)) && matches!(dtype, DType::F32 | DType::F64 | DType::F16 | DType::BF16) {
+            let key = rng::with_rng(|r| r.next_u64());
+            if let Some(storage) = Storage::cuda_rand(device, dtype, n, false, key, low, high)? {
+                return Ok(Self::from_storage(storage, Layout::contiguous(shape)));
+            }
+        }
+        let scale = match dtype {
+            DType::F16 => Some(2048.0f32),
+            DType::BF16 => Some(256.0f32),
+            _ => None,
+        };
+        let (lo, span) = (low as f32, (high - low) as f32);
+        let mut data: Vec<f32> = crate::layout::try_with_capacity(n)?;
+        rng::with_rng(|r| {
+            data.extend((0..n).map(|_| {
+                let u = r.uniform(0.0, 1.0);
+                lo + span * scale.map_or(u, |s| (u * s).floor() / s)
+            }))
+        });
+        let mut t = Self::from_storage(Storage::new_cpu(CpuStorage::F32(data)), Layout::contiguous(shape));
+        if dtype != DType::F32 {
+            t = t.to_dtype(dtype)?;
+        }
+        if !device.is_cpu() {
+            t = t.to_device(device)?;
+        }
+        Ok(t)
+    }
+
     /// 1D tensor `[start, start + step, ...)` in `[start, end)`.
     pub fn arange(start: f64, end: f64, step: f64, dtype: DType) -> Result<Self> {
         if step == 0.0 || (end > start && step < 0.0) || (end < start && step > 0.0) {
@@ -644,6 +687,12 @@ impl Tensor {
         self.0.storage.ptr_eq(&other.0.storage)
     }
 
+    /// A key that is equal for two handles of the same tensor (not merely a view of the same storage) while it is alive.
+    #[inline]
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     #[inline]
     pub fn is_leaf(&self) -> bool {
         mutex_guard(&self.0.node).is_none()
@@ -697,12 +746,23 @@ impl Tensor {
         self.0.retain_grad.load(Ordering::Relaxed)
     }
 
-    /// Registers a hook executed whenever a gradient is computed for this tensor.
+    /// Registers a hook executed whenever a gradient is computed for this tensor; returns an id for `remove_hook`.
     pub fn register_hook(
         &self,
         hook: impl Fn(&Tensor) -> Result<Option<Tensor>> + Send + Sync + 'static,
-    ) {
-        mutex_guard(&self.0.hooks).push(Box::new(hook));
+    ) -> u64 {
+        static NEXT_HOOK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed);
+        mutex_guard(&self.0.hooks).push((id, Arc::new(hook)));
+        id
+    }
+
+    /// Removes the hook `register_hook` returned `id` for; returns whether it was still registered.
+    pub fn remove_hook(&self, id: u64) -> bool {
+        let mut hooks = mutex_guard(&self.0.hooks);
+        let before = hooks.len();
+        hooks.retain(|(hid, _)| *hid != id);
+        hooks.len() != before
     }
 
     /// Returns the accumulated gradient `Tensor` (if any).
@@ -725,6 +785,13 @@ impl Tensor {
 
     /// Copies the logical elements of this tensor (respecting strides & offset) into a `Vec<T>`.
     pub fn to_vec<T: Element>(&self) -> Result<Vec<T>> {
+        // a CUDA view of part of its buffer: copy just the view on the device first (reading the storage downloaded the
+        // whole buffer, so `.item()` on one element of a large CUDA tensor moved all of it)
+        if self.device().is_cuda() && self.numel() < self.0.storage.len() {
+            let s = self.0.storage.to_contiguous(&self.0.layout)?;
+            let cpu = s.cpu_ref()?;
+            return Ok(cpu.to_vec::<T>(&Layout::contiguous(self.shape().to_vec())));
+        }
         let cpu = self.0.storage.cpu_ref()?;
         Ok(cpu.to_vec::<T>(&self.0.layout))
     }
@@ -752,11 +819,63 @@ impl Tensor {
                 got: src.shape().to_vec(),
             });
         }
-        let contig = src
-            .contiguous()?
-            .to_dtype(self.dtype())?
-            .to_device(&self.device())?;
-        let new_inner = contig.0.storage.read().clone();
+        let conv = src.to_dtype(self.dtype())?.to_device(&self.device())?;
+        // Only the source's own elements: a contiguous slice at offset 0 of a larger buffer (`flat.narrow(0, 0, n)`)
+        // used to hand over the whole buffer, so the destination silently grew to the source's allocation.
+        let new_inner = if conv.0.layout.offset() == 0
+            && conv.0.layout.is_contiguous()
+            && match &*conv.0.storage.read() {
+                crate::backend::StorageInner::Cpu(d) => d.len() == conv.0.layout.numel(),
+                crate::backend::StorageInner::Cuda(d) => d.len == conv.0.layout.numel(),
+                _ => true,
+            } {
+            conv.0.storage.read().clone()
+        } else {
+            let compact = conv.0.storage.to_contiguous(&conv.0.layout)?;
+            let inner = compact.read().clone();
+            inner
+        };
+        // A view (an offset, strides, or fewer elements than its buffer) shares the buffer with its base: write through
+        // its layout instead of replacing the whole buffer, which made the base read out of bounds (`x[0].mul_(10)`).
+        let cpu_len = match &*self.0.storage.read() {
+            crate::backend::StorageInner::Cpu(d) => Some(d.len()),
+            // CUDA too: a view at offset 0 (`x[0]`) replaced the base's whole buffer with its own few elements, and the
+            // base then read out of bounds
+            crate::backend::StorageInner::Cuda(d) => Some(d.len),
+            _ => None,
+        };
+        let whole = self.0.layout.offset() == 0
+            && self.0.layout.is_contiguous()
+            && cpu_len.map_or(true, |n| n == self.0.layout.numel());
+        if !whole {
+            if self.0.storage.is_cuda_storage() {
+                // a strided device copy into the base's buffer (a private one first: `assign` shares buffers)
+                self.0.storage.cuda_unshare()?;
+                let mut dst = self.0.storage.write();
+                return match (&mut *dst, &new_inner) {
+                    (crate::backend::StorageInner::Cuda(d), crate::backend::StorageInner::Cuda(s)) => {
+                        if d.write_view_gpu(&self.0.layout, s)? {
+                            Ok(())
+                        } else {
+                            Err(Error::Msg("assign: the values do not fit this view's layout".into()))
+                        }
+                    }
+                    _ => Err(Error::Msg("assign: writing through a CUDA view needs a CUDA source".into())),
+                };
+            }
+            let offsets: Vec<usize> = self.0.layout.storage_offsets().collect();
+            let mut dst = self.0.storage.write();
+            return match (&mut *dst, &new_inner) {
+                (crate::backend::StorageInner::Cpu(d), crate::backend::StorageInner::Cpu(s)) => {
+                    if d.write_at_offsets(&offsets, s) {
+                        Ok(())
+                    } else {
+                        Err(Error::Msg("assign: the values do not fit this view's layout".into()))
+                    }
+                }
+                _ => Err(Error::Msg("assign: writing through a view is supported for CPU tensors only".into())),
+            };
+        }
         if self.0.storage.is_dlpack_pinned() {
             let mut dst = self.0.storage.write();
             match (&mut *dst, &new_inner) {
@@ -780,6 +899,41 @@ impl Tensor {
         }
         *self.0.storage.write() = new_inner;
         Ok(())
+    }
+
+    /// The autograd snapshot for an in-place op on a tensor in the graph: a new tensor holding a copy of this tensor's
+    /// current value with the same layout, `requires_grad` and graph node. The op is computed from the snapshot (so its
+    /// backward sees the previous value) and the result is handed to [`Tensor::rebased_on`].
+    pub fn inplace_snapshot(&self) -> Tensor {
+        let node = mutex_guard(&self.0.node).clone();
+        Self(Arc::new(TensorInner {
+            id: next_id(),
+            storage: self.0.storage.duplicate(),
+            layout: self.0.layout.clone(),
+            requires_grad: AtomicBool::new(self.requires_grad()),
+            retain_grad: AtomicBool::new(false),
+            grad: Mutex::new(None),
+            node: Mutex::new(node),
+            hooks: Mutex::new(Vec::new()),
+        }))
+    }
+
+    /// Completes an in-place op: writes `src`'s values into this tensor's storage (every handle and view sees them) and
+    /// returns a tensor over the same storage that carries `src`'s graph node, to become the caller's handle. Operations
+    /// recorded before the in-place op keep this tensor and its previous node, so their gradients are unchanged.
+    pub fn rebased_on(&self, src: &Tensor) -> Result<Tensor> {
+        self.assign(src)?;
+        let node = mutex_guard(&src.0.node).clone();
+        Ok(Self(Arc::new(TensorInner {
+            id: next_id(),
+            storage: self.0.storage.clone(),
+            layout: self.0.layout.clone(),
+            requires_grad: AtomicBool::new(src.requires_grad()),
+            retain_grad: AtomicBool::new(self.retains_grad()),
+            grad: Mutex::new(None),
+            node: Mutex::new(node),
+            hooks: Mutex::new(Vec::new()),
+        })))
     }
 
     /// Retargets this leaf tensor's storage in-place from `src` (used by `Module.to()`).
@@ -908,12 +1062,25 @@ impl Tensor {
                 let mut slot = mutex_guard(&t.0.grad);
                 *slot = Some(match slot.take() {
                     Some(prev) => prev.add(&g)?,
+                    // the caller's seed (or a view of it, passed through by reshape and the like) gets copied rather than
+                    // aliased, so an in-place update of `.grad` never writes into the caller's tensor; the seed itself is
+                    // no longer copied up front, which cost a full pass over the output for nothing on every other graph
+                    None if g.shares_storage(grad_output) => {
+                        Tensor::from_storage(g.storage().to_contiguous(g.layout())?, Layout::contiguous(g.shape().to_vec()))
+                    }
+                    // a contiguous leaf gets a contiguous `.grad` (the reference library's gradient-layout contract): a
+                    // CUDA Linear weight's gradient arrived as the transposed view of the matmul backward, which kept
+                    // every fused optimizer kernel (they need contiguous gradients) off those parameters
+                    None if t.is_contiguous() && !g.is_contiguous() => g.contiguous()?,
                     None => g.clone(),
                 });
             }
 
             if let Some(node) = t.node() {
+                // `<op>_backward` in a running profile (the backward pass was invisible to it)
+                let prof = crate::profiler::scope_with(|| format!("{}_backward", node.op), t.shape());
                 let input_grads = (node.backward)(&g)?;
+                drop(prof);
                 if input_grads.len() != node.inputs.len() {
                     return Err(Error::Autograd(format!(
                         "{} backward returned {} grads for {} inputs",
@@ -946,7 +1113,7 @@ impl Tensor {
     }
 
     fn run_hooks(&self, mut grad: Tensor) -> Result<Tensor> {
-        let hooks = mutex_guard(&self.0.hooks);
+        let hooks: Vec<_> = mutex_guard(&self.0.hooks).iter().map(|(_, h)| h.clone()).collect();
         for h in hooks.iter() {
             if let Some(modified) = h(&grad)? {
                 grad = modified;
@@ -1074,7 +1241,9 @@ pub fn grad(
             captured.insert(t.id(), g.clone());
         }
         if let Some(node) = t.node() {
+            let prof = crate::profiler::scope_with(|| format!("{}_backward", node.op), t.shape());
             let input_grads = (node.backward)(&g)?;
+            drop(prof);
             if input_grads.len() != node.inputs.len() {
                 return Err(Error::Autograd(format!(
                     "{} backward returned {} grads for {} inputs",

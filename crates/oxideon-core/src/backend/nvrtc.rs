@@ -8,7 +8,9 @@
 //! CUDA backend keeps using its hand-written PTX kernels.
 //!
 //! Search order for the library: `$OXIDEON_NVRTC` (a full path), then `$CUDA_PATH/bin`, then the default loader path
-//! (`PATH` / `LD_LIBRARY_PATH`), then `nvidia/cuda_nvrtc/bin` inside the directories of `$OXIDEON_NVRTC_SITE`
+//! (`PATH` / `LD_LIBRARY_PATH`), then `nvidia/cuda_nvrtc/bin` inside the directories of `$OXIDEON_NVRTC_SITE` (the Python
+//! package adds its interpreter's site-packages, so `pip install nvidia-cuda-nvrtc-cu12` is found) and of the per-user
+//! `%LOCALAPPDATA%/oxideon-nvrtc-site` (`~/.local/share/oxideon-nvrtc-site` elsewhere)
 //! (`site-packages` of a Python environment, `;`/`:` separated).
 
 use crate::error::{Error, Result};
@@ -37,11 +39,12 @@ unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
 #[cfg(windows)]
-mod dynlib {
+pub(crate) mod dynlib {
     use std::ffi::{CStr, c_char, c_void};
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
         fn SetDllDirectoryW(dir: *const u16) -> i32;
     }
@@ -59,6 +62,16 @@ mod dynlib {
     pub unsafe fn sym(lib: *mut c_void, name: &CStr) -> *mut c_void {
         unsafe { GetProcAddress(lib, name.as_ptr()) }
     }
+    /// Like [`open`], but a full path also resolves the library's own dependencies from its directory
+    /// (`LOAD_WITH_ALTERED_SEARCH_PATH`; `cublas64_12.dll` needs `cublasLt64_12.dll` beside it) without touching the
+    /// process-wide DLL directory NVRTC sets for its builtins.
+    pub unsafe fn open_beside(name: &CStr) -> *mut c_void {
+        let Some(mut w) = wide(name) else { return std::ptr::null_mut() };
+        let full = name.to_bytes().iter().any(|&b| b == b'/' || b == b'\\');
+        // LOAD_WITH_ALTERED_SEARCH_PATH fails on forward slashes, which the search paths here are built with
+        w.iter_mut().filter(|c| **c == u16::from(b'/')).for_each(|c| *c = u16::from(b'\\'));
+        unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), if full { 0x8 } else { 0 }) }
+    }
     /// NVRTC loads `nvrtc-builtins64_*.dll` from the loader path when it compiles: make its directory searchable.
     pub unsafe fn add_search_dir(dir: &CStr) {
         if let Some(w) = wide(dir) {
@@ -68,7 +81,7 @@ mod dynlib {
 }
 
 #[cfg(not(any(windows, unix)))]
-mod dynlib {
+pub(crate) mod dynlib {
     //! No dynamic loading on this target (for example WebAssembly): every library is reported as missing.
     use std::ffi::{CStr, c_void};
     pub unsafe fn open(_name: &CStr) -> *mut c_void {
@@ -78,10 +91,13 @@ mod dynlib {
         std::ptr::null_mut()
     }
     pub unsafe fn add_search_dir(_dir: &CStr) {}
+    pub unsafe fn open_beside(name: &CStr) -> *mut c_void {
+        unsafe { open(name) }
+    }
 }
 
 #[cfg(unix)]
-mod dynlib {
+pub(crate) mod dynlib {
     use std::ffi::{CStr, c_char, c_int, c_void};
     unsafe extern "C" {
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
@@ -94,6 +110,9 @@ mod dynlib {
         unsafe { dlsym(lib, name.as_ptr()) }
     }
     pub unsafe fn add_search_dir(_dir: &CStr) {}
+    pub unsafe fn open_beside(name: &CStr) -> *mut c_void {
+        unsafe { open(name) }
+    }
 }
 
 unsafe fn load_fn<T>(lib: *mut c_void, name: &[u8]) -> std::result::Result<T, String> {
@@ -105,6 +124,21 @@ unsafe fn load_fn<T>(lib: *mut c_void, name: &[u8]) -> std::result::Result<T, St
     }
     // SAFETY: `T` is the matching `extern "C"` function pointer type; the pointer is non-null.
     Ok(unsafe { std::mem::transmute_copy(&p) })
+}
+
+/// Directories that may hold pip's `nvidia/*` CUDA wheels: `$OXIDEON_NVRTC_SITE` (the Python package fills it from
+/// site-packages) and the per-user default `%LOCALAPPDATA%/oxideon-nvrtc-site` (`~/.local/share/oxideon-nvrtc-site`
+/// elsewhere). Without NVRTC every `.cu` kernel falls back to the CPU, so a CUDA tensor ran most operations slower than a
+/// host one; without cuBLAS f32 matmuls use the slower built-in kernels.
+pub(crate) fn site_dirs() -> Vec<String> {
+    let mut sites: Vec<String> = Vec::new();
+    if let Ok(v) = std::env::var("OXIDEON_NVRTC_SITE") {
+        sites.extend(v.split(if cfg!(windows) { ';' } else { ':' }).filter(|s| !s.is_empty()).map(str::to_string));
+    }
+    if let Ok(base) = std::env::var(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" }) {
+        sites.push(if cfg!(windows) { format!("{base}/oxideon-nvrtc-site") } else { format!("{base}/.local/share/oxideon-nvrtc-site") });
+    }
+    sites
 }
 
 fn candidate_paths() -> Vec<(CString, Option<CString>)> {
@@ -124,11 +158,9 @@ fn candidate_paths() -> Vec<(CString, Option<CString>)> {
         dirs.push(format!("{c}/bin"));
         dirs.push(format!("{c}/lib64"));
     }
-    if let Ok(sites) = std::env::var("OXIDEON_NVRTC_SITE") {
-        for s in sites.split(if cfg!(windows) { ';' } else { ':' }).filter(|s| !s.is_empty()) {
-            dirs.push(format!("{s}/nvidia/cuda_nvrtc/bin"));
-            dirs.push(format!("{s}/nvidia/cuda_nvrtc/lib"));
-        }
+    for s in &site_dirs() {
+        dirs.push(format!("{s}/nvidia/cuda_nvrtc/bin"));
+        dirs.push(format!("{s}/nvidia/cuda_nvrtc/lib"));
     }
     for d in &dirs {
         for n in names {

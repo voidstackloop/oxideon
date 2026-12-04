@@ -20,43 +20,32 @@ class _CheckpointFunction(Function):
     """
 
     @staticmethod
-    def forward(ctx, run_function: Callable[..., Any], preserve_rng_state: bool, *args):
+    def forward(ctx, run_function: Callable[..., Any], preserve_rng_state: bool, n_args: int, *args):
+        # args = the call's arguments followed by the parameters `run_function` owns (passed only so the output is
+        # part of the graph when no argument requires grad; their gradients are accumulated by the recomputation)
         ctx.run_function = run_function
         ctx.preserve_rng_state = preserve_rng_state
+        ctx.n_args = n_args
+        ctx.n_extra = len(args) - n_args
+        call_args = args[:n_args]
 
         if preserve_rng_state:
             ctx.py_rng_state = random.getstate()
             ctx.np_rng_state = np.random.get_state()
             ctx.ox_rng_state = _get_ox_rng_state()
 
-        # Detach inputs for the recomputation forward pass
-        detached_args = []
-        for arg in args:
-            if isinstance(arg, _Tensor):
-                detached_args.append(arg.detach())
-            else:
-                detached_args.append(arg)
-        ctx.saved_inputs = tuple(detached_args)
+        ctx.saved_inputs = tuple(a.detach() if isinstance(a, _Tensor) else a for a in call_args)
+        ctx.input_requires_grad = tuple(isinstance(a, _Tensor) and a.requires_grad for a in call_args)
 
         # Run forward under no_grad to discard intermediate graph activations
         with no_grad():
-            outputs = run_function(*args)
-
-        ctx.is_tuple = isinstance(outputs, tuple)
-        if not ctx.is_tuple:
-            outputs = (outputs,)
-        return outputs if ctx.is_tuple else outputs[0]
+            outputs = run_function(*call_args)
+        return outputs
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        # Retrieve detached inputs and enable requires_grad on eligible tensors
-        recompute_inputs = []
-        for inp in ctx.saved_inputs:
-            if isinstance(inp, _Tensor):
-                t = inp.clone().detach().requires_grad_(True)
-                recompute_inputs.append(t)
-            else:
-                recompute_inputs.append(inp)
+        recompute_inputs = [inp.clone().detach().requires_grad_(True) if rg else inp
+                            for inp, rg in zip(ctx.saved_inputs, ctx.input_requires_grad)]
 
         if getattr(ctx, "preserve_rng_state", False):
             py_state = random.getstate()
@@ -67,40 +56,38 @@ class _CheckpointFunction(Function):
             _set_ox_rng_state(ctx.ox_rng_state)
 
         try:
-            # Recompute forward pass under active autograd
             with enable_grad():
                 outputs = ctx.run_function(*recompute_inputs)
-                if not isinstance(outputs, tuple):
-                    outputs = (outputs,)
         finally:
             if getattr(ctx, "preserve_rng_state", False):
                 random.setstate(py_state)
                 np.random.set_state(np_state)
                 _set_ox_rng_state(ox_state)
+        if not isinstance(outputs, tuple):
+            outputs = (outputs,)
 
-        # Propagate upstream gradients through the recomputed subgraph
+        # backward through the recomputed graph, as the reference library's reentrant checkpoint does: the gradients
+        # of the inputs land on the recomputed leaves and those of the parameters used inside `run_function` are
+        # accumulated on the parameters themselves (a gradient taken only w.r.t. the inputs left them at None)
         from .primitives import autograd
-        valid_grads = [g for g in grad_outputs if g is not None]
-        inputs_with_grad = [inp for inp in recompute_inputs if isinstance(inp, _Tensor)]
+        pairs = [(o, g) for o, g in zip(outputs, grad_outputs)
+                 if g is not None and isinstance(o, _Tensor) and o.requires_grad]
+        if pairs:
+            autograd.backward([o for o, _ in pairs], grad_tensors=[g for _, g in pairs])
 
-        grads = autograd.grad(
-            outputs=outputs[:len(valid_grads)],
-            inputs=inputs_with_grad,
-            grad_outputs=valid_grads,
-            allow_unused=True,
-        )
+        grads = [inp.grad if rg else None for inp, rg in zip(recompute_inputs, ctx.input_requires_grad)]
+        return tuple([None, None, None] + grads + [None] * ctx.n_extra)
 
-        # Map computed gradients back to original input signature (first 2 args are run_fn and preserve_rng)
-        result_grads = [None, None]
-        grad_idx = 0
-        for inp in ctx.saved_inputs:
-            if isinstance(inp, _Tensor):
-                result_grads.append(grads[grad_idx] if grad_idx < len(grads) else None)
-                grad_idx += 1
-            else:
-                result_grads.append(None)
 
-        return tuple(result_grads)
+def _owned_parameters(function: Any) -> List[_Tensor]:
+    """The trainable parameters of a module (or a bound method of one) passed to `checkpoint`."""
+    owner = function if hasattr(function, "parameters") else getattr(function, "__self__", None)
+    if owner is None or not callable(getattr(owner, "parameters", None)):
+        return []
+    try:
+        return [p for p in owner.parameters() if isinstance(p, _Tensor) and p.requires_grad]
+    except Exception:
+        return []
 
 
 def checkpoint(
@@ -110,7 +97,10 @@ def checkpoint(
     preserve_rng_state: bool = True,
     **kwargs: Any,
 ) -> Any:
-    """Computes a forward pass of `function(*args, **kwargs)` with activation checkpointing."""
+    """Computes a forward pass of `function(*args, **kwargs)` with activation checkpointing: the activations inside
+    `function` are not kept and the forward is recomputed during backward. Gradients reach both the arguments and
+    the parameters used inside `function`. When `function` is not a module and no argument requires grad, it runs
+    without checkpointing (its parameters could not be traced otherwise)."""
     if kwargs:
         def _wrapper(*a):
             return function(*a, **kwargs)
@@ -118,19 +108,23 @@ def checkpoint(
     else:
         fn_to_run = function
 
-    if not is_grad_enabled() or not any(isinstance(a, _Tensor) and a.requires_grad for a in args):
+    extra = _owned_parameters(function)
+    if not is_grad_enabled() or not (extra or any(isinstance(a, _Tensor) and a.requires_grad for a in args)):
         return fn_to_run(*args)
 
-    return _CheckpointFunction.apply(fn_to_run, preserve_rng_state, *args)
+    return _CheckpointFunction.apply(fn_to_run, preserve_rng_state, len(args), *args, *extra)
 
 
 def checkpoint_sequential(
     functions: Any,
     segments: int,
     input: Any,
+    use_reentrant: bool = True,
     preserve_rng_state: bool = True,
+    **kwargs: Any,
 ) -> Any:
-    """Checkpoints a Sequential container or list of modules across `segments` chunks."""
+    """Checkpoints a Sequential container or list of modules across `segments` chunks (every chunk but the last is
+    recomputed during backward). `use_reentrant` is accepted for compatibility."""
     if segments < 1:
         raise ValueError(f"segments must be >= 1, got {segments}")
     if hasattr(functions, "_modules") and isinstance(functions._modules, dict) and functions._modules:
@@ -150,6 +144,9 @@ def checkpoint_sequential(
             for m in mods[start:end]:
                 x = m(x)
             return x
+        # the segment's parameters, so the first segment is checkpointed even when the input does not require grad
+        _forward.parameters = lambda: [p for m in mods[start:end] if callable(getattr(m, "parameters", None))
+                                       for p in m.parameters()]
         return _forward
 
     n = len(mods)

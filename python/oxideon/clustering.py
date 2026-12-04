@@ -10,6 +10,7 @@ from typing import Optional, Union, Any, Tuple
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
+from .tensor_utils import _coerce_same_dtype
 
 
 def pairwise_distances(
@@ -18,8 +19,9 @@ def pairwise_distances(
     """Computes pairwise distance matrix between rows of X and Y."""
     has_grad = (isinstance(x, _Tensor) and x.requires_grad) or (isinstance(y, _Tensor) and y.requires_grad)
     if has_grad:
-        x_t = x if isinstance(x, _Tensor) else _from_numpy(np.ascontiguousarray(x, dtype=np.float32))
-        y_t = x_t if y is None else (y if isinstance(y, _Tensor) else _from_numpy(np.ascontiguousarray(y, dtype=np.float32)))
+        x_t, y_t = _coerce_same_dtype(x, x if y is None else y)
+        if y is None:
+            y_t = x_t
         if x_t.ndim == 1:
             x_t = x_t.reshape([1, -1])
         if y_t.ndim == 1:
@@ -39,8 +41,12 @@ def pairwise_distances(
         else:
             raise ValueError(f"Unknown metric '{metric}' (choose 'euclidean', 'cosine', 'dot')")
 
-    x_np = x.to_numpy() if isinstance(x, _Tensor) else np.asarray(x, dtype=np.float32)
-    y_np = x_np if y is None else (y.to_numpy() if isinstance(y, _Tensor) else np.asarray(y, dtype=np.float32))
+    x_np = x.to_numpy() if isinstance(x, _Tensor) else np.asarray(x)
+    y_np = x_np if y is None else (y.to_numpy() if isinstance(y, _Tensor) else np.asarray(y))
+    # float64 in -> float64 out (the result was always rounded to float32)
+    out_dt = np.float64 if (x_np.dtype == np.float64 or y_np.dtype == np.float64) else np.float32
+    x_np = x_np.astype(np.float64)
+    y_np = y_np.astype(np.float64)
 
     if x_np.ndim == 1:
         x_np = np.expand_dims(x_np, 0)
@@ -64,7 +70,7 @@ def pairwise_distances(
     else:
         raise ValueError(f"Unknown metric '{metric}' (choose 'euclidean', 'cosine', 'dot')")
 
-    return _from_numpy(np.ascontiguousarray(dist, dtype=np.float32))
+    return _from_numpy(np.ascontiguousarray(dist, dtype=out_dt))
 
 
 class KMeans:

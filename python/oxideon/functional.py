@@ -10,6 +10,7 @@ linear projections, convolutions, pooling, normalization, spatial transformation
 embeddings, dropout, loss functions, and functional autograd transforms.
 """
 
+import itertools
 import math
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 import numpy as np
@@ -39,6 +40,7 @@ from .oxideon import (
     conv1d as _native_conv1d,
 )
 from .primitives import where as _ox_where
+from .amp import _amp_state, _lower as _amp_lower
 
 
 def _to_np(x: Any) -> np.ndarray:
@@ -119,7 +121,7 @@ def relu(input: _Tensor) -> _Tensor:
 
 def relu6(input: _Tensor) -> _Tensor:
     """Applies ReLU6 element-wise: min(max(0, x), 6)."""
-    return input.clamp(0.0, 6.0)
+    return hardtanh(input, 0.0, 6.0)
 
 
 def gelu(input: _Tensor, approximate: str = "none") -> _Tensor:
@@ -173,11 +175,14 @@ def softplus(input: _Tensor, beta: float = 1.0, threshold: float = 20.0) -> _Ten
     """Applies element-wise Softplus: 1/beta * ln(1 + exp(beta * x)), and x itself where beta * x > threshold (the
     reference library's linear region; `threshold` used to be ignored)."""
     sp = input.softplus() if beta == 1.0 else (input * float(beta)).softplus() / float(beta)
-    linear = _to_np(input) * float(beta) > float(threshold)
-    if not linear.any():
+    if beta == 1.0 and threshold == 20.0:
+        return sp  # the native op already returns x where x > 20
+    # the linear region as a native mask (a numpy copy of the input cost as much as the softplus itself)
+    linear = (input * float(beta)) > float(threshold)
+    if not bool(linear.any().item()):
         return sp
-    m = _wrap(linear.astype(np.float64), like=input)
-    return sp + (input - sp) * m
+    # a select, not a blend: `sp + (x - sp) * mask` gave NaN for infinite inputs (inf - inf, -inf * 0)
+    return _ox_where(linear, input, sp)
 
 
 def softsign(input: _Tensor) -> _Tensor:
@@ -198,37 +203,43 @@ def glu(input: _Tensor, dim: int = -1) -> _Tensor:
 
 
 def hardswish(input: _Tensor) -> _Tensor:
-    """Applies element-wise Hardswish: x * relu6(x + 3) / 6."""
-    r6 = (input + 3.0).clamp(0.0, 6.0)
-    return (input * r6) / 6.0
+    """Applies element-wise Hardswish: x * relu6(x + 3) / 6. The gradient follows the reference library at the kinks:
+    0 at x <= -3 and 1 at x >= 3 (the clamp form gave -0.5 at -3 and 1.5 at 3)."""
+    input = _as_tensor(input)
+    mid = input * (input + 3.0) / 6.0
+    return _ox_where(input <= -3.0, input * 0.0, _ox_where(input >= 3.0, input, mid))
 
 
 def hardsigmoid(input: _Tensor) -> _Tensor:
-    """Applies element-wise Hardsigmoid: relu6(x + 3) / 6."""
-    return (input + 3.0).clamp(0.0, 6.0) / 6.0
+    """Applies element-wise Hardsigmoid: relu6(x + 3) / 6, with gradient 1/6 only strictly inside (-3, 3) as in the
+    reference library (the clamp form also passed 1/6 at x = +-3)."""
+    input = _as_tensor(input)
+    # NaN fails both bound tests and stays on the linear branch (NaN, as the reference)
+    return _ox_where((input <= -3.0) | (input >= 3.0), (input >= 3.0).to_dtype(input.dtype), input / 6.0 + 0.5)
 
 
 
 
 def hardshrink(input: _Tensor, lambd: float = 0.5) -> _Tensor:
     """Applies the Hard Shrinkage function element-wise."""
+    input = _as_tensor(input)
     mask = (input.abs() > float(lambd)).to_dtype(input.dtype)
     return input * mask
 
 
 def softshrink(input: _Tensor, lambd: float = 0.5) -> _Tensor:
     """Applies the Soft Shrinkage function element-wise."""
-    pos = (input > float(lambd)).to_dtype(input.dtype)
-    neg = (input < -float(lambd)).to_dtype(input.dtype)
-    return pos * (input - float(lambd)) + neg * (input + float(lambd))
+    input = _as_tensor(input)  # numpy input failed on `.to_dtype`
+    lambd = float(lambd)
+    # select rather than mask-multiply: inf * 0 made +-inf inputs NaN; the dead zone is input * 0 so NaN stays NaN
+    return _ox_where(input > lambd, input - lambd, _ox_where(input < -lambd, input + lambd, input * 0.0))
 
 
 def threshold(input: _Tensor, threshold: float, value: float) -> _Tensor:
     """Thresholds each element of the input Tensor."""
-    mask = (input > float(threshold)).to_dtype(input.dtype)
     val_t = _Tensor.full(input.shape, float(value), dtype=input.dtype, device=input.device)
-    one_minus_mask = _Tensor.ones_like(mask) - mask
-    return input * mask + val_t * one_minus_mask
+    # select rather than mask-multiply: -inf * 0 made a thresholded -inf NaN
+    return _ox_where(input <= float(threshold), val_t, input)  # NaN is kept, as the reference
 
 
 def logsigmoid(input: _Tensor) -> _Tensor:
@@ -237,8 +248,13 @@ def logsigmoid(input: _Tensor) -> _Tensor:
 
 
 def hardtanh(input: _Tensor, min_val: float = -1.0, max_val: float = 1.0) -> _Tensor:
-    """Applies element-wise Hardtanh: clamps to [min_val, max_val]."""
-    return input.clamp(min_val, max_val)
+    """Applies element-wise Hardtanh: clamps to [min_val, max_val]. Unlike `clamp`, the gradient is 0 at the bounds
+    themselves, as in the reference library's hardtanh / relu6 (a common case: relu6 of an exact 0)."""
+    input = _as_tensor(input)
+    if min_val > max_val:
+        raise ValueError(f"hardtanh: min_val ({min_val}) cannot be greater than max_val ({max_val})")
+    inside = (input > float(min_val)) & (input < float(max_val))
+    return _ox_where(inside, input, input.detach().clamp(float(min_val), float(max_val)))
 
 
 def elu(input: _Tensor, alpha: float = 1.0) -> _Tensor:
@@ -370,28 +386,53 @@ def scaled_dot_product_attention(
     scale_factor = (1.0 / math.sqrt(query.shape[-1])) if scale is None else float(scale)
     scores = (query * scale_factor).matmul(key.transpose(-2, -1))  # scale the small operand, not the L x S scores
 
+    causal_keep = None
     if is_causal:
         L = query.shape[-2]
         S = key.shape[-2]
-        keep = _SDPA_CAUSAL_CACHE.get((L, S))
-        if keep is None:
-            keep = _SDPA_CAUSAL_CACHE[(L, S)] = _from_numpy((1.0 - np.triu(np.ones((L, S), dtype=np.float32), k=1)))
-        scores = _apply_sdpa_keep_mask(scores, keep)
+        # cached per device: the host copy was used for GPU scores too, and with an attn_mask beside is_causal (a fallback
+        # the fused kernel does not take) CUDA queries failed with a device mismatch
+        dev_key = str(scores.device)
+        causal_keep = _SDPA_CAUSAL_CACHE.get((L, S, dev_key))
+        if causal_keep is None:
+            causal_keep = _from_numpy((1.0 - np.triu(np.ones((L, S), dtype=np.float32), k=1)))
+            if not dev_key.startswith("cpu"):
+                causal_keep = causal_keep.to(scores.device)
+            _SDPA_CAUSAL_CACHE[(L, S, dev_key)] = causal_keep
+        scores = _apply_sdpa_keep_mask(scores, causal_keep)
 
+    mask_keep = None  # 1 where the mask lets a key through (on the mask's own, broadcastable shape)
+    if attn_mask is not None and not isinstance(attn_mask, _Tensor):
+        m_np = _to_np(attn_mask)
+        attn_mask = _from_numpy(_contig(m_np, dtype=np.float32 if m_np.dtype != np.bool_ else np.bool_))
+        if not str(scores.device).startswith("cpu"):
+            attn_mask = attn_mask.to(scores.device)
     if isinstance(attn_mask, _Tensor):
         # tensor masks stay on their device (no host round trip): boolean = keep, float = added to the scores
-        scores = _apply_sdpa_keep_mask(scores, attn_mask) if str(attn_mask.dtype) == "bool" else scores + attn_mask
-    elif attn_mask is not None:
-        m_np = _to_np(attn_mask)
-        if m_np.dtype == bool or m_np.dtype == np.bool_:
-            keep = _from_numpy(_contig(m_np, dtype=np.float32))
-            scores = _apply_sdpa_keep_mask(scores, keep)
-        elif isinstance(attn_mask, _Tensor):
-            scores = scores + attn_mask
+        if str(attn_mask.dtype) == "bool":
+            scores = _apply_sdpa_keep_mask(scores, attn_mask)
+            mask_keep = attn_mask
         else:
-            scores = scores + _from_numpy(_contig(m_np, dtype=np.float32))
+            scores = scores + attn_mask
+            mask_keep = attn_mask > float("-inf")
+
+    alive = None
+    if mask_keep is not None:
+        # a query row whose keys are all masked attends to nothing: zeros, as in the reference library (a boolean mask
+        # used to give the unmasked attention, since every score shifted by the same fill, and a -inf float mask gave
+        # NaN, which backward spread into every value gradient)
+        eff = mask_keep.to_dtype("f32")
+        if causal_keep is not None:
+            eff = eff * causal_keep
+        alive = eff.amax(-1, keepdim=True) > 0
+        if bool(alive.all()):
+            alive = None
+        else:
+            scores = _ox_where(alive, scores, 0.0)
 
     attn_weights = scores.softmax(-1)
+    if alive is not None:
+        attn_weights = attn_weights * alive.to_dtype(str(attn_weights.dtype))
 
     if dropout_p > 0.0:
         attn_weights = dropout(attn_weights, dropout_p, True)
@@ -404,8 +445,10 @@ def scaled_dot_product_attention(
 # ---------------------------------------------------------------------------
 
 def linear(input: _Tensor, weight: _Tensor, bias: Optional[_Tensor] = None) -> _Tensor:
-    """Applies a linear transformation to incoming data: y = x A^T + b."""
-    out = input @ weight.t()
+    """Applies a linear transformation to incoming data: y = x A^T + b (a 1-D weight gives x . w, as in the reference library)."""
+    if _amp_state.enabled:
+        input, weight, bias = _amp_lower(input), _amp_lower(weight), _amp_lower(bias)
+    out = (input * weight).sum(-1) if len(weight.shape) == 1 else input @ weight.t()
     if bias is not None:
         out = out + bias
     return out
@@ -452,21 +495,32 @@ def dropout(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
         return input
     if p >= 1.0:
         return input * 0.0
-    arr = input.to_numpy()
-    mask = (np.random.rand(*arr.shape) > p).astype(np.float32) / (1.0 - p)
-    mask_tensor = _from_numpy(mask)
-    return input * mask_tensor
+    keep = 1.0 - p
+    if not str(input.device).startswith("cpu"):
+        # drawn on the input's device: the host mask was never moved, so CUDA / wgpu inputs failed with a device mismatch
+        from . import rand as _rand
+        mask = (_rand(list(input.shape), device=input.device) < keep).to_dtype(str(input.dtype)) * (1.0 / keep)
+        return input * mask
+    dt = np.float64 if str(input.dtype) == "f64" else np.float32  # a float32 mask broke float64 inputs
+    mask = ((np.random.rand(*list(input.shape)) > p) / keep).astype(dt)
+    return input * _mask_like(_from_numpy(mask), input)
+
+
+def _mask_like(mask: _Tensor, input: _Tensor) -> _Tensor:
+    """A float32 host mask in the input's half precision (f16 / bf16 inputs came back as float32)."""
+    return mask.to_dtype(str(input.dtype)) if str(input.dtype) in ("f16", "bf16") else mask
 
 
 def _dropout_nd_mask(input: _Tensor, p: float, spatial_rank: int) -> _Tensor:
     """Channel-wise dropout mask broadcast over the trailing spatial dims."""
     shape = list(input.shape)
     mask_shape = shape[:2] + [1] * spatial_rank
+    dt = np.float64 if str(input.dtype) == "f64" else np.float32  # a float32 mask broke float64 inputs
     if p >= 1.0:
-        mask = np.zeros(mask_shape, dtype=np.float32)
+        mask = np.zeros(mask_shape, dtype=dt)
     else:
-        mask = (np.random.rand(*mask_shape) > p).astype(np.float32) / (1.0 - p)
-    res = _from_numpy(_contig(mask))
+        mask = ((np.random.rand(*mask_shape) > p) / (1.0 - p)).astype(dt)
+    res = _mask_like(_from_numpy(_contig(mask)), input)
     if hasattr(input, "device"):
         try:
             res = res.to(input.device)
@@ -519,15 +573,31 @@ def alpha_dropout(input: _Tensor, p: float = 0.5, training: bool = True) -> _Ten
     alpha = -1.7580993408473766
     a = (1.0 - p * (1.0 + alpha) ** 2) ** -0.5
     b = -a * alpha * p
-    mask_np = (np.random.rand(*input.shape) > p).astype(np.float32)
-    mask = _from_numpy(mask_np)
-    res = (input * mask + (1.0 - mask) * float(alpha)) * float(a) + float(b)
-    return res
+    return _alpha_dropout_with(input, p, a, b, alpha, list(input.shape))
+
+
+def _host_like(arr: np.ndarray, ref: _Tensor) -> _Tensor:
+    """A host-drawn array as a tensor on `ref`'s device and in its half precision (masks and noise built with numpy were
+    left on the CPU, so CUDA / wgpu inputs failed with a device mismatch, and f16 / bf16 inputs came back as float32)."""
+    t = _mask_like(_from_numpy(_contig(arr)), ref)
+    return t if str(ref.device).startswith("cpu") else t.to(ref.device)
+
+
+def _alpha_dropout_with(input: _Tensor, p: float, a: float, b: float, alpha: float, mask_shape: List[int]) -> _Tensor:
+    mask = _host_like((np.random.rand(*mask_shape) > p).astype(np.float64 if str(input.dtype) == "f64" else np.float32), input)
+    return (input * mask + (1.0 - mask) * float(alpha)) * float(a) + float(b)
 
 
 def feature_alpha_dropout(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
-    """Randomly masks whole 2D channels with alpha dropout."""
-    return alpha_dropout(input, p, training)
+    """Randomly masks whole channels with alpha dropout."""
+    # one draw per (batch, channel), broadcast over the spatial dimensions, like the reference (this masked single
+    # elements: it was plain alpha_dropout)
+    _check_dropout_p(p, "feature_alpha_dropout")
+    if not training or p <= 0.0 or input.ndim < 2:
+        return alpha_dropout(input, p, training)
+    alpha = -1.7580993408473766
+    a = (1.0 - p * (1.0 + alpha) ** 2) ** -0.5
+    return _alpha_dropout_with(input, p, a, -a * alpha * p, alpha, list(input.shape[:2]) + [1] * (input.ndim - 2))
 
 
 # ---------------------------------------------------------------------------
@@ -603,7 +673,7 @@ def _dilate_kernel(weight: _Tensor, dilation: Tuple[int, ...]) -> _Tensor:
         w = weight.unsqueeze(axis + 1)
         zshape = list(w.shape)
         zshape[axis + 1] = d - 1
-        z = _Tensor.zeros([int(v) for v in zshape], dtype=weight.dtype)
+        z = _Tensor.zeros([int(v) for v in zshape], dtype=weight.dtype, device=weight.device)  # on the weight's device (a CUDA weight failed the cat)
         shape = list(weight.shape)
         shape[axis] = k * d
         weight = _native_cat([w, z], axis + 1).reshape([int(v) for v in shape]).narrow(axis, 0, (k - 1) * d + 1)
@@ -620,6 +690,8 @@ def conv1d(
     groups: int = 1,
 ) -> _Tensor:
     """Applies a 1D convolution over an input signal composed of several input planes (`padding` may be 'same' / 'valid')."""
+    if _amp_state.enabled:
+        input, weight, bias = _amp_lower(input), _amp_lower(weight), _amp_lower(bias)
     input, p = _conv_padding(input, weight, padding, dilation, 1)
     return _native_conv1d(input, weight, bias, _ctup(stride, 1)[0], p[0], _ctup(dilation, 1)[0], groups)
 
@@ -633,6 +705,8 @@ def conv2d(
     groups: int = 1,
 ) -> _Tensor:
     """Applies a 2D convolution over an input image composed of several input planes (`padding` may be 'same' / 'valid')."""
+    if _amp_state.enabled:
+        input, weight, bias = _amp_lower(input), _amp_lower(weight), _amp_lower(bias)
     input, p = _conv_padding(input, weight, padding, dilation, 2)
     return _native_conv2d(input, weight, bias, _ctup(stride, 2), p, _ctup(dilation, 2), groups)
 
@@ -647,6 +721,8 @@ def conv3d(
 ) -> _Tensor:
     """Applies a 3D convolution over an input volumetric image (native kernel; `groups` split the channels, `dilation` inflates
     the kernel with zeros, both differentiable)."""
+    if _amp_state.enabled:
+        input, weight, bias = _amp_lower(input), _amp_lower(weight), _amp_lower(bias)
     d = _ctup(dilation, 3)
     s3 = _ctup(stride, 3)
     input, p3 = _conv_padding(input, weight, padding, d, 3)
@@ -678,6 +754,8 @@ def _grouped_conv_t_matmul(x_pt: _Tensor, w_pt: _Tensor, groups: int) -> _Tensor
 def _conv_transpose_nd(n: int, input: _Tensor, weight: _Tensor, bias: Optional[_Tensor], stride: Any, padding: Any,
                        output_padding: Any, groups: int, dilation: Any) -> _Tensor:
     x, w = _as_tensor(input), _as_tensor(weight)
+    if _amp_state.enabled:
+        x, w, bias = _amp_lower(x), _amp_lower(w), _amp_lower(bias)
     args = [_ctup(v, n) for v in (stride, padding, output_padding, dilation)]
     if n == 1:
         args = [a[0] for a in args]
@@ -733,6 +811,26 @@ def conv_transpose3d(
 ) -> _Tensor:
     """Applies a 3D transposed convolution (native kernel; `groups` split the channels)."""
     return _conv_transpose_nd(3, input, weight, bias, stride, padding, output_padding, groups, dilation)
+
+def _allow_unbatched(fn: Callable[..., _Tensor], n: int) -> Callable[..., _Tensor]:
+    """Accepts unbatched `(C, *spatial)` input as the reference library does: adds the batch axis and drops it again."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(input: Any, *args: Any, **kwargs: Any) -> _Tensor:
+        x = _as_tensor(input)
+        if x.ndim == n + 1:
+            return fn(x.unsqueeze(0), *args, **kwargs).squeeze(0)
+        return fn(x, *args, **kwargs)
+    return wrapper
+
+
+conv1d = _allow_unbatched(conv1d, 1)
+conv2d = _allow_unbatched(conv2d, 2)
+conv3d = _allow_unbatched(conv3d, 3)
+conv_transpose1d = _allow_unbatched(conv_transpose1d, 1)
+conv_transpose2d = _allow_unbatched(conv_transpose2d, 2)
+conv_transpose3d = _allow_unbatched(conv_transpose3d, 3)
 
 # ---------------------------------------------------------------------------
 # Pooling
@@ -857,17 +955,22 @@ def fractional_max_pool2d(
     h_starts = [int(i * (h - kh) / (oh - 1)) if oh > 1 else 0 for i in range(oh)]
     w_starts = [int(j * (w - kw) / (ow - 1)) if ow > 1 else 0 for j in range(ow)]
 
-    rows = []
+    rows, irows = [], []
     for s_h in h_starts:
-        cols = []
+        cols, icols = [], []
         for s_w in w_starts:
             win = x[:, :, s_h : s_h + kh, s_w : s_w + kw]
-            cols.append(win.reshape([n, c, -1]).max(dim=-1).values)
+            m = win.reshape([n, c, -1]).max(dim=-1)
+            cols.append(m.values)
+            if return_indices:  # the flat index (h * W + w) of the maximum in the input plane, as the reference library reports
+                li = m.indices
+                icols.append((li // kw + s_h) * w + li % kw + s_w)
         rows.append(_native_stack(cols, dim=-1))
+        if return_indices:
+            irows.append(_native_stack(icols, dim=-1))
     out = _native_stack(rows, dim=2)
     if return_indices:
-        indices = _Tensor.zeros(out.shape, dtype="int64")
-        return out, indices
+        return out, _native_stack(irows, dim=2)
     return out
 
 
@@ -901,21 +1004,64 @@ def fractional_max_pool3d(
     h_starts = [int(i * (h - kh) / (oh - 1)) if oh > 1 else 0 for i in range(oh)]
     w_starts = [int(j * (w - kw) / (ow - 1)) if ow > 1 else 0 for j in range(ow)]
 
-    vols = []
+    vols, ivols = [], []
     for s_d in d_starts:
-        rows = []
+        rows, irows = [], []
         for s_h in h_starts:
-            cols = []
+            cols, icols = [], []
             for s_w in w_starts:
                 win = x[:, :, s_d : s_d + kd, s_h : s_h + kh, s_w : s_w + kw]
-                cols.append(win.reshape([n, c, -1]).max(dim=-1).values)
+                m = win.reshape([n, c, -1]).max(dim=-1)
+                cols.append(m.values)
+                if return_indices:  # the flat index (d * H * W + h * W + w) of the maximum in the input volume
+                    li = m.indices
+                    icols.append(((li // (kh * kw) + s_d) * h + (li // kw) % kh + s_h) * w + li % kw + s_w)
             rows.append(_native_stack(cols, dim=-1))
+            if return_indices:
+                irows.append(_native_stack(icols, dim=-1))
         vols.append(_native_stack(rows, dim=2))
+        if return_indices:
+            ivols.append(_native_stack(irows, dim=2))
     out = _native_stack(vols, dim=2)
     if return_indices:
-        indices = _Tensor.zeros(out.shape, dtype="int64")
-        return out, indices
+        return out, _native_stack(ivols, dim=2)
     return out
+
+
+def _max_unpool_nd(input: Any, indices: Any, nd: int, kernel_size: Any, stride: Any, padding: Any,
+                   output_size: Optional[Sequence[int]], name: str) -> _Tensor:
+    """Shared body of max_unpool1d/2d/3d: scatters each pooled value back to the flat position its index names.
+    Accepts unbatched (C, *spatial) input and an `output_size` of either the spatial sizes or the full shape, as the
+    reference does (a spatial-only size failed with a reshape mismatch, and unbatched input failed to unpack)."""
+    def tup(v):
+        return (int(v),) * nd if isinstance(v, int) else tuple(int(a) for a in v)
+
+    k = tup(kernel_size)
+    s = k if stride is None else tup(stride)
+    p = tup(padding)
+    input, indices = _as_tensor(input), _as_tensor(indices)
+    shape = list(input.shape)
+    if len(shape) not in (nd + 1, nd + 2):
+        raise ValueError(f"{name}: expected a {nd + 1}-D or {nd + 2}-D input, got shape {tuple(shape)}")
+    unbatched = len(shape) == nd + 1
+    if list(indices.shape) != shape:
+        raise ValueError(f"{name}: indices shape {tuple(indices.shape)} must match input shape {tuple(shape)}")
+    lead = [1] + shape[:1] if unbatched else shape[:2]
+    if output_size is not None:
+        out_sp = [int(v) for v in output_size]
+        if len(out_sp) in (nd + 1, nd + 2):
+            out_sp = out_sp[-nd:]
+        if len(out_sp) != nd:
+            raise ValueError(f"{name}: output_size must have {nd} spatial sizes (optionally led by batch/channel), got {list(output_size)}")
+    else:
+        out_sp = [(shape[-nd + i] - 1) * s[i] - 2 * p[i] + k[i] for i in range(nd)]
+    flat_len = int(np.prod(out_sp))
+    idx = indices.reshape(lead + [-1])
+    if flat_len == 0 or (idx.numel() if hasattr(idx, "numel") else 1) and int(idx.max().item()) >= flat_len:
+        raise ValueError(f"{name}: found an invalid max index (output volumes are of size {'x'.join(map(str, out_sp))})")
+    out_flat = _Tensor.zeros(lead + [flat_len], dtype=input.dtype, device=input.device)
+    out = out_flat.scatter(2, idx, input.reshape(lead + [-1])).reshape(lead + out_sp)
+    return out.reshape(shape[:1] + out_sp) if unbatched else out
 
 
 def max_unpool1d(
@@ -927,25 +1073,7 @@ def max_unpool1d(
     output_size: Optional[Sequence[int]] = None,
 ) -> _Tensor:
     """Computes a partial inverse of MaxPool1d."""
-    k = (kernel_size,) if isinstance(kernel_size, int) else tuple(kernel_size)
-    s = k if stride is None else ((stride,) if isinstance(stride, int) else tuple(stride))
-    p = (padding,) if isinstance(padding, int) else tuple(padding)
-
-    input = _as_tensor(input)
-    indices = _as_tensor(indices)
-    N, C, L_in = input.shape
-    if output_size is not None:
-        out_shape = list(output_size)
-        L_out = out_shape[-1]
-    else:
-        L_out = (L_in - 1) * s[0] - 2 * p[0] + k[0]
-        out_shape = [N, C, L_out]
-
-    out_flat = _Tensor.zeros((N, C, L_out), dtype=input.dtype, device=input.device)
-    src = input.reshape((N, C, -1))
-    idx = indices.reshape((N, C, -1))
-    unpooled_flat = out_flat.scatter(2, idx, src)
-    return unpooled_flat.reshape(out_shape)
+    return _max_unpool_nd(input, indices, 1, kernel_size, stride, padding, output_size, "max_unpool1d")
 
 
 def max_unpool2d(
@@ -957,27 +1085,7 @@ def max_unpool2d(
     output_size: Optional[Sequence[int]] = None,
 ) -> _Tensor:
     """Computes a partial inverse of MaxPool2d."""
-    k = (kernel_size, kernel_size) if isinstance(kernel_size, int) else tuple(kernel_size)
-    s = k if stride is None else ((stride, stride) if isinstance(stride, int) else tuple(stride))
-    p = (padding, padding) if isinstance(padding, int) else tuple(padding)
-
-    input = _as_tensor(input)
-    indices = _as_tensor(indices)
-    N, C, H_in, W_in = input.shape
-    if output_size is not None:
-        out_shape = list(output_size)
-        H_out, W_out = out_shape[-2], out_shape[-1]
-    else:
-        H_out = (H_in - 1) * s[0] - 2 * p[0] + k[0]
-        W_out = (W_in - 1) * s[1] - 2 * p[1] + k[1]
-        out_shape = [N, C, H_out, W_out]
-
-    flat_len = H_out * W_out
-    out_flat = _Tensor.zeros((N, C, flat_len), dtype=input.dtype, device=input.device)
-    src = input.reshape((N, C, -1))
-    idx = indices.reshape((N, C, -1))
-    unpooled_flat = out_flat.scatter(2, idx, src)
-    return unpooled_flat.reshape(out_shape)
+    return _max_unpool_nd(input, indices, 2, kernel_size, stride, padding, output_size, "max_unpool2d")
 
 
 def max_unpool3d(
@@ -989,42 +1097,73 @@ def max_unpool3d(
     output_size: Optional[Sequence[int]] = None,
 ) -> _Tensor:
     """Computes a partial inverse of MaxPool3d."""
-    k = (kernel_size, kernel_size, kernel_size) if isinstance(kernel_size, int) else tuple(kernel_size)
-    s = k if stride is None else ((stride, stride, stride) if isinstance(stride, int) else tuple(stride))
-    p = (padding, padding, padding) if isinstance(padding, int) else tuple(padding)
-
-    input = _as_tensor(input)
-    indices = _as_tensor(indices)
-    N, C, D_in, H_in, W_in = input.shape
-    if output_size is not None:
-        out_shape = list(output_size)
-        D_out, H_out, W_out = out_shape[-3], out_shape[-2], out_shape[-1]
-    else:
-        D_out = (D_in - 1) * s[0] - 2 * p[0] + k[0]
-        H_out = (H_in - 1) * s[1] - 2 * p[1] + k[1]
-        W_out = (W_in - 1) * s[2] - 2 * p[2] + k[2]
-        out_shape = [N, C, D_out, H_out, W_out]
-
-    flat_len = D_out * H_out * W_out
-    out_flat = _Tensor.zeros((N, C, flat_len), dtype=input.dtype, device=input.device)
-    src = input.reshape((N, C, -1))
-    idx = indices.reshape((N, C, -1))
-    unpooled_flat = out_flat.scatter(2, idx, src)
-    return unpooled_flat.reshape(out_shape)
+    return _max_unpool_nd(input, indices, 3, kernel_size, stride, padding, output_size, "max_unpool3d")
 
 
-def avg_pool1d(input: _Tensor, kernel_size: int, stride: Optional[int] = None, padding: int = 0) -> _Tensor:
-    """Applies a 1D average pooling over an input signal."""
-    # Differentiable window loop (stays in the autograd graph).
-    stride = kernel_size if stride is None else stride
-    x = _diff_pad_nd(_as_tensor(input), [(padding, padding)])
-    n, c, length = (int(v) for v in x.shape)
-    out_l = (length - kernel_size) // stride + 1
-    cols = []
-    for i in range(out_l):
-        win = x[:, :, i * stride : i * stride + kernel_size]
-        cols.append(win.reshape([n, c, -1]).mean(dim=-1))
-    return _native_stack(cols, dim=-1)
+def _avg_pool_nd(input: Any, dims: int, kernel_size: Any, stride: Any, padding: Any, ceil_mode: bool,
+                 count_include_pad: bool, divisor_override: Optional[int], name: str) -> _Tensor:
+    """Average pooling over the last `dims` axes with the reference semantics: `ceil_mode` windows may start in the
+    right padding but not past it, `count_include_pad` counts the zero padding (clipped to the padded extent), and
+    `divisor_override` replaces the window size. Unbatched `(C, *spatial)` input is accepted."""
+    def tup(v: Any) -> Tuple[int, ...]:
+        t = (int(v),) * dims if isinstance(v, (int, np.integer)) else tuple(int(e) for e in v)
+        if len(t) != dims:
+            raise ValueError(f"{name}: expected {dims} values, got {v!r}")
+        return t
+
+    k = tup(kernel_size)
+    st = k if stride is None or (not isinstance(stride, (int, np.integer)) and len(stride) == 0) else tup(stride)
+    p = tup(padding)
+    if any(v <= 0 for v in k + st) or any(v < 0 for v in p):
+        raise ValueError(f"{name}: kernel_size and stride must be positive and padding non-negative, got {k}, {st}, {p}")
+    if any(pi * 2 > ki for pi, ki in zip(p, k)):
+        raise ValueError(f"{name}: padding should be at most half of the kernel size, got padding={p}, kernel={k}")
+    if divisor_override is not None and int(divisor_override) == 0:
+        raise ValueError(f"{name}: divisor_override must be non-zero")
+    x = _as_tensor(input)
+    unbatched = x.ndim == dims + 1
+    if unbatched:
+        x = x.unsqueeze(0)
+    if x.ndim != dims + 2:
+        raise ValueError(f"{name}: expected a {dims + 1}-D or {dims + 2}-D input, got shape {list(x.shape)}")
+    if _is_real_float(x):
+        # native window kernel with a closed-form backward (the per-output-position slicing below took ~80 ms for a
+        # 16 x 32 x 56 x 56 input)
+        from .oxideon import _avg_pool_nd as _native_avg_pool_nd
+        y = _native_avg_pool_nd(x, list(k), list(st), list(p), bool(ceil_mode), bool(count_include_pad),
+                                None if divisor_override is None else int(divisor_override))
+        return y.squeeze(0) if unbatched else y
+    n, c = int(x.shape[0]), int(x.shape[1])
+    size = [int(v) for v in x.shape[2:]]
+    out = [_pool2d_out_dim(size[i], k[i], st[i], p[i], ceil_mode) for i in range(dims)]
+    padded = _diff_pad_nd(x, [(pi, pi) for pi in p]) if count_include_pad else x
+    cells = []
+    for pos in itertools.product(*(range(o) for o in out)):
+        sl, count = [], 1
+        for i, o in enumerate(pos):
+            start = o * st[i] - p[i]
+            end = min(start + k[i], size[i] + p[i])  # the window as seen in the padded input
+            count *= end - start
+            lo, hi = max(start, 0), min(end, size[i])
+            sl.append(slice(lo + p[i], hi + p[i]) if count_include_pad else slice(lo, hi))
+        win = padded[(slice(None), slice(None), *sl)] if count_include_pad else x[(slice(None), slice(None), *sl)]
+        flat = win.reshape([n, c, -1])
+        if divisor_override is not None:
+            cells.append(flat.sum(dim=-1) / float(divisor_override))
+        elif count_include_pad:
+            # `padded` holds the zeros of the padding; the slice covers the window clipped to the input,
+            # so the zero rows outside it are counted explicitly
+            cells.append(flat.sum(dim=-1) / float(count))
+        else:
+            cells.append(flat.mean(dim=-1))
+    y = _native_stack(cells, dim=-1).reshape([n, c, *out])
+    return y.squeeze(0) if unbatched else y
+
+
+def avg_pool1d(input: _Tensor, kernel_size: Any, stride: Optional[Any] = None, padding: Any = 0, ceil_mode: bool = False,
+               count_include_pad: bool = True) -> _Tensor:
+    """Applies a 1D average pooling over an input signal (reference signature)."""
+    return _avg_pool_nd(input, 1, kernel_size, stride, padding, ceil_mode, count_include_pad, None, "avg_pool1d")
 
 
 def avg_pool2d(
@@ -1034,75 +1173,52 @@ def avg_pool2d(
     padding: Union[int, Tuple[int, int]] = 0,
     ceil_mode: bool = False,
     count_include_pad: bool = True,
+    divisor_override: Optional[int] = None,
 ) -> _Tensor:
-    """Applies a 2D average pooling over an input image."""
-    # Differentiable window loop (stays in the autograd graph).
-    k = (kernel_size, kernel_size) if isinstance(kernel_size, int) else kernel_size
-    s = k if stride is None else ((stride, stride) if isinstance(stride, int) else stride)
-    p = (padding, padding) if isinstance(padding, int) else padding
-
-    orig = _as_tensor(input)
-    n, c, h0, w0 = (int(v) for v in orig.shape)
-    kh, kw = k
-    oh = _pool2d_out_dim(h0, kh, s[0], p[0], ceil_mode)
-    ow = _pool2d_out_dim(w0, kw, s[1], p[1], ceil_mode)
-    src = orig if not count_include_pad else _diff_pad_nd(orig, [(p[0], p[0]), (p[1], p[1])])
-    _, _, h, w = (int(v) for v in src.shape)
-    rows = []
-    for i in range(oh):
-        if count_include_pad:
-            hs, he = i * s[0], min(i * s[0] + kh, h)
-        else:
-            hs, he = max(0, i * s[0] - p[0]), min(h0, i * s[0] - p[0] + kh)
-        cols = []
-        for j in range(ow):
-            if count_include_pad:
-                ws, we = j * s[1], min(j * s[1] + kw, w)
-            else:
-                ws, we = max(0, j * s[1] - p[1]), min(w0, j * s[1] - p[1] + kw)
-            win = src[:, :, hs:he, ws:we]
-            cols.append(win.reshape([n, c, -1]).mean(dim=-1))
-        rows.append(_native_stack(cols, dim=-1))
-    return _native_stack(rows, dim=2)
+    """Applies a 2D average pooling over an input image (reference signature, including `divisor_override`)."""
+    return _avg_pool_nd(input, 2, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override,
+                        "avg_pool2d")
 
 
 def avg_pool3d(
     input: _Tensor,
     kernel_size: Union[int, Tuple[int, int, int]],
     stride: Optional[Union[int, Tuple[int, int, int]]] = None,
-    padding: int = 0,
+    padding: Union[int, Tuple[int, int, int]] = 0,
+    ceil_mode: bool = False,
+    count_include_pad: bool = True,
+    divisor_override: Optional[int] = None,
 ) -> _Tensor:
-    """Applies a 3D average pooling over an input volume."""
-    # Differentiable window loop (stays in the autograd graph).
-    k = (kernel_size, kernel_size, kernel_size) if isinstance(kernel_size, int) else kernel_size
-    s = k if stride is None else ((stride, stride, stride) if isinstance(stride, int) else stride)
+    """Applies a 3D average pooling over an input volume (reference signature)."""
+    return _avg_pool_nd(input, 3, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override,
+                        "avg_pool3d")
 
-    x = _diff_pad_nd(_as_tensor(input), [(padding, padding)] * 3)
-    n, c = int(x.shape[0]), int(x.shape[1])
-    kd, kh, kw = k
-    od = (int(x.shape[2]) - kd) // s[0] + 1
-    oh = (int(x.shape[3]) - kh) // s[1] + 1
-    ow = (int(x.shape[4]) - kw) // s[2] + 1
-    vols = []
-    for d in range(od):
-        rows = []
-        for i in range(oh):
-            cols = []
-            for j in range(ow):
-                win = x[
-                    :, :,
-                    d * s[0] : d * s[0] + kd,
-                    i * s[1] : i * s[1] + kh,
-                    j * s[2] : j * s[2] + kw,
-                ]
-                cols.append(win.reshape([n, c, -1]).mean(dim=-1))
-            rows.append(_native_stack(cols, dim=-1))
-        vols.append(_native_stack(rows, dim=2))
-    return _native_stack(vols, dim=2)
+
+def _is_real_float(x: Any) -> bool:
+    return str(x.dtype) in ("f16", "bf16", "f32", "f64")
+
+
+def _adaptive_avg_native(x: _Tensor, output_size: Any, dims: int) -> Optional[_Tensor]:
+    """Adaptive average pooling through the native window kernel (None entries keep the input size), or None for
+    dtypes it does not cover."""
+    if not _is_real_float(x):
+        return None
+    sizes = (output_size,) * dims if isinstance(output_size, (int, np.integer)) or output_size is None else tuple(output_size)
+    if len(sizes) != dims:
+        raise ValueError(f"adaptive_avg_pool{dims}d: expected {dims} output sizes, got {output_size!r}")
+    spatial = [int(v) for v in x.shape[-dims:]]
+    sizes = [spatial[i] if s is None else int(s) for i, s in enumerate(sizes)]
+    if any(s <= 0 for s in sizes):
+        raise ValueError(f"adaptive_avg_pool{dims}d: output_size must be positive, got {output_size!r}")
+    from .oxideon import _adaptive_avg_pool_nd as _native_adaptive_avg
+    return _native_adaptive_avg(x, sizes)
 
 
 def adaptive_avg_pool1d(input: _Tensor, output_size: int) -> _Tensor:
     """Applies a 1D adaptive average pooling over an input signal."""
+    y = _adaptive_avg_native(_as_tensor(input), output_size, 1)
+    if y is not None:
+        return y
     # Differentiable window loop (stays in the autograd graph).
     x = _as_tensor(input)
     n, c = int(x.shape[0]), int(x.shape[1])
@@ -1119,6 +1235,9 @@ def adaptive_avg_pool1d(input: _Tensor, output_size: int) -> _Tensor:
 
 def adaptive_avg_pool2d(input: _Tensor, output_size: Union[int, Tuple[int, int]]) -> _Tensor:
     """Applies a 2D adaptive average pooling over an input signal."""
+    y = _adaptive_avg_native(_as_tensor(input), output_size, 2)
+    if y is not None:
+        return y
     # Differentiable window loop (stays in the autograd graph).
     o = (output_size, output_size) if isinstance(output_size, int) else output_size
     x = _as_tensor(input)
@@ -1141,6 +1260,9 @@ def adaptive_avg_pool2d(input: _Tensor, output_size: Union[int, Tuple[int, int]]
 
 def adaptive_avg_pool3d(input: _Tensor, output_size: Union[int, Tuple[int, int, int]]) -> _Tensor:
     """Applies a 3D adaptive average pooling over an input volume."""
+    y = _adaptive_avg_native(_as_tensor(input), output_size, 3)
+    if y is not None:
+        return y
     # Differentiable window loop (stays in the autograd graph).
     o = (output_size, output_size, output_size) if isinstance(output_size, int) else output_size
     x = _as_tensor(input)
@@ -1234,23 +1356,21 @@ def adaptive_max_pool3d(input: _Tensor, output_size: Union[int, Tuple[int, int, 
     return _native_stack(vols, dim=2)
 
 
-def lp_pool1d(input: _Tensor, norm_type: float, kernel_size: int, stride: Optional[int] = None) -> _Tensor:
-    """Applies a 1D power-average pooling over an input signal."""
-    if kernel_size <= 0:
-        raise ValueError(f"lp_pool1d: kernel_size must be positive, got {kernel_size}")
-    stride = kernel_size if stride is None else stride
-    if stride <= 0:
-        raise ValueError(f"lp_pool1d: stride must be positive, got {stride}")
+def _lp_pool_nd(input: Any, dims: int, norm_type: float, kernel_size: Any, stride: Any, ceil_mode: bool, name: str) -> _Tensor:
+    """The reference definition: `(sign(o) * relu(|o|) * prod(kernel)) ** (1 / p)` with `o = avg_pool(x ** p)`
+    (so `ceil_mode` and unbatched input follow avg_pool; negative windows with odd or fractional p give NaN there too)."""
     if norm_type == 0:
-        raise ValueError("lp_pool1d: norm_type must be non-zero")
-    x = _as_tensor(input)
-    L_in = int(x.shape[-1])
-    cols = []
+        raise ValueError(f"{name}: norm_type must be non-zero")
+    k = (int(kernel_size),) * dims if isinstance(kernel_size, (int, np.integer)) else tuple(int(v) for v in kernel_size)
     p = float(norm_type)
-    for i in range(0, L_in - kernel_size + 1, stride):
-        win = x.narrow(2, i, kernel_size)
-        cols.append(win.sum(dim=-1) if p == 1.0 else (win.abs().pow(p).sum(dim=-1)).pow(1.0 / p))
-    return _native_stack(cols, dim=-1)
+    out = _avg_pool_nd(_as_tensor(input).pow(p), dims, k, stride, 0, ceil_mode, True, None, name)
+    return (out.sign() * out.abs().relu() * float(np.prod(k))).pow(1.0 / p)
+
+
+def lp_pool1d(input: _Tensor, norm_type: float, kernel_size: int, stride: Optional[int] = None,
+              ceil_mode: bool = False) -> _Tensor:
+    """Applies a 1D power-average pooling over an input signal."""
+    return _lp_pool_nd(input, 1, norm_type, kernel_size, stride, ceil_mode, "lp_pool1d")
 
 
 def lp_pool2d(
@@ -1258,27 +1378,10 @@ def lp_pool2d(
     norm_type: float,
     kernel_size: Union[int, Tuple[int, int]],
     stride: Optional[Union[int, Tuple[int, int]]] = None,
+    ceil_mode: bool = False,
 ) -> _Tensor:
     """Applies a 2D power-average pooling over an input image."""
-    k = (kernel_size, kernel_size) if isinstance(kernel_size, int) else kernel_size
-    s = k if stride is None else ((stride, stride) if isinstance(stride, int) else stride)
-    if k[0] <= 0 or k[1] <= 0:
-        raise ValueError(f"lp_pool2d: kernel_size must be positive, got {k}")
-    if s[0] <= 0 or s[1] <= 0:
-        raise ValueError(f"lp_pool2d: stride must be positive, got {s}")
-    if norm_type == 0:
-        raise ValueError("lp_pool2d: norm_type must be non-zero")
-    x = _as_tensor(input)
-    H_in, W_in = int(x.shape[-2]), int(x.shape[-1])
-    p = float(norm_type)
-    rows = []
-    for h in range(0, H_in - k[0] + 1, s[0]):
-        cols = []
-        for w in range(0, W_in - k[1] + 1, s[1]):
-            win = x.narrow(2, h, k[0]).narrow(3, w, k[1])
-            cols.append(win.sum(dim=-1).sum(dim=-1) if p == 1.0 else (win.abs().pow(p).sum(dim=-1).sum(dim=-1)).pow(1.0 / p))
-        rows.append(_native_stack(cols, dim=-1))
-    return _native_stack(rows, dim=-2)
+    return _lp_pool_nd(input, 2, norm_type, kernel_size, stride, ceil_mode, "lp_pool2d")
 
 
 # ---------------------------------------------------------------------------
@@ -1314,6 +1417,16 @@ def batch_norm(
     bshape = [1, c] + [1] * (len(shape) - 2)
 
     if training or running_mean is None or running_var is None:
+        if (str(input.dtype) == "f32" and str(input.device) == "cpu" and input.numel() > c
+                and all(t is None or (str(t.dtype) == "f32" and str(t.device) == "cpu" and list(t.shape) == [c])
+                        for t in (weight, bias))):
+            # fused float32 kernel: one forward pass, one backward pass, per-channel statistics returned for the running average
+            from .oxideon import _batch_norm_train
+            y, mean_c, var_c = _batch_norm_train(input, weight, bias, eps)
+            if running_mean is not None and running_var is not None:
+                count = input.numel() // c
+                _update_running_stats(running_mean, running_var, mean_c, var_c * (count / (count - 1)), momentum)
+            return y
         # Native differentiable path: flatten all but the channel dim.
         flat = input.transpose(0, 1).reshape([c, -1])
         count = flat.shape[-1]
@@ -1328,8 +1441,15 @@ def batch_norm(
         mean_b = mean.reshape(bshape)
         var_b = var.reshape(bshape)
     else:
-        mean_b = running_mean.reshape(bshape)
-        var_b = running_var.reshape(bshape)
+        # inference: fold the statistics and the affine into per-channel scale / shift (the reference's CPU inference
+        # form, x * alpha + beta), two full-size passes instead of four; the gradient still reaches every argument
+        scale = (_as_tensor(running_var) + eps).rsqrt()
+        if weight is not None:
+            scale = scale * _as_tensor(weight)
+        shift = -_as_tensor(running_mean) * scale
+        if bias is not None:
+            shift = shift + _as_tensor(bias)
+        return input * scale.reshape(bshape) + shift.reshape(bshape)
 
     norm_x = (input - mean_b) / (var_b + eps).sqrt()
     if weight is not None:
@@ -1349,6 +1469,15 @@ def layer_norm(
     """Applies Layer Normalization over the specified trailing dimensions."""
     # Differentiable native path (stays in the autograd graph).
     shape = (normalized_shape,) if isinstance(normalized_shape, int) else tuple(normalized_shape)
+    if tuple(input.shape)[len(input.shape) - len(shape):] != shape or not shape:
+        raise ValueError(f"layer_norm: normalized_shape {list(shape)} does not match the trailing dims of {list(input.shape)}")
+    from . import oxideon as _ext
+    fused = getattr(_ext, "_layer_norm", None)  # absent in an older compiled extension
+    if fused is not None:
+        w = None if weight is None else _as_tensor(weight)
+        b = None if bias is None else _as_tensor(bias)
+        # one fused pass (statistics, normalization, affine) with a closed-form backward for f32 rows
+        return fused(input, [int(d) for d in shape], w, b, float(eps))
     k = len(shape)
     n = 1
     for d in shape:
@@ -1365,6 +1494,12 @@ def layer_norm(
         b = bias if isinstance(bias, _Tensor) else _from_numpy(_contig(_to_np(bias)))
         norm_x = norm_x + b
     return norm_x
+
+
+def _fused_row_norm():
+    """The native fused row normalization (`layer_norm` without affine), or None in an older compiled extension."""
+    from . import oxideon as _ext
+    return getattr(_ext, "_layer_norm", None)
 
 
 def group_norm(
@@ -1385,9 +1520,15 @@ def group_norm(
         raise ValueError(f"Number of channels {c} must be divisible by num_groups {num_groups}")
     # Native differentiable path.
     grouped = input.reshape([n, num_groups, -1])
-    mean = grouped.mean(dim=-1, keepdim=True)
-    var = ((grouped - mean) * (grouped - mean)).mean(dim=-1, keepdim=True)
-    res = ((grouped - mean) / (var + eps).sqrt()).reshape(shape)
+    fused = _fused_row_norm()
+    if fused is not None and int(grouped.shape[-1]) > 0:
+        # each (sample, group) row normalized in one fused pass with a closed-form backward (the same biased variance
+        # and eps placement as the composite below, which took five full-size passes)
+        res = fused(grouped, [int(grouped.shape[-1])], None, None, float(eps)).reshape(shape)
+    else:
+        mean = grouped.mean(dim=-1, keepdim=True)
+        var = ((grouped - mean) * (grouped - mean)).mean(dim=-1, keepdim=True)
+        res = ((grouped - mean) / (var + eps).sqrt()).reshape(shape)
     bshape = [1, c] + [1] * (len(shape) - 2)
     if weight is not None:
         res = res * _as_tensor(weight).reshape(bshape)
@@ -1411,6 +1552,18 @@ def instance_norm(
     if len(shape) < 3:
         raise ValueError(f"instance_norm expects at least 3D input, got shape {shape}")
     n, c = shape[0], shape[1]
+    fused = _fused_row_norm()
+    if use_input_stats and fused is not None and (running_mean is None or running_var is None) \
+            and int(input.numel() // (n * c) if n * c else 0) > 0:
+        # no running statistics to update: each (sample, channel) row in one fused pass (same values as below)
+        flat = input.reshape([n * c, -1])
+        norm_x = fused(flat, [int(flat.shape[-1])], None, None, float(eps)).reshape(shape)
+        bshape = [1, c] + [1] * (len(shape) - 2)
+        if weight is not None:
+            norm_x = norm_x * _as_tensor(weight).reshape(bshape)
+        if bias is not None:
+            norm_x = norm_x + _as_tensor(bias).reshape(bshape)
+        return norm_x
     if use_input_stats:
         # Native differentiable path: normalize each (sample, channel) instance.
         flat = input.reshape([n * c, -1])
@@ -1508,6 +1661,32 @@ def pad(input: _Tensor, pad: Sequence[int], mode: str = "constant", value: float
     num_pairs = len(pad) // 2
     if num_pairs > ndim:
         raise ValueError(f"pad: padding length {len(pad)} exceeds tensor rank {ndim}")
+    if str(cur.dtype) in ("f32", "f64") and any(v > 0 for v in pad):
+        # one native gather over the padded trailing dims (an index_select per dim gathered element by element);
+        # the maps hold each output position's source index, -1 for the constant
+        maps = []
+        for i in range(num_pairs - 1, -1, -1):
+            pl, pr = pad[2 * i], pad[2 * i + 1]
+            n = int(cur.shape[ndim - 1 - i])
+            if mode == "constant":
+                m = [-1] * pl + list(range(n)) + [-1] * pr
+            elif mode == "replicate":
+                if n == 0 and (pl or pr):
+                    raise ValueError("pad: cannot replicate-pad an empty dimension")
+                m = [0] * pl + list(range(n)) + [n - 1] * pr
+            elif mode == "reflect":
+                if pl >= n or pr >= n:
+                    raise ValueError("pad: padding size cannot be greater than or equal to dimension size for reflect")
+                m = list(range(pl, 0, -1)) + list(range(n)) + list(range(n - 2, n - 2 - pr, -1))
+            else:  # circular
+                if n == 0 and (pl or pr):
+                    raise ValueError("pad: cannot circular-pad an empty dimension")
+                m = [j % n for j in range(-pl, n + pr)]
+            maps.append(m)
+        from .oxideon import _gather_trailing
+        y = _gather_trailing(cur, maps, float(value))
+        if y is not None:
+            return y
     for i in range(num_pairs):
         pl = pad[2 * i]
         pr = pad[2 * i + 1]
@@ -1520,12 +1699,12 @@ def pad(input: _Tensor, pad: Sequence[int], mode: str = "constant", value: float
             if pl > 0:
                 s_l = list(cur.shape)
                 s_l[axis] = pl
-                parts.append(_from_numpy(np.full(s_l, value, dtype=np.float32)).to_dtype(cur.dtype).to(cur.device))
+                parts.append(_from_numpy(np.full(s_l, value, dtype=np.float64)).to_dtype(cur.dtype).to(cur.device))
             parts.append(cur)
             if pr > 0:
                 s_r = list(cur.shape)
                 s_r[axis] = pr
-                parts.append(_from_numpy(np.full(s_r, value, dtype=np.float32)).to_dtype(cur.dtype).to(cur.device))
+                parts.append(_from_numpy(np.full(s_r, value, dtype=np.float64)).to_dtype(cur.dtype).to(cur.device))
             cur = _native_cat(parts, dim=axis)
         elif mode == "replicate":
             idx = [0] * pl + list(range(dim_len)) + [dim_len - 1] * pr
@@ -1616,6 +1795,8 @@ def interpolate(
         scale_arg = [float(scale_factor)] * expect if isinstance(scale_factor, (int, float)) else [float(v) for v in scale_factor]
         target_spatial = [int(input.shape[i + 2] * scale_arg[i]) for i in range(expect)]
         size_arg = None
+        if recompute_scale_factor:  # map coordinates by the resulting size, not the given factor (it was ignored)
+            size_arg, scale_arg = target_spatial, None
     else:
         raise ValueError("Either size or scale_factor must be defined")
 
@@ -1715,6 +1896,14 @@ def unfold(
     if p[0] < 0 or p[1] < 0:
         raise ValueError(f"unfold: padding must be non-negative, got {p}")
 
+    if hasattr(x, "unfold_2d"):
+        Hp, Wp = int(x.shape[2]) + 2 * p[0], int(x.shape[3]) + 2 * p[1]
+        if Hp < (k[0] - 1) * d[0] + 1 or Wp < (k[1] - 1) * d[1] + 1:
+            raise ValueError(f"unfold: calculated output shape is negative for input {list(x.shape)} and kernel {k}")
+        # native im2col (row spans copied in parallel; the backward is the native fold): the per-offset index_select
+        # pairs and the concatenation below took 4x the reference
+        return x.unfold_2d(tuple(k), tuple(s), tuple(p), tuple(d))
+
     # Pad if requested (pad tuple order for F.pad is (pad_w_left, pad_w_right, pad_h_top, pad_h_bottom))
     if p[0] > 0 or p[1] > 0:
         x_pad = pad(x, (p[1], p[1], p[0], p[0]), mode="constant", value=0.0)
@@ -1788,6 +1977,9 @@ def fold(
     return _wrap(res, like=input)
 
 
+
+fold = _allow_unbatched(fold, 1)  # unbatched (C * kH * kW, L) input, as the reference accepts
+
 def grid_sample(
     input: _Tensor,
     grid: _Tensor,
@@ -1797,7 +1989,8 @@ def grid_sample(
 ) -> _Tensor:
     """Samples `input [N, C, H, W]` at the normalised (x, y) locations of `grid [N, H_out, W_out, 2]`, as the reference
     library: `mode` 'bilinear', 'nearest' (round half to even) or 'bicubic' (A = -0.75); `padding_mode` 'zeros', 'border'
-    or 'reflection'. Differentiable in the input and (except 'nearest') in the grid. Only bilinear/zeros used to work."""
+    or 'reflection'. Volumetric `input [N, C, D, H, W]` with `grid [N, D_out, H_out, W_out, 3]` takes 'bilinear'
+    (trilinear) or 'nearest'. Differentiable in the input and (except 'nearest') in the grid."""
     if mode not in ("bilinear", "nearest", "bicubic"):
         raise ValueError(f"grid_sample: mode must be 'bilinear', 'nearest' or 'bicubic', got {mode!r}")
     if padding_mode not in ("zeros", "border", "reflection"):
@@ -1808,8 +2001,17 @@ def grid_sample(
         and hasattr(input, "grid_sample")
         and mode == "bilinear"
         and padding_mode == "zeros"
+        and len(input.shape) == 4
     ):
         return input.grid_sample(grid, align_corners=bool(align_corners))
+    if isinstance(input, _Tensor) and isinstance(grid, _Tensor) and len(input.shape) == 4 and str(input.device).startswith("cuda"):
+        # CUDA: every mode and padding on the device (the tensor-op path below did its coordinate math in numpy, reading
+        # the grid back every call)
+        from .oxideon import _grid_sample_modes_cuda
+        out = _grid_sample_modes_cuda(input, grid, ("bilinear", "nearest", "bicubic").index(mode),
+                                      ("zeros", "border", "reflection").index(padding_mode), bool(align_corners))
+        if out is not None:
+            return out
     if isinstance(input, _Tensor) or isinstance(grid, _Tensor):
         return _grid_sample_tensor(_as_tensor(input), _as_tensor(grid), mode, padding_mode, bool(align_corners))
     arr = _to_np(input)
@@ -1880,9 +2082,33 @@ def _gs_pad_coord(v: np.ndarray, size: int, padding_mode: str, align_corners: bo
     return np.clip(v, 0, size - 1), slope * inside
 
 
+def _zero_grad_to(out: _Tensor, dep: Any) -> _Tensor:
+    """`out` unchanged, with `dep` joined to its graph by a zero gradient: nearest sampling is piecewise constant in the
+    grid, and the reference returns zeros for it rather than leaving `grid.grad` unset (an optimizer skips a parameter whose
+    gradient is None, so weight decay and momentum upstream of the grid stopped being applied)."""
+    from .primitives import Function, is_grad_enabled
+
+    if not (isinstance(dep, _Tensor) and dep.requires_grad and is_grad_enabled()):
+        return out
+
+    class _ZeroGradTo(Function):
+        @staticmethod
+        def forward(ctx, o, d):
+            ctx.dep_shape, ctx.dep_dtype = list(d.shape), str(d.dtype)
+            return o.detach().clone()
+
+        @staticmethod
+        def backward(ctx, g):
+            return g, _from_numpy(np.zeros(ctx.dep_shape, dtype=np.float64)).to_dtype(ctx.dep_dtype)
+
+    return _ZeroGradTo.apply(out, dep)
+
+
 def _grid_sample_tensor(input: _Tensor, grid: _Tensor, mode: str, padding_mode: str, align_corners: bool) -> _Tensor:
     """grid_sample from tensor ops: native gathers of the input plus interpolation weights built from the grid, so the
     gradient reaches both. Padding is a piecewise-linear map of the coordinate, applied as value + slope * (x - x0)."""
+    if len(input.shape) == 5:
+        return _grid_sample_3d(input, grid, mode, padding_mode, align_corners)
     if len(input.shape) != 4 or len(grid.shape) != 4 or int(grid.shape[3]) != 2 or int(grid.shape[0]) != int(input.shape[0]):
         raise ValueError(f"grid_sample: expected input [N, C, H, W] and grid [N, H_out, W_out, 2], got {list(input.shape)} and {list(grid.shape)}")
     n, c, h, w = (int(v) for v in input.shape)
@@ -1933,9 +2159,14 @@ def _grid_sample_tensor(input: _Tensor, grid: _Tensor, mode: str, padding_mode: 
     px, sx = _gs_pad_coord(ixv, w, padding_mode, align_corners)
     py, sy = _gs_pad_coord(iyv, h, padding_mode, align_corners)
     if mode == "nearest":
-        return tap(np.rint(px).astype(np.int64), np.rint(py).astype(np.int64), None).permute([0, 3, 1, 2])
-    ix_p = ix * const(sx) + const(px - sx * ixv)
-    iy_p = iy * const(sy) + const(py - sy * iyv)
+        out = tap(np.rint(px).astype(np.int64), np.rint(py).astype(np.int64), None).permute([0, 3, 1, 2])
+        return _zero_grad_to(out, grid)
+    # where the padding clipped the coordinate (slope 0) the coordinate drops out: `ix * 0` of an infinite coordinate
+    # was NaN, so an infinite grid point gave NaN instead of the border value
+    def held(v: _Tensor, vv: np.ndarray, s: np.ndarray) -> _Tensor:
+        return v if bool((s != 0).all()) else _ox_where(const((s != 0).astype(np.float64)) != 0, v, const(np.zeros_like(vv)))
+    ix_p = held(ix, ixv, sx) * const(sx) + const(np.where(sx == 0, px, px - sx * ixv))
+    iy_p = held(iy, iyv, sy) * const(sy) + const(np.where(sy == 0, py, py - sy * iyv))
     x0, y0 = np.floor(px), np.floor(py)
     tx, ty = ix_p - const(x0), iy_p - const(y0)
     ux, uy = tx * -1.0 + 1.0, ty * -1.0 + 1.0
@@ -1944,8 +2175,74 @@ def _grid_sample_tensor(input: _Tensor, grid: _Tensor, mode: str, padding_mode: 
     return out.permute([0, 3, 1, 2])
 
 
+def _grid_sample_3d(input: _Tensor, grid: _Tensor, mode: str, padding_mode: str, align_corners: bool) -> _Tensor:
+    """Volumetric grid_sample: `input [N, C, D, H, W]` sampled at the normalised (x, y, z) of `grid [N, D_out, H_out,
+    W_out, 3]` with trilinear ('bilinear') or nearest weights, the same paddings as the 2-D form, and gradients to
+    both input and grid (5-D input used to be rejected). Built like the 2-D path: native gathers and recorded weights."""
+    if len(grid.shape) != 5 or int(grid.shape[4]) != 3 or int(grid.shape[0]) != int(input.shape[0]):
+        raise ValueError(f"grid_sample: expected input [N, C, D, H, W] and grid [N, D_out, H_out, W_out, 3], got {list(input.shape)} and {list(grid.shape)}")
+    if mode == "bicubic":
+        raise ValueError("grid_sample: bicubic interpolation only supports 4-D input")
+    n, c, d, h, w = (int(v) for v in input.shape)
+    do, ho, wo = (int(v) for v in grid.shape[1:4])
+    if str(grid.dtype) != str(input.dtype):
+        grid = grid.to_dtype(str(input.dtype))
+    const = lambda a: _wrap(np.ascontiguousarray(a, dtype=np.float64), like=input)  # noqa: E731
+    coords = []
+    for k, size in enumerate((w, h, d)):
+        g = grid.narrow(4, k, 1).reshape([n, do, ho, wo])
+        coords.append((g + 1.0) * ((size - 1) / 2.0) if align_corners else ((g + 1.0) * float(size) - 1.0) / 2.0)
+    src = input.permute([0, 2, 3, 4, 1]).reshape([n * d * h * w, c])
+    base = (np.arange(n, dtype=np.int64) * d * h * w)[:, None, None, None]
+
+    def tap(xi: np.ndarray, yi: np.ndarray, zi: np.ndarray, weight: Optional[_Tensor]) -> _Tensor:
+        valid = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h) & (zi >= 0) & (zi < d)
+        flat = base + (np.clip(zi, 0, d - 1) * h + np.clip(yi, 0, h - 1)) * w + np.clip(xi, 0, w - 1)
+        vals = src.index_select(0, _from_numpy(_contig(flat.reshape(-1).astype(np.int64)))).reshape([n, do, ho, wo, c])
+        scale = const(valid.astype(np.float64)) if weight is None else weight * const(valid.astype(np.float64))
+        return vals * scale.unsqueeze(-1)
+
+    padded, frac = [], []
+    for coord, size in zip(coords, (w, h, d)):
+        cv = coord.detach().to_numpy().astype(np.float64)
+        p, slope = _gs_pad_coord(cv, size, padding_mode, align_corners)
+        padded.append(p)
+        if mode != "nearest":
+            cp = coord * const(slope) + const(p - slope * cv)
+            frac.append(cp - const(np.floor(p)))
+    if mode == "nearest":
+        out = tap(*(np.rint(p).astype(np.int64) for p in padded), None)
+        return _zero_grad_to(out.permute([0, 4, 1, 2, 3]), grid)
+    lo = [np.floor(p).astype(np.int64) for p in padded]
+    out = None
+    for corner in itertools.product((0, 1), repeat=3):
+        weight = None
+        for t, bit in zip(frac, corner):
+            f = t if bit else t * -1.0 + 1.0
+            weight = f if weight is None else weight * f
+        term = tap(lo[0] + corner[0], lo[1] + corner[1], lo[2] + corner[2], weight)
+        out = term if out is None else out + term
+    return out.permute([0, 4, 1, 2, 3])
+
+
 def affine_grid(theta: _Tensor, size: Sequence[int], align_corners: bool = False) -> _Tensor:
-    """Generates a 2D flow field given a batch of affine matrices theta of shape (N, 2, 3)."""
+    """Generates a sampling grid from affine matrices: theta (N, 2, 3) with size (N, C, H, W) gives (N, H, W, 2), and
+    theta (N, 3, 4) with size (N, C, D, H, W) gives (N, D, H, W, 3) (the 3-D form failed with a matmul shape error)."""
+    if len(size) == 5:
+        N, D, H, W = (int(v) for v in (size[0], size[2], size[3], size[4]))
+
+        def lin(n):
+            if align_corners:
+                return np.linspace(-1.0, 1.0, n) if n > 1 else np.zeros(1)
+            return (2 * np.arange(n) + 1) / n - 1
+
+        zz, yy, xx = np.meshgrid(lin(D), lin(H), lin(W), indexing="ij")
+        base = np.stack([xx, yy, zz, np.ones_like(xx)], axis=-1).reshape(1, -1, 4)  # (1, D*H*W, 4)
+        th = theta if isinstance(theta, _Tensor) else _Tensor.from_numpy(np.asarray(theta, dtype=np.float32))
+        if list(th.shape) != [N, 3, 4]:
+            raise ValueError(f"affine_grid: expected theta of shape ({N}, 3, 4) for a 5-D size, got {tuple(th.shape)}")
+        b = _Tensor.from_numpy(base.astype(str(th.to_numpy().dtype)))
+        return b.matmul(th.transpose(1, 2)).reshape([N, D, H, W, 3])  # differentiable in theta
     if isinstance(theta, _Tensor) and hasattr(_Tensor, "affine_grid") and len(size) == 4:
         return _Tensor.affine_grid(theta, [int(v) for v in size], align_corners=bool(align_corners))
     t = _to_np(theta)
@@ -1979,8 +2276,9 @@ def embedding(
 ) -> _Tensor:
     """Looks up rows of `weight` for the indices in `input`: a differentiable gather in weight's own dtype (it was a one-hot
     float32 matmul, which failed for float64 weights and cost O(n * vocab)). As in the reference library, rows at
-    `padding_idx` come back as stored but receive no gradient, and `max_norm` rescales (in place) every referenced row
-    whose `norm_type`-norm exceeds it."""
+    `padding_idx` come back as stored but receive no gradient, `max_norm` rescales (in place) every referenced row
+    whose `norm_type`-norm exceeds it, and `scale_grad_by_freq` divides each row's gradient by the number of times its
+    index occurs in `input` (it was ignored)."""
     idx_np = np.asarray(_to_np(input))
     if idx_np.dtype.kind == "f" and idx_np.size and not np.all(idx_np == np.floor(idx_np)):
         raise ValueError("embedding: indices must be integers")
@@ -2003,6 +2301,12 @@ def embedding(
             keep = _wrap((~hit).astype(np.float64).reshape(shape), like=w)
             drop = _wrap(hit.astype(np.float64).reshape(shape), like=w)
             res = res * keep + (res * drop).detach()
+    if scale_grad_by_freq and idx_np.size:
+        # each looked-up row's gradient divided by how often its index occurs in this input; the value is unchanged
+        _, inverse, counts = np.unique(idx_np.reshape(-1), return_inverse=True, return_counts=True)
+        shape = list(idx_np.shape) + [1] * (len(w.shape) - 1)
+        scale = (1.0 / counts[inverse]).reshape(shape)
+        res = res * _wrap(scale, like=w) + (res * _wrap(1.0 - scale, like=w)).detach()
     return res
 
 
@@ -2041,6 +2345,8 @@ def embedding_bag(
     Python loop over bags, and float64 tables failed)."""
     if mode not in ("sum", "mean", "max"):
         raise ValueError(f"embedding_bag: unknown mode {mode!r}, must be 'sum', 'mean', or 'max'")
+    if scale_grad_by_freq and mode == "max":
+        raise ValueError("embedding_bag: max mode does not support scaling the gradient by the frequency")
     weight = _as_tensor(weight)
     idx = np.asarray(_to_np(input)).astype(np.int64)
     if offsets is None:
@@ -2067,7 +2373,8 @@ def embedding_bag(
     zero_out = _wrap(np.zeros((num_bags, dim)), like=weight)
     if sel.size == 0:
         return zero_out
-    emb = embedding(_from_numpy(_contig(idx[sel])), weight, max_norm=max_norm, norm_type=norm_type)
+    emb = embedding(_from_numpy(_contig(idx[sel])), weight, max_norm=max_norm, norm_type=norm_type,
+                    scale_grad_by_freq=scale_grad_by_freq)  # it was dropped here
     if per_sample_weights is not None:
         if mode != "sum":
             raise ValueError("embedding_bag: per_sample_weights are only supported with mode='sum'")
@@ -2098,22 +2405,32 @@ def embedding_bag(
 
 def one_hot(tensor: _Tensor, num_classes: int = -1) -> _Tensor:
     """Takes LongTensor with index values of shape (*) and returns a tensor of shape (*, num_classes) with one-hot values."""
-    arr = _to_np(tensor).astype(int)
+    t = tensor if isinstance(tensor, _Tensor) else _from_numpy(np.ascontiguousarray(np.asarray(tensor).astype(np.int64)))
+    if str(t.dtype) != "i64":
+        t = t.to_dtype("i64")  # truncates like the earlier astype(int)
+    n = t.numel()
     if num_classes > 0:
-        c = num_classes
+        c = int(num_classes)
     else:
-        if arr.size == 0:
+        if n == 0:
             raise ValueError("one_hot: cannot infer num_classes from an empty tensor (pass num_classes explicitly)")
-        c = int(np.max(arr)) + 1
-    # eye[arr] would silently wrap out-of-range ids (NumPy negative indexing);
-    # validate index bounds explicitly first.
-    if arr.size:
-        lo, hi = int(np.min(arr)), int(np.max(arr))
+        c = int(t.max().item()) + 1
+    from .oxideon import _one_hot
+    if n and str(t.device).startswith("cuda"):
+        # the native CUDA path checks the range on the device itself (min / max): checking here as well cost two more
+        # GPU syncs per call
+        try:
+            return _one_hot(t, c)
+        except RuntimeError as e:
+            if "out of bounds" in str(e):
+                raise ValueError(f"one_hot: indices out of range [0, {c}) ({e})") from e
+            raise
+    if n:
+        lo, hi = int(t.min().item()), int(t.max().item())
         if lo < 0 or hi >= c:
             raise ValueError(f"one_hot: indices out of range [0, {c}) (got min {lo}, max {hi})")
-    eye = np.eye(c, dtype=np.int64)
-    res = eye[arr]
-    return _wrap(res, like=tensor)
+    # native int64 encoding (NumPy built a c x c identity and fancy-indexed it: 8 MB for 1024 classes)
+    return _one_hot(t, c)
 
 
 # ---------------------------------------------------------------------------
@@ -2228,12 +2545,49 @@ def cross_entropy(
         return res.reshape(out_shape) if reduction == "none" else res
 
     # 4. Standard 2D [N, C]
+    # the fused kernel is host-only: skipping it for device logits avoids a second validation read-back (each one waits for
+    # the queued GPU work; cross_entropy on CUDA spent most of its time in them)
+    host = str(input.device).startswith("cpu")
+    if (host and not tgt_is_float and weight is None and float(label_smoothing) == 0.0 and isinstance(target, _Tensor)
+            and target.ndim == 1 and target.shape[0] == input.shape[0]):
+        from . import oxideon as _ext
+        fused = getattr(_ext, "_cross_entropy_indices", None)  # absent in an older compiled extension
+        if fused is not None:
+            if np.any(_to_np((target != int(ignore_index)) & (target < 0))):
+                raise ValueError("cross_entropy: class index must be >= 0 (unless equal to ignore_index)")
+            # f32 host logits: log-sum-exp, the picked logit and the reduction in one pass, softmax - one_hot as the
+            # gradient (None: another dtype / device or a non-finite row, handled below)
+            out = fused(input, target, int(ignore_index), reduction)
+            if out is not None:
+                return out
+    if (host and not tgt_is_float and weight is None and 0.0 < float(label_smoothing) and isinstance(target, _Tensor)
+            and target.ndim == 1 and target.shape[0] == input.shape[0] and str(input.dtype) in ("f32", "f64")):
+        from . import oxideon as _ext
+        fused = getattr(_ext, "_cross_entropy_indices", None)
+        if fused is not None:
+            if np.any(_to_np((target != int(ignore_index)) & (target < 0))):
+                raise ValueError("cross_entropy: class index must be >= 0 (unless equal to ignore_index)")
+            ce = fused(input, target, int(ignore_index), "none")
+            if ce is not None:
+                # the smoothing term -mean_j log p_j = logsumexp(x) - mean_j x_j, with logsumexp read back from the fused
+                # loss (ce = lse - x_y) instead of a second pass (materializing the full log_softmax cost 3x the reference)
+                ls = float(label_smoothing)
+                valid = target != int(ignore_index)
+                picked = input.gather(1, _ox_where(valid, target, 0).unsqueeze(1)).squeeze(1)
+                smooth = ce + picked - input.mean(dim=-1)
+                per_sample = _ox_where(valid, ce * (1.0 - ls) + smooth * ls, 0.0)
+                if reduction == "none":
+                    return per_sample
+                if reduction == "sum":
+                    return per_sample.sum()
+                return per_sample.sum() / valid.to_dtype(input.dtype).sum()
     num_classes = input.shape[1]
     log_probs = input.log_softmax(-1)
-    w_t = _as_tensor(weight).to(input.device) if weight is not None else None
+    # weights and soft targets follow the logits' dtype (float64 probabilities beside float32 logits: "dtype mismatch")
+    w_t = _as_tensor(weight).to(input.device).to_dtype(input.dtype) if weight is not None else None
 
     if tgt_is_float:
-        t_prob = _as_tensor(target).to(input.device)
+        t_prob = _as_tensor(target).to(input.device).to_dtype(input.dtype)
         if list(t_prob.shape) != list(input.shape):
             raise RuntimeError(
                 f"cross_entropy: target shape {list(t_prob.shape)} must match input shape {list(input.shape)}"
@@ -2326,7 +2680,8 @@ def huber_loss(
         raise ValueError(f"huber_loss: reduction must be 'mean', 'sum' or 'none', got {reduction!r}")
     diff = (input - target).abs()
     d = float(delta)
-    quad = 0.5 * (diff * diff)
+    near = diff.clamp(0.0, d)  # see smooth_l1_loss: no inf * 0 in the unselected branch's gradient
+    quad = 0.5 * (near * near)
     lin = d * (diff - 0.5 * d)
     return _ox_where(diff <= d, quad, lin)
 
@@ -2341,6 +2696,8 @@ def _kl_div_impl(
         raise ValueError(
             f"kl_div: reduction must be 'mean', 'batchmean', 'sum' or 'none', got {reduction!r}"
         )
+    # the target follows the input's dtype (a numpy target became float32 beside a float64 input)
+    target = (target if isinstance(target, _Tensor) else _as_tensor(np.asarray(target))).to_dtype(input.dtype)
     if log_target:
         loss = target.exp() * (target - input)
     else:
@@ -2435,7 +2792,7 @@ def nll_loss(
     picked = -input.gather(1, safe_tgt.unsqueeze(1)).squeeze(1)
     picked = _ox_where(valid, picked, 0.0)
     if weight is not None:
-        w_elem = _as_tensor(weight).to(input.device).gather(0, safe_tgt)
+        w_elem = _as_tensor(weight).to(input.device).to_dtype(input.dtype).gather(0, safe_tgt)
         w_elem = _ox_where(valid, w_elem, 0.0)
         picked = picked * w_elem
         denom = w_elem.sum()
@@ -2545,12 +2902,21 @@ def soft_margin_loss(
 
 def smooth_l1_loss(input: _Tensor, target: _Tensor, beta: float = 1.0, reduction: str = "mean") -> _Tensor:
     """Computes Smooth L1 (Huber) loss: 0.5 * (x - y)^2 / beta if |x - y| < beta else |x - y| - 0.5 * beta."""
-    if beta <= 0:
-        raise ValueError(f"smooth_l1_loss: beta must be positive, got {beta}")
+    if beta < 0:
+        raise ValueError(f"smooth_l1_loss: beta must be non-negative, got {beta}")
+    beta_f = float(beta)
+    if beta_f > 0 and reduction in ("mean", "sum") and math.isfinite(beta_f) and isinstance(target, _Tensor)             and list(input.shape) == list(target.shape):
+        # smooth L1 is Huber / beta: the native mean is one fused pass (the select below ran eight full-size ops)
+        out = _native_huber_loss(input, target, delta=beta_f) / beta_f
+        return out * float(input.numel()) if reduction == "sum" else out
     diff = input - target
     abs_diff = diff.abs()
-    beta_f = float(beta)
-    loss = _ox_where(abs_diff < beta_f, 0.5 * (diff * diff) / beta_f, abs_diff - 0.5 * beta_f)
+    if beta == 0:  # the reference's definition: plain L1 (beta=0 used to raise)
+        return _apply_reduction(abs_diff, reduction, "smooth_l1_loss")
+    # the quadratic branch squares |diff| clamped to beta (the same value wherever it is selected): squaring an infinite
+    # difference sent inf * 0 = NaN through the unselected branch's gradient
+    near = abs_diff.clamp(0.0, beta_f)
+    loss = _ox_where(abs_diff < beta_f, 0.5 * (near * near) / beta_f, abs_diff - 0.5 * beta_f)
     return _apply_reduction(loss, reduction, "smooth_l1_loss")
 
 
@@ -2559,9 +2925,18 @@ def binary_cross_entropy(
     target: _Tensor,
     weight: Optional[_Tensor] = None,
     reduction: str = "mean",
-    eps: float = 1e-7,
+    eps: Optional[float] = None,
 ) -> _Tensor:
-    """Computes Binary Cross Entropy between input probabilities and targets with numerical clamping."""
+    """Binary cross-entropy between probabilities and targets. With `eps=None` (the default) it follows the reference:
+    each log term is clamped at -100 and the gradient is (p - y) / max(p (1 - p), 1e-12), finite and nonzero for a
+    saturated wrong prediction. A float `eps` clamps the probabilities to [eps, 1 - eps] first (the earlier default,
+    1e-7, which shifted values by about eps and gave saturated predictions no gradient at all)."""
+    if eps is None:
+        from .oxideon import _binary_cross_entropy
+        loss = _binary_cross_entropy(_as_tensor(input), _as_tensor(target))
+        if weight is not None:
+            loss = loss * weight
+        return _apply_reduction(loss, reduction, "binary_cross_entropy")
     input_clamped = input.clamp(eps, 1.0 - eps)
     comp_clamped = (1.0 - input_clamped).clamp(eps, 1.0)
     loss = -((target * input_clamped.ln()) + ((1.0 - target) * comp_clamped.ln()))
@@ -2583,6 +2958,11 @@ def poisson_nll_loss(
         loss = input.exp() - target * input
     else:
         loss = input - target * (input + eps).ln()
+    if full:  # Stirling approximation of log(target!), added only where target > 1 (as torch does)
+        big = target > 1.0
+        t = _ox_where(big, target, target * 0.0 + 2.0)  # keep log() finite on the masked-out entries
+        stirling = t * t.ln() - t + 0.5 * (t * (2.0 * math.pi)).ln()
+        loss = loss + _ox_where(big, stirling, stirling * 0.0)
     return _apply_reduction(loss, reduction, "poisson_nll_loss")
 
 
@@ -2628,6 +3008,12 @@ def ctc_loss(
         return _native_ctc_loss(log_probs, _as_tensor(targets), blank=legacy_blank, zero_infinity=legacy_zero)
     if input_lengths is None or target_lengths is None:
         raise ValueError("ctc_loss: pass both input_lengths and target_lengths")
+    if getattr(log_probs, "ndim", 3) == 2:
+        # unbatched: log_probs [T, C], targets [S], scalar lengths (a batch of one, as in the reference library)
+        one = ctc_loss(log_probs.unsqueeze(1), _as_tensor(targets).reshape([1, -1]),
+                       np.asarray(_to_np(input_lengths)).reshape(1), np.asarray(_to_np(target_lengths)).reshape(1),
+                       blank=blank, reduction=reduction, zero_infinity=zero_infinity)
+        return one.reshape([]) if reduction == "none" else one
 
     def lengths(x: Any, label: str) -> np.ndarray:
         arr = np.asarray(_to_np(x)).reshape(-1)
@@ -2650,22 +3036,29 @@ def ctc_loss(
     return (per / _wrap(np.maximum(tl, 1).astype(np.float64), like=per)).mean()
 
 
-def cosine_similarity(x1: _Tensor, x2: _Tensor, dim: int = -1, eps: float = 1e-8) -> _Tensor:
-    """Computes cosine similarity between x1 and x2 along dim."""
+def cosine_similarity(x1: _Tensor, x2: _Tensor, dim: int = 1, eps: float = 1e-8) -> _Tensor:
+    """Cosine similarity of x1 and x2 along `dim` (default 1, like the reference library and `nn.CosineSimilarity`):
+    sum(x1 * x2) / (max(||x1||, eps) * max(||x2||, eps)). The norm product used to be clamped to <= 1e9, so two
+    vectors of norm 1e5 had similarity 10."""
+    x1, x2 = _as_tensor(x1), _as_tensor(x2)
     dot = (x1 * x2).sum(dim)
-    norm1 = (x1.square().sum(dim)).sqrt()
-    norm2 = (x2.square().sum(dim)).sqrt()
-    denom = (norm1 * norm2).clamp(eps, 1e9)
-    return dot / denom
+    # vector_norm has a zero gradient at the zero vector (sqrt of the summed squares made a zero vector's gradient NaN)
+    norm1 = x1.vector_norm(2.0, [dim], False).clamp(min=float(eps))
+    norm2 = x2.vector_norm(2.0, [dim], False).clamp(min=float(eps))
+    return dot / (norm1 * norm2)
 
 
 def pairwise_distance(x1: _Tensor, x2: _Tensor, p: float = 2.0, eps: float = 1e-6, keepdim: bool = False) -> _Tensor:
     """Computes the batchwise pairwise distance between vectors v1, v2 using the p-norm."""
-    diff = _as_tensor(x1) - _as_tensor(x2)
+    # the reference library's ||x1 - x2 + eps||_p (a smoothed (sum |d|^p + eps^p)^(1/p) gave ~2x values and
+    # very different gradients for near-identical vectors, e.g. TripletMarginLoss near convergence)
+    diff = (_as_tensor(x1) - _as_tensor(x2)) + float(eps)
     p_val = float(p)
-    eps_val = float(eps)
-    dist = (diff.abs().pow(p_val).sum(dim=-1, keepdim=keepdim) + eps_val ** p_val).pow(1.0 / p_val)
-    return dist
+    if p_val == float("inf"):
+        return diff.abs().amax(dim=-1, keepdim=keepdim)
+    if p_val <= 0.0:
+        raise ValueError(f"pairwise_distance: p must be > 0 or inf, got {p}")
+    return diff.abs().pow(p_val).sum(dim=-1, keepdim=keepdim).pow(1.0 / p_val)
 
 
 def pdist(input: _Tensor, p: float = 2.0) -> _Tensor:
@@ -2684,17 +3077,19 @@ def gumbel_softmax(logits: _Tensor, tau: float = 1.0, hard: bool = False, eps: f
     """Samples from the Gumbel-Softmax distribution and optionally discretizes."""
     logits = _as_tensor(logits)
     # Gumbel noise: -log(-log(U + eps) + eps) where U ~ Uniform(0, 1)
-    u = np.random.uniform(eps, 1.0 - eps, size=list(logits.shape)).astype(np.float32)
-    g = -np.log(-np.log(u))
-    g_noise = _from_numpy(_contig(g))
+    dt = np.float64 if str(logits.dtype) == "f64" else np.float32  # float32 noise broke float64 logits
+    u = np.random.uniform(eps, 1.0 - eps, size=list(logits.shape))
+    g = (-np.log(-np.log(u))).astype(dt)
+    g_noise = _host_like(g, logits)
     y_soft = ((logits + g_noise) / float(tau)).softmax(dim)
     if not hard:
         return y_soft
     # Straight-through estimator
-    y_hard_np = np.zeros(list(y_soft.shape), dtype=np.float32)
-    idx = y_soft.argmax(dim=dim).to_numpy()
-    np.put_along_axis(y_hard_np, idx[..., None], 1.0, axis=dim)
-    y_hard = _from_numpy(_contig(y_hard_np))
+    y_hard_np = np.zeros(list(y_soft.shape), dtype=dt)
+    idx = y_soft.argmax(dim=dim).to("cpu").to_numpy()
+    # the index axis goes back at `dim` (it was appended last: dim=0 filled whole rows instead of a one-hot)
+    np.put_along_axis(y_hard_np, np.expand_dims(idx, dim), 1.0, axis=dim)
+    y_hard = _host_like(y_hard_np, y_soft)
     return (y_hard - y_soft).detach() + y_soft
 
 
@@ -3120,13 +3515,7 @@ for _f, _nd in ((adaptive_max_pool1d, 1), (adaptive_max_pool2d, 2), (adaptive_ma
 
 def lp_pool3d(input: _Tensor, norm_type: float, kernel_size, stride=None, ceil_mode: bool = False) -> _Tensor:
     """3-D power-average pooling: (sum over the window of x ** p) ** (1 / p)."""
-    if ceil_mode:
-        raise NotImplementedError("lp_pool3d: ceil_mode is not supported")
-    k = _ntuple(kernel_size, 3, "kernel_size")
-    s = k if stride is None else _ntuple(stride, 3, "stride")
-    out = avg_pool3d(_as_tensor(input).pow(float(norm_type)), k, s)
-    return (out.sign() * out.abs().relu() * float(np.prod(k))).pow(1.0 / norm_type)
-
+    return _lp_pool_nd(input, 3, norm_type, kernel_size, stride, ceil_mode, "lp_pool3d")
 
 def _reduce(loss: _Tensor, reduction: str, name: str) -> _Tensor:
     if reduction == "none":
@@ -3274,3 +3663,34 @@ __all__ += [
     "triplet_margin_with_distance_loss", "linear_cross_entropy", "relu_", "elu_", "celu_", "selu_", "leaky_relu_",
     "hardtanh_", "threshold_", "rrelu_", "upsample", "upsample_nearest", "upsample_bilinear",
 ]
+
+
+def _accept_unbatched(fn: Any, spatial: int) -> Any:
+    """Lets `fn` take unbatched (C, *spatial) input like the reference library: a batch dim of 1 is added and removed
+    again (unbatched input raised "too many indices" / "not enough values to unpack" before)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(input: Any, *args: Any, **kwargs: Any) -> Any:
+        x = _as_tensor(input)
+        if len(x.shape) != spatial + 1:
+            return fn(x, *args, **kwargs)
+        out = fn(x.unsqueeze(0), *args, **kwargs)
+        return tuple(o.squeeze(0) for o in out) if isinstance(out, tuple) else out.squeeze(0)
+    return wrapper
+
+
+for _name, _spatial in (("avg_pool1d", 1), ("avg_pool2d", 2), ("avg_pool3d", 3), ("adaptive_avg_pool1d", 1),
+                        ("adaptive_avg_pool2d", 2), ("adaptive_avg_pool3d", 3), ("unfold", 2),
+                        ("pixel_shuffle", 2), ("pixel_unshuffle", 2)):
+    globals()[_name] = _accept_unbatched(globals()[_name], _spatial)
+del _name, _spatial
+
+
+# under autocast these run in float32 (half-precision inputs are promoted), as in the reference library
+from .amp import _float32_under_autocast as _f32_region  # noqa: E402
+for _name in ("softmax", "log_softmax", "cross_entropy", "nll_loss", "mse_loss", "l1_loss", "smooth_l1_loss",
+              "huber_loss", "binary_cross_entropy", "binary_cross_entropy_with_logits", "kl_div", "layer_norm",
+              "group_norm"):
+    globals()[_name] = _f32_region(globals()[_name])
+del _name

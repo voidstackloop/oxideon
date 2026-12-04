@@ -252,6 +252,51 @@ pub fn histogramdd(
     Ok((h, edges))
 }
 
+/// The reference library's closed forms for the Chebyshev polynomials: exact values at `x = +-1`, and the
+/// trigonometric forms inside (-1, 1) above a small degree (`T_n = cos(n t)`, `U_n = sin((n + 1) t) / sin t`,
+/// `V_n = cos((n + 1/2) t) / cos(t / 2)`, `W_n = sin((n + 1/2) t) / sin(t / 2)` with `t = acos x`). They are what the
+/// reference evaluates there, and they do not walk a huge degree term by term.
+fn chebyshev_closed_form(kind: &str, x: f64, n: usize) -> Option<f64> {
+    let nf = n as f64;
+    let odd = n % 2 == 1;
+    match kind {
+        "chebyshev_t" => {
+            if x.abs() == 1.0 {
+                return Some(if x > 0.0 || !odd { 1.0 } else { -1.0 });
+            }
+            (n > 6 && x.abs() < 1.0).then(|| (nf * x.acos()).cos())
+        }
+        "chebyshev_u" => {
+            if x.abs() == 1.0 {
+                return Some(if x > 0.0 || !odd { nf + 1.0 } else { -(nf + 1.0) });
+            }
+            (n > 8 && x.abs() < 1.0).then(|| {
+                let t = x.acos();
+                if t.sin() != 0.0 { ((nf + 1.0) * t).sin() / t.sin() } else { (nf + 1.0) * ((nf + 1.0) * t).cos() }
+            })
+        }
+        "chebyshev_v" => {
+            if x.abs() == 1.0 {
+                return Some(if x > 0.0 { 1.0 } else if !odd { 2.0 * nf + 1.0 } else { -2.0 * nf - 1.0 });
+            }
+            (n > 8 && x.abs() < 1.0).then(|| {
+                let t = x.acos();
+                if (t / 2.0).sin() != 1.0 { ((nf + 0.5) * t).cos() / (t / 2.0).cos() } else if !odd { 2.0 * nf + 1.0 } else { -2.0 * nf - 1.0 }
+            })
+        }
+        "chebyshev_w" => {
+            if x.abs() == 1.0 {
+                return Some(if x > 0.0 { 2.0 * nf + 1.0 } else if !odd { 1.0 } else { -1.0 });
+            }
+            (n > 8 && x.abs() < 1.0).then(|| {
+                let t = x.acos();
+                if (t / 2.0).cos() != 1.0 { ((nf + 0.5) * t).sin() / (t / 2.0).sin() } else if x > 0.0 { 2.0 * nf + 1.0 } else if !odd { 1.0 } else { -1.0 }
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Evaluates an orthogonal polynomial of per-element degree `n` (broadcast to `x`'s shape by the caller) by its
 /// three-term recurrence: `"chebyshev_t" | "chebyshev_u" | "chebyshev_v" | "chebyshev_w" | "hermite_h" |
 /// "hermite_he" | "laguerre_l" | "legendre_p"`. Negative degrees give 0.
@@ -283,8 +328,16 @@ pub fn orthogonal_polynomial(kind: &str, x: &Tensor, n: &Tensor) -> Result<Tenso
             if n == 0 {
                 return 1.0;
             }
-            let (mut p0, mut p1) = (1.0, first(x).unwrap_or(0.0));
+            if let Some(v) = chebyshev_closed_form(kind, x, n) {
+                return v;
+            }
+            let (mut p0, mut p1): (f64, f64) = (1.0, first(x).unwrap_or(0.0));
             for k in 1..n {
+                // NaN stays NaN, and two infinite terms give inf - inf = NaN on the next step: the rest of a long
+                // recurrence (a huge degree) cannot change the result, so it ends here with the same value
+                if p1.is_nan() || (p0.is_infinite() && p1.is_infinite()) {
+                    return f64::NAN;
+                }
                 let kf = k as f64;
                 let p2 = match kind {
                     "chebyshev_t" | "chebyshev_u" | "chebyshev_v" | "chebyshev_w" => 2.0 * x * p1 - p0,

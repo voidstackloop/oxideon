@@ -10,6 +10,7 @@ from typing import Tuple, Optional, Any, List
 import numpy as np
 
 from .oxideon import Tensor as _Tensor, from_numpy as _from_numpy
+from .tensor_utils import _coerce_same_dtype
 from .nn import Module, Linear, Parameter
 
 
@@ -26,8 +27,7 @@ class AttentionMapDistillationLoss(Module):
         self, student_attn: Any, teacher_attn: Any
     ) -> _Tensor:
         """Takes student and teacher attention maps [B, H, T, T], [B, T, T], or [B, C, H, W] and computes L2 normalized gap."""
-        s_t = student_attn if isinstance(student_attn, _Tensor) else _from_numpy(np.ascontiguousarray(student_attn, dtype=np.float32))
-        t_t = teacher_attn if isinstance(teacher_attn, _Tensor) else _from_numpy(np.ascontiguousarray(teacher_attn, dtype=np.float32))
+        s_t, t_t = _coerce_same_dtype(student_attn, teacher_attn)
 
         s_pow = s_t.abs().pow(float(self.p))
         t_pow = t_t.detach().abs().pow(float(self.p))

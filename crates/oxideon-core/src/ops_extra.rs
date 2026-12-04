@@ -180,16 +180,79 @@ impl Tensor {
         self.clamp(f64::NEG_INFINITY, max)
     }
 
-    /// `|self - other| <= atol + rtol * |other|`.
+    /// `|self - other| <= atol + rtol * |other|` for finite pairs; equal values (same-signed infinities included) are
+    /// close, any other pair with an infinity is not, NaN only with `equal_nan`.
     pub fn isclose(&self, other: &Tensor, rtol: f64, atol: f64, equal_nan: bool) -> Result<Tensor> {
+        if let Some(t) = self.isclose_host(other, rtol, atol, equal_nan)? {
+            return Ok(t);
+        }
         let tol = other.abs()?.mul_scalar(rtol)?.add_scalar(atol)?;
-        let close = self.sub(other)?.abs()?.le(&tol)?;
+        // an infinite tolerance (other = +-inf) made every value close to it, inf to -inf included
+        let finite = self.isfinite()?.logical_and(&other.isfinite()?)?;
+        let close = self.sub(other)?.abs()?.le(&tol)?.logical_and(&finite)?;
         let same = self.eq_tensor(other)?; // infinities of the same sign
         let mut out = close.logical_or(&same)?;
         if equal_nan {
             out = out.logical_or(&self.isnan()?.logical_and(&other.isnan()?)?)?;
         }
         Ok(out)
+    }
+
+    /// `isclose` of two same-shape, same-dtype contiguous f32 / f64 host tensors in one parallel pass (the composite ran
+    /// nine full-size ops).
+    fn isclose_host(&self, other: &Tensor, rtol: f64, atol: f64, equal_nan: bool) -> Result<Option<Tensor>> {
+        use crate::backend::{CpuStorage, Storage};
+        if !self.device().is_cpu() || !other.device().is_cpu() || self.shape() != other.shape() || self.dtype() != other.dtype() {
+            return Ok(None);
+        }
+        fn run<T: Copy + Send + Sync + Into<f64>>(a: &[T], b: &[T], rtol: f64, atol: f64, equal_nan: bool) -> Vec<bool> {
+            let one = |x: T, y: T| -> bool {
+                let (x, y): (f64, f64) = (x.into(), y.into());
+                x == y
+                    || (x.is_finite() && y.is_finite() && (x - y).abs() <= atol + rtol * y.abs())
+                    || (equal_nan && x.is_nan() && y.is_nan())
+            };
+            let n = a.len();
+            let mut out: Vec<bool> = crate::pool::take::<bool>(n).unwrap_or_default();
+            if out.len() != n {
+                out = vec![false; n];
+            }
+            let fill = |start: usize, o: &mut [bool]| {
+                let len = o.len();
+                for ((d, &x), &y) in o.iter_mut().zip(&a[start..start + len]).zip(&b[start..start + len]) {
+                    *d = one(x, y);
+                }
+            };
+            #[cfg(feature = "rayon")]
+            if n >= 1 << 16 {
+                use rayon::prelude::*;
+                out.par_chunks_mut(1 << 14).enumerate().for_each(|(i, o)| fill(i << 14, o));
+                return out;
+            }
+            fill(0, &mut out);
+            out
+        }
+        let (ga, gb) = (self.storage().cpu_ref()?, other.storage().cpu_ref()?);
+        let out = match (&*ga, &*gb) {
+            (CpuStorage::F32(a), CpuStorage::F32(b)) => {
+                let (Some(ra), Some(rb)) = (self.layout().contiguous_range_in(a.len()), other.layout().contiguous_range_in(b.len())) else {
+                    return Ok(None);
+                };
+                run(&a[ra], &b[rb], rtol, atol, equal_nan)
+            }
+            (CpuStorage::F64(a), CpuStorage::F64(b)) => {
+                let (Some(ra), Some(rb)) = (self.layout().contiguous_range_in(a.len()), other.layout().contiguous_range_in(b.len())) else {
+                    return Ok(None);
+                };
+                run(&a[ra], &b[rb], rtol, atol, equal_nan)
+            }
+            _ => return Ok(None),
+        };
+        drop((ga, gb));
+        Ok(Some(Tensor::from_storage(
+            Storage::new_cpu(CpuStorage::Bool(out)),
+            crate::layout::Layout::contiguous(self.shape().to_vec()),
+        )))
     }
 
     /// Whether both tensors have the same shape and values.
@@ -747,6 +810,44 @@ impl Tensor {
 
     /// Coordinates of the non-zero elements, `[count, ndim]`.
     pub fn nonzero(&self) -> Result<Tensor> {
+        // real dtypes: the positions of `self != 0` (NaN counts as nonzero, as before) found by the parallel mask scan,
+        // then unravelled per row in parallel; the f64 copy and the single-threaded walk were 9x the reference
+        if !matches!(self.dtype(), DType::C64 | DType::C128) && self.device().is_cpu() {
+            let mask = if self.dtype() == DType::Bool {
+                self.contiguous()?
+            } else {
+                self.ne_tensor(&Tensor::zeros(&[], self.dtype(), &self.device())?)?
+            };
+            let pos = mask.mask_true_positions_pub(&mask)?;
+            let shape = self.shape().to_vec();
+            let nd = shape.len().max(1);
+            let strides = strides_of(&shape);
+            let mut out = crate::pool::take::<i64>(pos.len() * nd).unwrap_or_else(|| vec![0i64; pos.len() * nd]);
+            if !shape.is_empty() {
+                use rayon::prelude::*;
+                out.par_chunks_mut(nd).zip(pos.par_iter()).for_each(|(row, &p)| {
+                    for d in 0..shape.len() {
+                        row[d] = ((p as usize / strides[d]) % shape[d]) as i64;
+                    }
+                });
+            }
+            let count = pos.len();
+            out.truncate(count * shape.len());
+            return Tensor::i64_vec_on(out, &self.device())?.reshape(&[count, shape.len()]);
+        }
+        // CUDA real tensors: positions and their coordinates on the device; only the count is read back
+        if !matches!(self.dtype(), DType::C64 | DType::C128) && self.device().is_cuda() && self.ndim() > 0 {
+            let mask = if self.dtype() == DType::Bool {
+                self.detach()
+            } else {
+                self.detach().ne_tensor(&Tensor::zeros(&[], self.dtype(), &self.device())?)?
+            };
+            if let Some(pos) = Tensor::mask_positions_cuda(&mask, self.shape())?
+                && let Some(s) = pos.storage().cuda_unravel_positions(pos.layout(), self.shape())?
+            {
+                return Ok(Tensor::from_storage(s, crate::layout::Layout::contiguous(vec![pos.numel(), self.ndim()])));
+            }
+        }
         let vals = self.to_vec::<f64>()?;
         let shape = self.shape();
         let strides = strides_of(shape);

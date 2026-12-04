@@ -33,7 +33,13 @@ __device__ __forceinline__ float to_unit(u32 x) { return (float)(x >> 8) * (1.0f
 extern "C" __global__ void rand_uniform(T* y, u64 n, u64 key, double low, double high) {
     GRID_STRIDE_LOOP(i, n) {
         const Philox r = philox10(i, key);
-        y[i] = st((C)(low + (high - low) * (double)to_unit(r.x0)));
+#if DTYPE == DT_F16 || DTYPE == DT_BF16
+        // only the bits the type holds exactly (11 / 8): a 24-bit draw rounded up to `high` (1.0) once in ~4000 / ~500
+        const double u = (double)(r.x0 >> (DTYPE == DT_F16 ? 21 : 24)) * (DTYPE == DT_F16 ? 1.0 / 2048.0 : 1.0 / 256.0);
+#else
+        const double u = (double)to_unit(r.x0);
+#endif
+        y[i] = st((C)(low + (high - low) * u));
     }
 }
 

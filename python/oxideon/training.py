@@ -351,7 +351,7 @@ class Trainer:
     def load_checkpoint(self, filepath: str) -> None:
         """Loads model weights and optimizer state from a checkpoint file."""
         from .serialization import load
-        ckpt = load(filepath, weights_only=False)
+        ckpt = load(filepath)  # state dicts only: read weights-only, so an untrusted file cannot run code
         if isinstance(ckpt, dict):
             if "model_state_dict" in ckpt and ckpt["model_state_dict"] and hasattr(self.model, "load_state_dict"):
                 self.model.load_state_dict(ckpt["model_state_dict"])

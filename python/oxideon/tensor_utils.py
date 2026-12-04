@@ -50,6 +50,24 @@ def _like(a: np.ndarray, ref: Any) -> _Tensor:
     return _t(a.astype(_np(ref).dtype, copy=False)) if isinstance(ref, _Tensor) else _t(a)
 
 
+def _coerce_same_dtype(*vals: Any) -> List[_Tensor]:
+    """Tensors for every operand, in one dtype: the Tensor operands' dtype when there are any (a float64 Tensor met
+    float32-wrapped numpy data with "dtype mismatch"), else float64 when a numpy operand is float64, else float32."""
+    tensors = [v for v in vals if isinstance(v, _Tensor)]
+    if tensors:
+        f64 = any(str(t.dtype) == "f64" for t in tensors)
+    else:
+        f64 = any(np.asarray(v).dtype == np.float64 for v in vals)
+    dt = np.float64 if f64 else np.float32
+    out = []
+    for v in vals:
+        if isinstance(v, _Tensor):
+            out.append(v.to("f64") if f64 and str(v.dtype) != "f64" else v)
+        else:
+            out.append(_t(np.asarray(v, dtype=dt)))
+    return out
+
+
 def _dim(d: int, ndim: int) -> int:
     if not -max(ndim, 1) <= d < max(ndim, 1):
         raise IndexError(f"dimension {d} out of range for a tensor with {ndim} dimensions")
@@ -158,6 +176,8 @@ def combinations(x: _Tensor, r: int = 2, with_replacement: bool = False) -> _Ten
         raise ValueError("combinations expects a 1-D tensor")
     if r < 0:
         raise ValueError("r must be non-negative")
+    if r == 0:
+        return _t(np.empty((0,), dtype=_np(x).dtype))
     pick = itertools.combinations_with_replacement if with_replacement else itertools.combinations
     idx = np.array(list(pick(range(x.shape[0]), r)), dtype=np.int64).reshape(-1, r)
     if idx.shape[0] == 0 or r == 0:
@@ -211,6 +231,11 @@ def ldexp(x: _Tensor, other: Union[_Tensor, int]) -> _Tensor:
     """`x * 2 ** other`, exact for floating-point `x`. Computed in Rust; no graph."""
     from .oxideon import _ldexp
     xt, et = _bcast2(x, other)
+    e = _np(et)
+    if np.issubdtype(e.dtype, np.floating) and not np.all(np.isfinite(e) & (e == np.round(e))):
+        # a non-integer exponent: the reference library's x * 2**other (the integer kernel truncated it, 2**0.5 -> 1)
+        xv = _np(xt)
+        return _t((xv * np.exp2(e)).astype(xv.dtype if np.issubdtype(xv.dtype, np.floating) else np.float32))
     return _ldexp(xt, et.double() if et.dtype != "f64" else et)
 
 
@@ -229,7 +254,9 @@ def nextafter(x: _Tensor, other: _Tensor) -> _Tensor:
 
 
 def sgn(x: _Tensor) -> _Tensor:
-    """The sign of `x` (for real tensors the same as `sign`)."""
+    """The sign of `x` (for real tensors the same as `sign`; for complex `z / |z|`, zero at zero)."""
+    if str(x.dtype) in ("c64", "c128"):
+        return x.sgn()
     return x.sign()
 
 
@@ -280,6 +307,8 @@ def mvlgamma(x: _Tensor, p: int) -> _Tensor:
     """The multivariate log-gamma function of dimension `p`: p(p-1)/4 log(pi) + sum_{i<p} lgamma(x - i/2)."""
     if p < 1:
         raise ValueError("p has to be greater than or equal to 1")
+    if p > 1 << 16:  # one lgamma term per dimension: a huge p looped that many times
+        raise RuntimeError(f"mvlgamma: p = {p} is above the limit of {1 << 16}")
     if bool((x <= (p - 1) / 2).any().item()):
         raise ValueError(f"all elements must be greater than (p-1)/2 = {(p - 1) / 2}")
     out = x.lgamma()
@@ -300,7 +329,13 @@ def vander(x: _Tensor, N: Optional[int] = None, increasing: bool = False) -> _Te
     """The Vandermonde matrix of the 1-D tensor `x`: columns x**(N-1), ..., x**0 (reversed when `increasing`)."""
     if len(x.shape) != 1:
         raise ValueError("vander expects a 1-D tensor")
-    n = x.shape[0] if N is None else N
+    n = x.shape[0] if N is None else int(N)
+    if n < 0:
+        raise ValueError(f"vander: N must be non-negative, got {n}")
+    if n * max(int(x.shape[0]), 1) > 1 << 31:  # the result (and the list of columns) can never fit: it aborted the process
+        raise RuntimeError(f"vander: a {int(x.shape[0])} x {n} result is above the limit of {1 << 31} elements")
+    if int(x.shape[0]) == 0:
+        return _t(np.empty((0, n), dtype=_np(x).dtype))
     from .oxideon import stack
     powers = [x ** p for p in (range(n) if increasing else range(n - 1, -1, -1))]
     return stack(powers, 1) if powers else _t(np.empty((x.shape[0], 0), dtype=_np(x).dtype))
@@ -370,7 +405,7 @@ def result_type(a: Any, b: Any) -> str:
     rank = {"b": 0, "u": 1, "i": 1, "f": 2, "c": 3}
     if ta and tb:
         # int64 + float32 promotes to float32: the dtype of the higher category wins
-        out = np.promote_types(da, db) if rank[da.kind] == rank[db.kind] else (da if rank[da.kind] > rank[db.kind] else db)
+        out = np.promote_types(da, db) if (rank[da.kind] == rank[db.kind] or {da.kind, db.kind} == {"f", "c"}) else (da if rank[da.kind] > rank[db.kind] else db)
     elif ta or tb:
         (dt, ds) = (da, db) if ta else (db, da)
         out = dt if rank[dt.kind] >= rank[ds.kind] else ds
@@ -391,9 +426,22 @@ def _dims(dim: Union[None, int, Sequence[int]], ndim: int) -> List[int]:
 def logsumexp(x: _Tensor, dim: Union[int, Sequence[int], None] = None, keepdim: bool = False) -> _Tensor:
     """`log(sum(exp(x)))` over `dim` (all dimensions by default), without overflow."""
     nd = len(x.shape)
+    dims = _dims(dim, nd)
+    if any(int(x.shape[d]) == 0 for d in dims):
+        # the log of an empty sum is -inf (the max-shift raised "cannot reduce over an empty dimension")
+        shape = [1 if i in dims else int(s) for i, s in enumerate(x.shape)] if keepdim else             [int(s) for i, s in enumerate(x.shape) if i not in dims]
+        dt = _np(x).dtype if _np(x).dtype in (np.float32, np.float64) else np.float32
+        return _t(np.full(tuple(shape), -np.inf, dtype=dt))
+    if str(x.dtype) in ("f32", "f64"):
+        # native per dim (a fused row pass for the last dim); the composite below remains for other dtypes
+        from .oxideon import _logsumexp
+        out = x
+        for d in reversed(dims):
+            out = _logsumexp(out, d, True)
+        return out if keepdim else _squeeze_dims(out, dims)
     out = x
-    for d in reversed(_dims(dim, nd)):
-        m = out.max(d, keepdim=True).values.detach()
+    for d in reversed(dims):
+        m = (out.real if str(out.dtype).startswith("c") else out).max(d, keepdim=True).values.detach()
         from .oxideon import where
         m = where(m.isfinite(), m, _t(np.zeros(tuple(m.shape), dtype=_np(m).dtype)))  # an infinite max would give inf - inf
         out = ((out - m).exp().sum(d, keepdim=True)).log() + m
@@ -465,9 +513,10 @@ def aminmax(x: _Tensor, *, dim: Optional[int] = None, keepdim: bool = False) -> 
 
 def count_nonzero(x: _Tensor, dim: Union[int, Sequence[int], None] = None) -> _Tensor:
     """The number of non-zero elements (as int64), over `dim` or in total."""
-    nz = (x != 0).long()
-    if dim is None:
-        return nz.sum()
+    nz = x != 0
+    if dim is None or (not isinstance(dim, int) and len(dim) == 0):  # `dim=()` counts over every dim
+        return nz.sum()  # a bool sum is a native int64 count (the int64 copy of the mask cost 40x the count)
+    nz = nz.long()
     for d in sorted({_dim(v, len(x.shape)) for v in ([dim] if isinstance(dim, int) else dim)}, reverse=True):
         nz = nz.sum(d)
     return nz

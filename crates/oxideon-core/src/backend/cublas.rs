@@ -27,44 +27,9 @@ struct Api {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
-#[cfg(unix)]
-unsafe fn open(name: &CString) -> *mut c_void {
-    unsafe extern "C" {
-        fn dlopen(name: *const std::ffi::c_char, flags: c_int) -> *mut c_void;
-    }
-    unsafe { dlopen(name.as_ptr(), 2) }
-}
-#[cfg(unix)]
-unsafe fn sym(lib: *mut c_void, name: &CString) -> *mut c_void {
-    unsafe extern "C" {
-        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
-    }
-    unsafe { dlsym(lib, name.as_ptr()) }
-}
-#[cfg(windows)]
-unsafe fn open(name: &CString) -> *mut c_void {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LoadLibraryA(name: *const std::ffi::c_char) -> *mut c_void;
-    }
-    unsafe { LoadLibraryA(name.as_ptr()) }
-}
-#[cfg(windows)]
-unsafe fn sym(lib: *mut c_void, name: &CString) -> *mut c_void {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetProcAddress(module: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void;
-    }
-    unsafe { GetProcAddress(lib, name.as_ptr()) }
-}
-#[cfg(not(any(unix, windows)))]
-unsafe fn open(_: &CString) -> *mut c_void {
-    std::ptr::null_mut()
-}
-#[cfg(not(any(unix, windows)))]
-unsafe fn sym(_: *mut c_void, _: &CString) -> *mut c_void {
-    std::ptr::null_mut()
-}
+// the NVRTC loader's: wide-char paths on Windows (an ANSI `LoadLibraryA` could not open a DLL under a user directory with
+// characters outside the code page, such as `C:/Users/Msı/...`), dependencies resolved beside the DLL
+use super::nvrtc::dynlib::{open_beside as open, sym};
 
 fn load() -> std::result::Result<Api, String> {
     if std::env::var("OXIDEON_CUDA_CUBLAS").is_ok_and(|v| v == "0") {
@@ -78,6 +43,17 @@ fn load() -> std::result::Result<Api, String> {
     if let Ok(c) = std::env::var("CUDA_PATH") {
         for n in base {
             names.push(format!("{c}/{}/{n}", if cfg!(windows) { "bin" } else { "lib64" }));
+        }
+    }
+    // pip's `nvidia-cublas-cu12` wheel, in the same site directories NVRTC is looked up in
+    for site in super::nvrtc::site_dirs() {
+        for n in base {
+            for sub in ["bin", "lib"] {
+                let full = format!("{site}/nvidia/cublas/{sub}/{n}");
+                if std::path::Path::new(&full).exists() {
+                    names.push(full);
+                }
+            }
         }
     }
     names.extend(base.iter().map(|s| s.to_string()));
@@ -190,4 +166,16 @@ pub fn sgemm_strided_batched(device: usize, a: Mat, b: Mat, c: u64, m: usize, n:
         return Err(Error::Backend(format!("cublasSgemmStridedBatched failed with status {rc}")));
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn load_reports_why_cublas_is_missing() {
+        // never fails: cuBLAS is optional; the reason is printed for `--nocapture` runs
+        match super::load() {
+            Ok(_) => eprintln!("cuBLAS loaded"),
+            Err(e) => eprintln!("cuBLAS not loaded: {e}"),
+        }
+    }
 }

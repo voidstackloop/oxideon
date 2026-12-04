@@ -17,16 +17,38 @@ fn ew_out(n: usize) -> Vec<f32> {
     crate::pool::take_f32(n).unwrap_or_else(|| vec![0.0; n])
 }
 
+/// Element count from which a memory-bound elementwise op (add, mul, relu, abs, clamp, ...) runs across threads, and its
+/// chunk size. Waking the pool costs ~20 us here, about what one thread needs for 256K elements of such an op (relu on
+/// 32K elements took 21 us in parallel against 7.7 us for the reference); per-element libm work keeps `EW_CHUNK`.
+const CHEAP_PAR_MIN: usize = 1 << 18;
+const CHEAP_CHUNK: usize = 1 << 15;
+/// Parallel thresholds of the AVX2 transcendental kernels. Waking the pool costs ~20 us here, so `exp` (~0.6 ns per
+/// element on one core) stays on one thread up to ~96K elements (16K took 28.6 us in parallel against 8 us alone);
+/// tanh / sigmoid / gelu / silu (~1.3 ns per element) cross over near 16K, the previous threshold. With the table-driven
+/// exponential pair tanh (~0.93 ns) and sigmoid (~0.72 ns) are cheaper and cross over near 40K (16K: 26 us in parallel against
+/// 15 us alone).
+const SIMD_EXP_PAR_MIN: usize = 96 * 1024;
+const SIMD_TRANSCENDENTAL_PAR_MIN: usize = 16384;
+const SIMD_TANH_SIGMOID_PAR_MIN: usize = 40 * 1024;
+
 /// `out[i] = f(a[i])` with `f` monomorphized per call site, so each operation gets its own vectorized loop.
 #[inline]
 fn f32_map(a: &[f32], f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
+    f32_map_par(a, f, EW_CHUNK + 1, EW_CHUNK)
+}
+
+/// [`f32_map`] with its own parallel threshold and chunk size (see [`CHEAP_PAR_MIN`]).
+#[inline]
+fn f32_map_par(a: &[f32], f: impl Fn(f32) -> f32 + Sync, par_min: usize, chunk: usize) -> Vec<f32> {
     let mut out = ew_out(a.len());
     let kernel = |(o, a): (&mut [f32], &[f32])| o.iter_mut().zip(a).for_each(|(o, &x)| *o = f(x));
     #[cfg(feature = "rayon")]
-    if a.len() > EW_CHUNK {
-        out.par_chunks_mut(EW_CHUNK).zip(a.par_chunks(EW_CHUNK)).for_each(kernel);
+    if a.len() >= par_min {
+        out.par_chunks_mut(chunk).zip(a.par_chunks(chunk)).for_each(kernel);
         return out;
     }
+    #[cfg(not(feature = "rayon"))]
+    let _ = (par_min, chunk);
     kernel((&mut out, a));
     out
 }
@@ -55,15 +77,21 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             f32_map(a, |x| eval_unary_f32(x, $e))
         };
     }
+    // memory-bound one-instruction ops: parallel only for large tensors (see `CHEAP_PAR_MIN`)
+    macro_rules! cheap {
+        ($e:expr) => {
+            f32_map_par(a, |x| eval_unary_f32(x, $e), CHEAP_PAR_MIN, CHEAP_CHUNK)
+        };
+    }
     match op {
-        UnaryOp::Neg => arm!(UnaryOp::Neg),
-        UnaryOp::Abs => arm!(UnaryOp::Abs),
-        UnaryOp::Sign => arm!(UnaryOp::Sign),
+        UnaryOp::Neg => cheap!(UnaryOp::Neg),
+        UnaryOp::Abs => cheap!(UnaryOp::Abs),
+        UnaryOp::Sign => cheap!(UnaryOp::Sign),
         UnaryOp::Exp => {
             if super::simd_x86::has_avx2_fma() {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 #[cfg(feature = "rayon")]
-                if a.len() >= 16384 {
+                if a.len() >= SIMD_EXP_PAR_MIN {
                     out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
                         super::simd_x86::exp_f32_slice(s, o);
                     });
@@ -75,7 +103,7 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             arm!(UnaryOp::Exp)
         }
         UnaryOp::Ln => arm!(UnaryOp::Ln),
-        UnaryOp::Sqrt => arm!(UnaryOp::Sqrt),
+        UnaryOp::Sqrt => cheap!(UnaryOp::Sqrt),
         UnaryOp::Rsqrt => arm!(UnaryOp::Rsqrt),
         UnaryOp::Sin => arm!(UnaryOp::Sin),
         UnaryOp::Cos => arm!(UnaryOp::Cos),
@@ -83,7 +111,7 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             if super::simd_x86::has_avx2_fma() {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 #[cfg(feature = "rayon")]
-                if a.len() >= 16384 {
+                if a.len() >= SIMD_TANH_SIGMOID_PAR_MIN {
                     out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
                         super::simd_x86::tanh_f32_slice(s, o);
                     });
@@ -98,7 +126,7 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             if super::simd_x86::has_avx2_fma() {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 #[cfg(feature = "rayon")]
-                if a.len() >= 16384 {
+                if a.len() >= SIMD_TANH_SIGMOID_PAR_MIN {
                     out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
                         super::simd_x86::sigmoid_f32_slice(s, o);
                     });
@@ -113,8 +141,8 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             if super::simd_x86::has_avx2_fma() {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 #[cfg(feature = "rayon")]
-                if a.len() >= 16384 {
-                    out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
+                if a.len() >= CHEAP_PAR_MIN {
+                    out.par_chunks_mut(CHEAP_CHUNK).zip(a.par_chunks(CHEAP_CHUNK)).for_each(|(o, s)| {
                         super::simd_x86::relu_f32_slice(s, o);
                     });
                     return out;
@@ -124,14 +152,14 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             }
             arm!(UnaryOp::Relu)
         }
-        UnaryOp::LeakyRelu(s) => arm!(UnaryOp::LeakyRelu(s)),
+        UnaryOp::LeakyRelu(s) => cheap!(UnaryOp::LeakyRelu(s)),
         UnaryOp::Gelu => {
             if super::simd_x86::has_avx2_fma() {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 // the mode is read once for the whole tensor, so a concurrent `set_precision_mode` cannot mix two error levels in one result
                 let fast = crate::gemm::precision_mode() == crate::gemm::PrecisionMode::Fastest;
                 #[cfg(feature = "rayon")]
-                if a.len() >= 16384 {
+                if a.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
                     out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
                         super::simd_x86::gelu_f32_slice(s, o, fast);
                     });
@@ -146,7 +174,7 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             if super::simd_x86::has_avx2_fma() {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 #[cfg(feature = "rayon")]
-                if a.len() >= 16384 {
+                if a.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
                     out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
                         super::simd_x86::silu_f32_slice(s, o);
                     });
@@ -159,22 +187,61 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
         }
         UnaryOp::Elu(s) => arm!(UnaryOp::Elu(s)),
         UnaryOp::Softplus => arm!(UnaryOp::Softplus),
-        UnaryOp::Square => arm!(UnaryOp::Square),
-        UnaryOp::Recip => arm!(UnaryOp::Recip),
-        UnaryOp::Floor => arm!(UnaryOp::Floor),
-        UnaryOp::Ceil => arm!(UnaryOp::Ceil),
-        UnaryOp::Round => arm!(UnaryOp::Round),
+        UnaryOp::Square => cheap!(UnaryOp::Square),
+        UnaryOp::Recip => cheap!(UnaryOp::Recip),
+        UnaryOp::Floor => cheap!(UnaryOp::Floor),
+        UnaryOp::Ceil => cheap!(UnaryOp::Ceil),
+        UnaryOp::Round => cheap!(UnaryOp::Round),
         UnaryOp::Erf => arm!(UnaryOp::Erf),
+        // the common integer powers as multiplications (they vectorize; `powf` is a libm call per element)
+        UnaryOp::Powf(p) if p == 2.0 => cheap!(UnaryOp::Square),
+        UnaryOp::Powf(p) if p == -1.0 => cheap!(UnaryOp::Recip),
         UnaryOp::Powf(p) => arm!(UnaryOp::Powf(p)),
-        UnaryOp::AddScalar(v) => arm!(UnaryOp::AddScalar(v)),
-        UnaryOp::MulScalar(v) => arm!(UnaryOp::MulScalar(v)),
-        UnaryOp::Clamp(lo, hi) => arm!(UnaryOp::Clamp(lo, hi)),
-        UnaryOp::LogicalNot => arm!(UnaryOp::LogicalNot),
+        UnaryOp::AddScalar(v) => cheap!(UnaryOp::AddScalar(v)),
+        UnaryOp::MulScalar(v) => cheap!(UnaryOp::MulScalar(v)),
+        UnaryOp::Clamp(lo, hi) => cheap!(UnaryOp::Clamp(lo, hi)),
+        UnaryOp::LogicalNot => cheap!(UnaryOp::LogicalNot),
     }
 }
 
 /// Columns per task of a reduction over leading axes: 256 at most (a block's accumulators stay in L1), narrower when the matrix is
 /// so slim that 256-wide blocks would leave most cores idle (1024 columns would otherwise make only four tasks).
+/// Sum (or mean) of contiguous `[pre, red, post]` data over `red`, accumulated in `f64`, written as `[pre, post]`. Each `pre`
+/// slab is independent and runs on its own thread.
+fn reduce_middle<T: Copy + Default + Send + Sync>(
+    v: &[T],
+    pre: usize,
+    red: usize,
+    post: usize,
+    mean: bool,
+    add: fn(&mut [f64], &[T]),
+    cast: fn(f64) -> T,
+) -> Vec<T> {
+    let mut out = vec![T::default(); pre * post];
+    if pre == 0 || post == 0 {
+        return out;
+    }
+    let denom = if mean { red as f64 } else { 1.0 };
+    let body = |p: usize, dst: &mut [T]| {
+        let mut acc = vec![0.0f64; post];
+        let base = p * red * post;
+        for r in 0..red {
+            add(&mut acc, &v[base + r * post..base + (r + 1) * post]);
+        }
+        for (d, a) in dst.iter_mut().zip(acc) {
+            *d = cast(a / denom);
+        }
+    };
+    if pre * red * post >= 1 << 15 {
+        out.par_chunks_mut(post).enumerate().for_each(|(p, d)| body(p, d));
+    } else {
+        for (p, d) in out.chunks_mut(post).enumerate() {
+            body(p, d);
+        }
+    }
+    out
+}
+
 fn leading_block(outer: usize) -> usize {
     #[cfg(feature = "rayon")]
     let threads = rayon::current_num_threads();
@@ -194,6 +261,148 @@ pub(crate) fn add_f32_into_f64_par(acc: &mut [f64], row: &[f32]) {
 }
 
 /// `acc[j] += row[j]` with the `f32` row converted to `f64`: a sum over many rows accumulates without the rounding of a long `f32` run.
+
+/// Slices at least this long are converted between `f32` and the half-width floats in parallel chunks.
+const HALF_CONVERT_PAR: usize = 1 << 15;
+
+fn has_f16c() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static F16C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *F16C.get_or_init(|| std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("f16c"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// `f32` -> `f16` with round-to-nearest-even: F16C eight lanes at a time where the CPU has it (the scalar software
+/// conversion took ~4 ns per element), large slices in parallel. NaN stays NaN (F16C sets the quiet bit).
+pub(crate) fn f32_to_f16_slice(src: &[f32], dst: &mut [f16]) {
+    fn run(s: &[f32], d: &mut [f16]) {
+        #[cfg(target_arch = "x86_64")]
+        if has_f16c() {
+            // SAFETY: AVX and F16C were detected.
+            unsafe { f32_to_f16_f16c(s, d) };
+            return;
+        }
+        for (o, &x) in d.iter_mut().zip(s) {
+            *o = f16::from_f32(x);
+        }
+    }
+    if src.len() >= HALF_CONVERT_PAR {
+        dst.par_chunks_mut(HALF_CONVERT_PAR / 4).zip(src.par_chunks(HALF_CONVERT_PAR / 4)).for_each(|(d, s)| run(s, d));
+    } else {
+        run(src, dst);
+    }
+}
+
+/// `f16` -> `f32` (exact), F16C eight lanes at a time where available, large slices in parallel.
+pub(crate) fn f16_to_f32_slice(src: &[f16], dst: &mut [f32]) {
+    fn run(s: &[f16], d: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if has_f16c() {
+            // SAFETY: AVX and F16C were detected.
+            unsafe { f16_to_f32_f16c(s, d) };
+            return;
+        }
+        for (o, &x) in d.iter_mut().zip(s) {
+            *o = x.to_f32();
+        }
+    }
+    if src.len() >= HALF_CONVERT_PAR {
+        dst.par_chunks_mut(HALF_CONVERT_PAR / 4).zip(src.par_chunks(HALF_CONVERT_PAR / 4)).for_each(|(d, s)| run(s, d));
+    } else {
+        run(src, dst);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn f32_to_f16_f16c(s: &[f32], d: &mut [f16]) {
+    use std::arch::x86_64::*;
+    let n = s.len().min(d.len());
+    let (sp, dp) = (s.as_ptr(), d.as_mut_ptr() as *mut u16);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: i + 8 <= n for both slices; f16 is a transparent u16.
+        unsafe {
+            let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(sp.add(i)));
+            _mm_storeu_si128(dp.add(i) as *mut __m128i, h);
+        }
+        i += 8;
+    }
+    for k in i..n {
+        d[k] = f16::from_f32(s[k]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn f16_to_f32_f16c(s: &[f16], d: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = s.len().min(d.len());
+    let (sp, dp) = (s.as_ptr() as *const u16, d.as_mut_ptr());
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: i + 8 <= n for both slices; f16 is a transparent u16.
+        unsafe { _mm256_storeu_ps(dp.add(i), _mm256_cvtph_ps(_mm_loadu_si128(sp.add(i) as *const __m128i))) };
+        i += 8;
+    }
+    for k in i..n {
+        d[k] = s[k].to_f32();
+    }
+}
+
+/// Elementwise conversion of a slice in parallel chunks when it is large (the half-width types' branchy scalar
+/// conversions otherwise ran on one core).
+fn par_convert<A: Copy + Send + Sync, B: Copy + Send + Sync>(src: &[A], dst: &mut [B], f: impl Fn(A) -> B + Sync + Send) {
+    if src.len() >= HALF_CONVERT_PAR {
+        dst.par_chunks_mut(HALF_CONVERT_PAR / 4).zip(src.par_chunks(HALF_CONVERT_PAR / 4)).for_each(|(d, s)| {
+            for (o, &x) in d.iter_mut().zip(s) {
+                *o = f(x);
+            }
+        });
+    } else {
+        for (o, &x) in dst.iter_mut().zip(src) {
+            *o = f(x);
+        }
+    }
+}
+
+/// Contiguous conversions between `f32` and `f16` / `bf16` (the casts of mixed-precision training), or None.
+fn half_convert_fast(storage: &CpuStorage, layout: &Layout, dst: DType) -> Option<CpuStorage> {
+    match (storage, dst) {
+        (CpuStorage::F32(v), DType::F16) => {
+            let s = &v[layout.contiguous_range_in(v.len())?];
+            // a warm pooled buffer when one is free (fresh pages cost more than the conversion on Windows)
+            let mut out = crate::pool::take::<f16>(s.len()).unwrap_or_else(|| vec![f16::ZERO; s.len()]);
+            f32_to_f16_slice(s, &mut out);
+            Some(CpuStorage::F16(out))
+        }
+        (CpuStorage::F32(v), DType::BF16) => {
+            let s = &v[layout.contiguous_range_in(v.len())?];
+            let mut out = crate::pool::take::<bf16>(s.len()).unwrap_or_else(|| vec![bf16::ZERO; s.len()]);
+            par_convert(s, &mut out, bf16::from_f32);
+            Some(CpuStorage::BF16(out))
+        }
+        (CpuStorage::F16(v), DType::F32) => {
+            let s = &v[layout.contiguous_range_in(v.len())?];
+            let mut out = crate::pool::take_f32(s.len()).unwrap_or_else(|| vec![0.0f32; s.len()]);
+            f16_to_f32_slice(s, &mut out);
+            Some(CpuStorage::F32(out))
+        }
+        (CpuStorage::BF16(v), DType::F32) => {
+            let s = &v[layout.contiguous_range_in(v.len())?];
+            let mut out = crate::pool::take_f32(s.len()).unwrap_or_else(|| vec![0.0f32; s.len()]);
+            par_convert(s, &mut out, bf16::to_f32);
+            Some(CpuStorage::F32(out))
+        }
+        _ => None,
+    }
+}
+
 #[inline]
 fn add_f32_into_f64(acc: &mut [f64], row: &[f32]) {
     #[cfg(target_arch = "x86_64")]
@@ -505,10 +714,10 @@ fn f32_binary_contiguous(a: &[f32], b: &[f32], op: BinaryOp) -> Vec<f32> {
         ($simd_fn:path) => {{
             let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
             #[cfg(feature = "rayon")]
-            if a.len() >= 16384 {
-                out.par_chunks_mut(8192)
-                    .zip(a.par_chunks(8192))
-                    .zip(b.par_chunks(8192))
+            if a.len() >= CHEAP_PAR_MIN {
+                out.par_chunks_mut(CHEAP_CHUNK)
+                    .zip(a.par_chunks(CHEAP_CHUNK))
+                    .zip(b.par_chunks(CHEAP_CHUNK))
                     .for_each(|((o, sa), sb)| {
                         $simd_fn(sa, sb, o);
                     });
@@ -575,6 +784,137 @@ fn layout_extent(l: &Layout) -> Option<(isize, isize)> {
         if span < 0 { lo += span } else { hi += span }
     }
     Some((lo, hi))
+}
+
+/// A contiguous copy of a view whose second-to-last dimension is the unit-stride one (a transposed matrix or batch of
+/// them), copied in 32 x 32 tiles: reading such a view row by row touches a new cache line for every element (a 512 x 512
+/// transpose took about 200 us that way). `None` for any other layout.
+fn tiled_transpose_copy<T: Copy + Send + Sync + 'static>(v: &[T], la: &Layout) -> Option<Vec<T>> {
+    let shape = la.shape();
+    let nd = shape.len();
+    if nd < 2 {
+        return None;
+    }
+    let (rows, cols) = (shape[nd - 2], shape[nd - 1]);
+    let (sr, sc) = (la.strides()[nd - 2], la.strides()[nd - 1]);
+    if sr != 1 || sc <= 1 || rows < 16 || cols < 16 {
+        return None;
+    }
+    let total: usize = shape.iter().product();
+    let (lo, hi) = layout_extent(la)?;
+    if lo < 0 || hi as usize >= v.len() {
+        return None;
+    }
+    let lead = &shape[..nd - 2];
+    let ls = &la.strides()[..nd - 2];
+    let plane = rows * cols;
+    const TILE: usize = 32;
+    let strips = rows.div_ceil(TILE);
+    // one strip = TILE output rows of one plane, copied tile by tile (each tile stays in L1 on both sides)
+    let copy_strip = |unit: usize, out: &mut [T]| {
+        let (p, i0) = (unit / strips, (unit % strips) * TILE);
+        let (mut base, mut rem) = (la.offset() as isize, p);
+        for d in (0..lead.len()).rev() {
+            base += (rem % lead[d]) as isize * ls[d];
+            rem /= lead[d];
+        }
+        let h = out.len() / cols;
+        for j0 in (0..cols).step_by(TILE) {
+            let j1 = (j0 + TILE).min(cols);
+            for j in j0..j1 {
+                let col = (base + j as isize * sc) as usize + i0;
+                for (ii, &x) in v[col..col + h].iter().enumerate() {
+                    out[ii * cols + j] = x;
+                }
+            }
+        }
+    };
+    let mut out: Vec<T> = match crate::pool::take::<T>(total) {
+        Some(b) => b,
+        None => vec![v[lo as usize]; total],
+    };
+    if plane == 0 {
+        return Some(out);
+    }
+    // strips never straddle planes: every plane is split on its own
+    let units = |o: &mut [T], f: &(dyn Fn(usize, &mut [T]) + Sync)| {
+        #[cfg(feature = "rayon")]
+        if total >= 16384 {
+            o.par_chunks_mut(plane).enumerate().for_each(|(p, pl)| {
+                pl.par_chunks_mut(TILE * cols).enumerate().for_each(|(s, st)| f(p * strips + s, st));
+            });
+            return;
+        }
+        for (p, pl) in o.chunks_mut(plane).enumerate() {
+            for (s, st) in pl.chunks_mut(TILE * cols).enumerate() {
+                f(p * strips + s, st);
+            }
+        }
+    };
+    units(&mut out, &copy_strip);
+    Some(out)
+}
+
+/// `f` over every element of a strided layout, one tight loop per row of the last dimension (a slice for stride 1, one
+/// evaluation filled across the row for stride 0, `step_by` otherwise), rows in parallel when large. The per-element
+/// odometer walk this replaces cost about 10x a contiguous pass (an expanded gradient, a transposed view, ...).
+fn strided_map<T, U, F>(a: &[T], la: &Layout, f: F) -> Option<Vec<U>>
+where
+    T: Copy + Send + Sync,
+    U: Copy + Default + Send + Sync + 'static,
+    F: Fn(T) -> U + Sync,
+{
+    let shape = la.shape();
+    let nd = shape.len();
+    if nd == 0 {
+        return None;
+    }
+    let total: usize = shape.iter().product();
+    let cols = shape[nd - 1];
+    if total == 0 || cols == 0 {
+        return Some(Vec::new());
+    }
+    let (lo, hi) = layout_extent(la)?;
+    if lo < 0 || hi as usize >= a.len() {
+        return None;
+    }
+    let s = la.strides()[nd - 1];
+    let lead = &shape[..nd - 1];
+    let ls = &la.strides()[..nd - 1];
+    let o = la.offset() as isize;
+    let row = |r: usize, out: &mut [U]| {
+        let (mut p, mut rem) = (o, r);
+        for d in (0..lead.len()).rev() {
+            let c = (rem % lead[d]) as isize;
+            rem /= lead[d];
+            p += c * ls[d];
+        }
+        let p = p as usize;
+        match s {
+            1 => out.iter_mut().zip(&a[p..p + cols]).for_each(|(dst, &x)| *dst = f(x)),
+            0 => {
+                let y = f(a[p]);
+                out.iter_mut().for_each(|dst| *dst = y);
+            }
+            s if s > 1 => out.iter_mut().zip(a[p..].iter().step_by(s as usize)).for_each(|(dst, &x)| *dst = f(x)),
+            // a reversed row (flip): read the row's span backwards as a slice
+            -1 => out.iter_mut().zip(a[p + 1 - cols..=p].iter().rev()).for_each(|(dst, &x)| *dst = f(x)),
+            _ => {
+                for (j, dst) in out.iter_mut().enumerate() {
+                    *dst = f(a[(p as isize + j as isize * s) as usize]);
+                }
+            }
+        }
+    };
+    // every element is written below, so a pooled buffer's old contents never show
+    let mut out = crate::pool::take::<U>(total).unwrap_or_else(|| vec![U::default(); total]);
+    #[cfg(feature = "rayon")]
+    if total >= 16384 {
+        out.par_chunks_mut(cols).enumerate().for_each(|(r, chunk)| row(r, chunk));
+        return Some(out);
+    }
+    out.chunks_mut(cols).enumerate().for_each(|(r, chunk)| row(r, chunk));
+    Some(out)
 }
 
 /// Binary kernel for two arbitrary layouts of one shape (broadcast dims have stride 0, views any stride): the leading
@@ -750,6 +1090,134 @@ pub(crate) enum UnaryBwd {
     SquareFromInput,
 }
 
+/// A contiguous copy of `$storage`'s view as `Vec<$t>`, written into a pooled buffer when the view is contiguous and one of
+/// that length is free: the scatter / index-add kernels copy their destination every call (a gather's or an embedding's
+/// backward scatters into a fresh zeros tensor each step), and faulting in new pages cost more than the scatter itself.
+/// `x op s` (or `s op x` with `scalar_left`) for the arithmetic ops, vectorized per chunk and parallel for large inputs;
+/// `None` for the other ops (the general path handles them).
+fn f32_scalar_binary(x: &[f32], s: f32, op: BinaryOp, scalar_left: bool) -> Option<Vec<f32>> {
+    #[inline(always)]
+    fn apply(dst: &mut [f32], src: &[f32], s: f32, op: BinaryOp, left: bool) {
+        match (op, left) {
+            (BinaryOp::Add, _) => dst.iter_mut().zip(src).for_each(|(o, &v)| *o = v + s),
+            (BinaryOp::Mul, _) => dst.iter_mut().zip(src).for_each(|(o, &v)| *o = v * s),
+            (BinaryOp::Sub, false) => dst.iter_mut().zip(src).for_each(|(o, &v)| *o = v - s),
+            (BinaryOp::Sub, true) => dst.iter_mut().zip(src).for_each(|(o, &v)| *o = s - v),
+            (BinaryOp::Div, false) => dst.iter_mut().zip(src).for_each(|(o, &v)| *o = v / s),
+            (BinaryOp::Div, true) => dst.iter_mut().zip(src).for_each(|(o, &v)| *o = s / v),
+            _ => unreachable!("filtered by the caller"),
+        }
+    }
+    if !matches!(op, BinaryOp::Add | BinaryOp::Mul | BinaryOp::Sub | BinaryOp::Div) {
+        return None;
+    }
+    let mut out = crate::pool::take::<f32>(x.len()).unwrap_or_else(|| vec![0.0; x.len()]);
+    #[cfg(feature = "rayon")]
+    if x.len() >= CHEAP_PAR_MIN {
+        out.par_chunks_mut(CHEAP_CHUNK).zip(x.par_chunks(CHEAP_CHUNK)).for_each(|(d, c)| apply(d, c, s, op, scalar_left));
+        return Some(out);
+    }
+    apply(&mut out, x, s, op, scalar_left);
+    Some(out)
+}
+
+macro_rules! pooled_copy {
+    ($storage:expr, $variant:ident, $t:ty, $layout:expr) => {{
+        let pooled = match $storage {
+            Self::$variant(sv) => $layout.contiguous_range_in(sv.len()).and_then(|r| {
+                crate::pool::take::<$t>(r.len()).map(|mut buf| {
+                    par_copy(&mut buf, &sv[r]);
+                    buf
+                })
+            }),
+            _ => None,
+        };
+        match pooled {
+            Some(buf) => buf,
+            None => $storage.to_vec::<$t>($layout),
+        }
+    }};
+}
+
+/// `x^p` for the exponents written as multiplications (1, 2, 3, -1, -2: the forms the reference library special-cases too; a
+/// power of 3 can differ from `powf` in the last bit). `None` for every other exponent.
+#[inline(always)]
+fn small_int_pow<T: Copy + std::ops::Mul<Output = T> + std::ops::Div<Output = T> + From<u8>>(x: T, p: f64) -> Option<T> {
+    if p == 1.0 {
+        Some(x)
+    } else if p == 2.0 {
+        Some(x * x)
+    } else if p == 3.0 {
+        Some(x * x * x)
+    } else if p == -1.0 {
+        Some(T::from(1u8) / x)
+    } else if p == -2.0 {
+        Some(T::from(1u8) / (x * x))
+    } else {
+        None
+    }
+}
+
+/// `n` copies of `value`, in a buffer from the pool when one of that length is free, else freshly (and fallibly) allocated.
+fn pooled_filled<T: Clone + Send + Sync + 'static>(n: usize, value: T) -> Result<Vec<T>> {
+    match crate::pool::take::<T>(n) {
+        Some(mut v) => {
+            par_fill(&mut v, value);
+            Ok(v)
+        }
+        None => crate::layout::try_filled(n, value),
+    }
+}
+
+/// Elements per parallel task of a fill or copy; buffers below `PAR_MEM_MIN` elements are done on the calling thread.
+const PAR_MEM_CHUNK: usize = 1 << 16;
+const PAR_MEM_MIN: usize = 1 << 18;
+
+/// `dst.fill(value)`, across threads for large buffers (one thread does not saturate memory bandwidth: a 4 MB fill was
+/// most of a max-pool backward step).
+pub(crate) fn par_fill<T: Clone + Send + Sync>(dst: &mut [T], value: T) {
+    #[cfg(feature = "rayon")]
+    if dst.len() >= PAR_MEM_MIN {
+        dst.par_chunks_mut(PAR_MEM_CHUNK).for_each(|c| c.fill(value.clone()));
+        return;
+    }
+    dst.fill(value);
+}
+
+/// `dst.copy_from_slice(src)`, across threads for large buffers (public for the Python bindings' host transfers).
+#[doc(hidden)]
+pub fn par_copy<T: Copy + Send + Sync>(dst: &mut [T], src: &[T]) {
+    #[cfg(feature = "rayon")]
+    if dst.len() >= PAR_MEM_MIN {
+        dst.par_chunks_mut(PAR_MEM_CHUNK).zip(src.par_chunks(PAR_MEM_CHUNK)).for_each(|(d, s)| d.copy_from_slice(s));
+        return;
+    }
+    dst.copy_from_slice(src);
+}
+
+/// Integer neg / abs / square / sign computed natively with the reference's two's-complement wrapping (the f64
+/// round trip rounded past 2^53 and saturated: abs(i64::MIN) read i64::MAX, int32 square(MAX) read MIN instead of 1).
+macro_rules! int_unary_exact {
+    ($x:expr, $op:expr, signed) => {
+        match $op {
+            UnaryOp::Neg => Some($x.wrapping_neg()),
+            UnaryOp::Abs => Some($x.wrapping_abs()),
+            UnaryOp::Square => Some($x.wrapping_mul($x)),
+            UnaryOp::Sign => Some($x.signum()),
+            _ => None,
+        }
+    };
+    ($x:expr, $op:expr, unsigned) => {
+        match $op {
+            UnaryOp::Neg => Some($x.wrapping_neg()),
+            UnaryOp::Abs => Some($x),
+            UnaryOp::Square => Some($x.wrapping_mul($x)),
+            UnaryOp::Sign => Some(($x != 0) as _),
+            _ => None,
+        }
+    };
+}
+
 impl CpuStorage {
     pub fn dtype(&self) -> DType {
         match self {
@@ -854,6 +1322,42 @@ impl CpuStorage {
         true
     }
 
+    /// Writes the contiguous `src` element by element to the storage positions `offsets` (a view's layout), leaving the
+    /// rest of the buffer alone. Returns `false` (nothing written) for a dtype mismatch or a length/position out of range.
+    pub fn write_at_offsets(&mut self, offsets: &[usize], src: &Self) -> bool {
+        macro_rules! put {
+            ($d:expr, $s:expr) => {{
+                if $s.len() != offsets.len() || offsets.iter().any(|&o| o >= $d.len()) {
+                    return false;
+                }
+                for (&o, v) in offsets.iter().zip($s.iter()) {
+                    $d[o] = *v;
+                }
+            }};
+        }
+        match (self, src) {
+            (Self::Bool(d), Self::Bool(s)) => put!(d, s),
+            (Self::U8(d), Self::U8(s)) => put!(d, s),
+            (Self::I8(d), Self::I8(s)) => put!(d, s),
+            (Self::I16(d), Self::I16(s)) => put!(d, s),
+            (Self::U16(d), Self::U16(s)) => put!(d, s),
+            (Self::U32(d), Self::U32(s)) => put!(d, s),
+            (Self::U64(d), Self::U64(s)) => put!(d, s),
+            (Self::I32(d), Self::I32(s)) => put!(d, s),
+            (Self::I64(d), Self::I64(s)) => put!(d, s),
+            (Self::F16(d), Self::F16(s)) => put!(d, s),
+            (Self::BF16(d), Self::BF16(s)) => put!(d, s),
+            (Self::F8E4M3(d), Self::F8E4M3(s)) => put!(d, s),
+            (Self::F8E5M2(d), Self::F8E5M2(s)) => put!(d, s),
+            (Self::F32(d), Self::F32(s)) => put!(d, s),
+            (Self::F64(d), Self::F64(s)) => put!(d, s),
+            (Self::C64(d), Self::C64(s)) => put!(d, s),
+            (Self::C128(d), Self::C128(s)) => put!(d, s),
+            _ => return false,
+        }
+        true
+    }
+
     pub fn all_finite(&self, layout: &Layout) -> bool {
         match self {
             Self::F32(v) => {
@@ -924,8 +1428,49 @@ impl CpuStorage {
         }
     }
 
+    /// Takes `data` over as the storage when its element type is the storage type (no copy); converts it otherwise.
+    pub fn from_vec<T: Element>(mut data: Vec<T>) -> Result<Self> {
+        crate::limits::check_elements("cpu storage element count", &[data.len()])?;
+        if data.capacity() > data.len() {
+            data.shrink_to_fit(); // the pool counts a recycled buffer by its length
+        }
+        let mut any: Box<dyn std::any::Any> = Box::new(data);
+        macro_rules! same {
+            ($($variant:ident: $t:ty),*) => {
+                $(any = match any.downcast::<Vec<$t>>() {
+                    Ok(v) => return Ok(Self::$variant(*v)),
+                    Err(other) => other,
+                };)*
+            };
+        }
+        same!(F32: f32, F64: f64, I64: i64, I32: i32, U8: u8, I8: i8, I16: i16, Bool: bool, F16: f16, BF16: bf16);
+        match any.downcast::<Vec<T>>() {
+            Ok(v) => Self::from_slice(&v),
+            Err(_) => unreachable!("from_vec: the element type does not change"),
+        }
+    }
+
     pub fn from_slice<T: Element>(data: &[T]) -> Result<Self> {
         crate::limits::check_elements("cpu storage element count", &[data.len()])?;
+        // the element type is the storage type (every upload of host data): a parallel copy into a pooled buffer instead
+        // of an element-wise conversion through f64 on one thread into fresh pages (4 MB of f32 took 1.2 ms)
+        macro_rules! same {
+            ($($variant:ident: $t:ty),*) => {
+                $(if std::any::TypeId::of::<T>() == std::any::TypeId::of::<$t>() {
+                    // SAFETY: T and $t are the same type (TypeId equality), so the slice is reinterpreted as itself
+                    let src: &[$t] = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const $t, data.len()) };
+                    let mut out: Vec<$t> = crate::pool::take::<$t>(src.len()).unwrap_or_default();
+                    if out.len() != src.len() {
+                        out = vec![<$t>::default(); src.len()];
+                    }
+                    par_copy(&mut out, src);
+                    return Ok(Self::$variant(out));
+                })*
+            };
+        }
+        if data.len() >= 4096 {
+            same!(F32: f32, F64: f64, I64: i64, I32: i32, U8: u8, I8: i8, I16: i16, Bool: bool, F16: f16, BF16: bf16);
+        }
         Ok(match T::DTYPE {
             DType::Bool => Self::Bool(data.iter().map(|x| x.to_f64() != 0.0).collect()),
             DType::U8 => Self::U8(data.iter().map(|x| x.to_f64() as u8).collect()),
@@ -949,26 +1494,26 @@ impl CpuStorage {
 
     pub fn full(numel: usize, val: f64, dtype: DType) -> Result<Self> {
         crate::limits::check_elements("cpu storage element count", &[numel])?;
-        // fallible fill: an allocation the OS refuses becomes an error instead of aborting the host process
-        use crate::layout::try_filled;
+        // fallible fill (an allocation the OS refuses is an error, not an abort), into a recycled buffer when one of this length
+        // is pooled (warm pages: filling it skips the page faults of a fresh one)
         Ok(match dtype {
-            DType::Bool => Self::Bool(try_filled(numel, val != 0.0)?),
-            DType::U8 => Self::U8(try_filled(numel, val as u8)?),
-            DType::I8 => Self::I8(try_filled(numel, val as i8)?),
-            DType::I16 => Self::I16(try_filled(numel, val as i16)?),
-            DType::U16 => Self::U16(try_filled(numel, val as u16)?),
-            DType::U32 => Self::U32(try_filled(numel, val as u32)?),
-            DType::U64 => Self::U64(try_filled(numel, val as u64)?),
-            DType::I32 => Self::I32(try_filled(numel, val as i32)?),
-            DType::I64 => Self::I64(try_filled(numel, val as i64)?),
-            DType::F16 => Self::F16(try_filled(numel, f16::from_f32(val as f32))?),
-            DType::BF16 => Self::BF16(try_filled(numel, bf16::from_f32(val as f32))?),
-            DType::F8E4M3 => Self::F8E4M3(try_filled(numel, f8e4m3::from_f32(val as f32))?),
-            DType::F8E5M2 => Self::F8E5M2(try_filled(numel, f8e5m2::from_f32(val as f32))?),
-            DType::F32 => Self::F32(try_filled(numel, val as f32)?),
-            DType::F64 => Self::F64(try_filled(numel, val)?),
-            DType::C64 => Self::C64(try_filled(numel, [val as f32, 0.0])?),
-            DType::C128 => Self::C128(try_filled(numel, [val, 0.0])?),
+            DType::Bool => Self::Bool(pooled_filled(numel, val != 0.0)?),
+            DType::U8 => Self::U8(pooled_filled(numel, val as u8)?),
+            DType::I8 => Self::I8(pooled_filled(numel, val as i8)?),
+            DType::I16 => Self::I16(pooled_filled(numel, val as i16)?),
+            DType::U16 => Self::U16(pooled_filled(numel, val as u16)?),
+            DType::U32 => Self::U32(pooled_filled(numel, val as u32)?),
+            DType::U64 => Self::U64(pooled_filled(numel, val as u64)?),
+            DType::I32 => Self::I32(pooled_filled(numel, val as i32)?),
+            DType::I64 => Self::I64(pooled_filled(numel, val as i64)?),
+            DType::F16 => Self::F16(pooled_filled(numel, f16::from_f32(val as f32))?),
+            DType::BF16 => Self::BF16(pooled_filled(numel, bf16::from_f32(val as f32))?),
+            DType::F8E4M3 => Self::F8E4M3(pooled_filled(numel, f8e4m3::from_f32(val as f32))?),
+            DType::F8E5M2 => Self::F8E5M2(pooled_filled(numel, f8e5m2::from_f32(val as f32))?),
+            DType::F32 => Self::F32(pooled_filled(numel, val as f32)?),
+            DType::F64 => Self::F64(pooled_filled(numel, val)?),
+            DType::C64 => Self::C64(pooled_filled(numel, [val as f32, 0.0])?),
+            DType::C128 => Self::C128(pooled_filled(numel, [val, 0.0])?),
         })
     }
 
@@ -977,8 +1522,21 @@ impl CpuStorage {
         macro_rules! extract {
             ($vec:expr, $conv:expr) => {{
                 if let Some(range) = layout.contiguous_range_in($vec.len()) {
-                    $vec[range].iter().map($conv).collect()
-                } else if layout.shape().len() == 2 {
+                    let src = &$vec[range];
+                    if src.len() >= HALF_CONVERT_PAR {
+                        // large casts: a warm pooled buffer filled in parallel with the same conversion (a fresh buffer
+                        // faulted in on one thread made bool -> int64 of 1M elements 1.3 ms)
+                        let mut out: Vec<T> = crate::pool::take::<T>(src.len()).unwrap_or_default();
+                        if out.len() != src.len() {
+                            out = vec![T::default(); src.len()];
+                        }
+                        par_convert(src, &mut out, |x| ($conv)(&x));
+                        out
+                    } else {
+                        src.iter().map($conv).collect()
+                    }
+                } else if layout.shape().len() == 2 && layout.shape()[0] * layout.shape()[1] < HALF_CONVERT_PAR {
+                    // small 2-D views: a plain walk (large ones take the parallel row-wise `strided_map` below)
                     let rows = layout.shape()[0];
                     let cols = layout.shape()[1];
                     let s0 = layout.strides()[0];
@@ -1007,6 +1565,8 @@ impl CpuStorage {
                             .map(|i| ($conv)(&$vec[i]))
                             .collect()
                     }
+                } else if let Some(out) = strided_map(&$vec[..], layout, |x| ($conv)(&x)) {
+                    out
                 } else {
                     layout
                         .storage_offsets()
@@ -1039,8 +1599,40 @@ impl CpuStorage {
     pub fn to_contiguous(&self, layout: &Layout) -> Result<Self> {
         macro_rules! copy_typed {
             ($variant:ident, $v:expr) => {{
+                let n_out: usize = layout.shape().iter().product();
+                if n_out >= 4096 && layout.strides().iter().all(|&st| st == 0) && layout.offset() < $v.len() {
+                    // one broadcast value (the expanded scalar gradient of a `sum` / `mean` loss): a parallel fill of
+                    // a pooled buffer, not an index walk per element
+                    let x = $v[layout.offset()];
+                    let mut buf = crate::pool::take(n_out).unwrap_or_else(|| vec![x; n_out]);
+                    #[cfg(feature = "rayon")]
+                    if n_out >= CHEAP_PAR_MIN {
+                        buf.par_chunks_mut(CHEAP_CHUNK).for_each(|c| c.fill(x));
+                    } else {
+                        buf.fill(x);
+                    }
+                    #[cfg(not(feature = "rayon"))]
+                    buf.fill(x);
+                    return Ok(Self::$variant(buf));
+                }
                 if let Some(range) = layout.contiguous_range_in($v.len()) {
-                    Ok(Self::$variant($v[range].to_vec()))
+                    // into a pooled buffer when one of this length is free (a fresh one faults in its pages: a 4 MB clone cost
+                    // 0.56 ms that way, most of it page faults)
+                    Ok(Self::$variant(match crate::pool::take(range.len()) {
+                        Some(mut buf) => {
+                            par_copy(&mut buf, &$v[range]);
+                            buf
+                        }
+                        None => $v[range].to_vec(),
+                    }))
+                } else if let Some(out) = tiled_transpose_copy(&$v[..], layout) {
+                    Ok(Self::$variant(out))
+                } else if layout.shape().len() == 2
+                    && let Some(out) = strided_map(&$v[..], layout, |x| x)
+                {
+                    // row-wise with slice fast paths (unit, reversed, broadcast rows) and a pooled output; the
+                    // element-by-element 2-D walk below remains for layouts it declines
+                    Ok(Self::$variant(out))
                 } else if layout.shape().len() == 2 {
                     let rows = layout.shape()[0];
                     let cols = layout.shape()[1];
@@ -1088,6 +1680,8 @@ impl CpuStorage {
                             layout.storage_offsets().map(|i| $v[i]).collect(),
                         ))
                     }
+                } else if let Some(out) = strided_map(&$v[..], layout, |x| x) {
+                    Ok(Self::$variant(out))
                 } else {
                     Ok(Self::$variant(
                         layout.storage_offsets().map(|i| $v[i]).collect(),
@@ -1119,6 +1713,9 @@ impl CpuStorage {
     pub fn to_dtype(&self, layout: &Layout, dst: DType) -> Result<Self> {
         if self.dtype() == dst {
             return self.to_contiguous(layout);
+        }
+        if let Some(out) = half_convert_fast(self, layout, dst) {
+            return Ok(out);
         }
         match dst {
             DType::Bool => Ok(Self::Bool(self.to_vec::<bool>(layout))),
@@ -1259,18 +1856,31 @@ impl CpuStorage {
         }
         let mut out = crate::pool::take::<f32>(total).unwrap_or_else(|| vec![0.0; total]);
         let row_fn = |(src_row, dst_row): (&[f32], &mut [f32])| {
-            let m = src_row.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
+            // (the row is finite, so a compare-select max vectorizes)
+            let m = src_row.iter().fold(f32::NEG_INFINITY, |m, &x| if x > m { x } else { m });
             // ln(sum exp(x - m)) with the elements equal to the maximum counted separately: their terms are exactly 1, so the
             // rest (`tail`) is summed on its own in f64 and a dominant element gives ln(1 + tail) = ln_1p(tail) instead of the
-            // ln of a rounded 1.00001, which has lost most of its digits
+            // ln of a rounded 1.00001, which has lost most of its digits. The exponentials go through the SIMD kernel a block
+            // at a time (a branch per element kept the scalar loop from vectorizing).
             let (mut tail, mut at_max) = (0.0f64, 0usize);
-            for (d, &x) in dst_row.iter_mut().zip(src_row) {
-                if x < m {
-                    tail += fast_exp_f32(x - m) as f64;
-                } else {
-                    at_max += 1;
+            let mut shifted = [0.0f32; 64];
+            let mut e = [0.0f32; 64];
+            for (s_blk, d_blk) in src_row.chunks(64).zip(dst_row.chunks_mut(64)) {
+                let n = s_blk.len();
+                for ((t, d), &x) in shifted[..n].iter_mut().zip(d_blk.iter_mut()).zip(s_blk) {
+                    *t = x - m;
+                    *d = x;
                 }
-                *d = x;
+                if !super::simd_x86::exp_f32_slice(&shifted[..n], &mut e[..n]) {
+                    e[..n].iter_mut().zip(&shifted[..n]).for_each(|(e, &t)| *e = fast_exp_f32(t));
+                }
+                for (&t, &ev) in shifted[..n].iter().zip(&e[..n]) {
+                    if t < 0.0 {
+                        tail += ev as f64;
+                    } else {
+                        at_max += 1;
+                    }
+                }
             }
             let ln_sum = if at_max == 1 { tail.ln_1p() } else { (at_max as f64 + tail).ln() };
             // (x - m) is exact in f64, so the output is rounded once
@@ -1501,7 +2111,9 @@ impl CpuStorage {
         };
         let mut out = crate::pool::take::<f32>(total).unwrap_or_else(|| vec![0.0; total]);
         fn pass(out: &mut [f32], g_s: &[f32], scalar_g: Option<f32>, a_s: &[f32], f: impl Fn(f32) -> f32 + Sync) {
-            const CHUNK: usize = 8192;
+            // a few flops per element, memory-bound: one thread up to `CHEAP_PAR_MIN` like the other cheap elementwise ops (from
+            // 16K elements, as before, waking the pool cost several times the pass itself)
+            const CHUNK: usize = CHEAP_CHUNK;
             let body = |(i, dst): (usize, &mut [f32])| {
                 let a_c = &a_s[i * CHUNK..i * CHUNK + dst.len()];
                 match scalar_g {
@@ -1510,7 +2122,7 @@ impl CpuStorage {
                 }
             };
             #[cfg(feature = "rayon")]
-            if out.len() >= 16384 {
+            if out.len() >= CHEAP_PAR_MIN {
                 out.par_chunks_mut(CHUNK).enumerate().for_each(body);
                 return;
             }
@@ -1598,6 +2210,9 @@ impl CpuStorage {
                         return Ok(Self::$variant(out));
                     }
                 }
+                if let Some(out) = strided_map(&$v[..], layout, $map_fn) {
+                    return Ok(Self::$variant(out));
+                }
                 let out = layout.storage_offsets().map(|i| ($map_fn)($v[i])).collect();
                 Ok(Self::$variant(out))
             }};
@@ -1609,9 +2224,24 @@ impl CpuStorage {
                 {
                     return Ok(Self::F32(f32_unary_contiguous(&v[range], op)));
                 }
+                // a large strided view (one half of a `chunk`, a transpose): packed once in parallel into a pooled
+                // buffer, then the vectorized contiguous kernels (the per-element strided walk was 3x them for sigmoid),
+                // and the same values a contiguous input of these elements gets
+                if op != UnaryOp::LogicalNot
+                    && layout.shape().iter().product::<usize>() >= 16384
+                    && let Some(packed) = strided_map(&v[..], layout, |x: f32| x)
+                {
+                    let out = f32_unary_contiguous(&packed, op);
+                    crate::pool::give(packed);
+                    return Ok(Self::F32(out));
+                }
                 run_unary!(F32, v, |x: f32| eval_unary_f32(x, op))
             }
             Self::F64(v) => run_unary!(F64, v, |x: f64| eval_unary_f64(x, op)),
+            Self::C64(_) | Self::C128(_) if !complex_unary_supported(op) => Err(Error::UnsupportedDType {
+                op: "unary_op (no complex definition)",
+                dtype: self.dtype(),
+            }),
             Self::C64(v) => {
                 if op == UnaryOp::Abs {
                     let out = if let Some(r) = layout.contiguous_range_in(v.len()) {
@@ -1638,14 +2268,14 @@ impl CpuStorage {
             Self::BF16(v) => run_unary!(BF16, v, |x: bf16| bf16::from_f32(eval_unary_f32(x.to_f32(), op))),
             Self::F8E4M3(v) => run_unary!(F8E4M3, v, |x: f8e4m3| f8e4m3::from_f32(eval_unary_f32(x.to_f32(), op))),
             Self::F8E5M2(v) => run_unary!(F8E5M2, v, |x: f8e5m2| f8e5m2::from_f32(eval_unary_f32(x.to_f32(), op))),
-            Self::I32(v) => run_unary!(I32, v, |x: i32| eval_unary_f64(x as f64, op) as i64 as i32),
-            Self::I64(v) => run_unary!(I64, v, |x: i64| eval_unary_f64(x as f64, op) as i64),
-            Self::U8(v) => run_unary!(U8, v, |x: u8| eval_unary_f64(x as f64, op) as i64 as u8),
-            Self::I8(v) => run_unary!(I8, v, |x: i8| eval_unary_f64(x as f64, op) as i64 as i8),
-            Self::I16(v) => run_unary!(I16, v, |x: i16| eval_unary_f64(x as f64, op) as i64 as i16),
-            Self::U16(v) => run_unary!(U16, v, |x: u16| eval_unary_f64(x as f64, op) as i64 as u16),
-            Self::U32(v) => run_unary!(U32, v, |x: u32| eval_unary_f64(x as f64, op) as i64 as u32),
-            Self::U64(v) => run_unary!(U64, v, |x: u64| eval_unary_f64(x as f64, op) as i64 as u64),
+            Self::I32(v) => run_unary!(I32, v, |x: i32| int_unary_exact!(x, op, signed).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as i32)),
+            Self::I64(v) => run_unary!(I64, v, |x: i64| int_unary_exact!(x, op, signed).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64)),
+            Self::U8(v) => run_unary!(U8, v, |x: u8| int_unary_exact!(x, op, unsigned).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as u8)),
+            Self::I8(v) => run_unary!(I8, v, |x: i8| int_unary_exact!(x, op, signed).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as i8)),
+            Self::I16(v) => run_unary!(I16, v, |x: i16| int_unary_exact!(x, op, signed).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as i16)),
+            Self::U16(v) => run_unary!(U16, v, |x: u16| int_unary_exact!(x, op, unsigned).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as u16)),
+            Self::U32(v) => run_unary!(U32, v, |x: u32| int_unary_exact!(x, op, unsigned).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as u32)),
+            Self::U64(v) => run_unary!(U64, v, |x: u64| int_unary_exact!(x, op, unsigned).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as u64)),
             Self::Bool(_) => Err(Error::UnsupportedDType {
                 op: "unary_op",
                 dtype: DType::Bool,
@@ -1656,6 +2286,43 @@ impl CpuStorage {
     // -----------------------------------------------------------------------
     // Binary operations (assuming `lhs_layout` and `rhs_layout` share shape)
     // -----------------------------------------------------------------------
+    /// Whether an integer storage holds a zero inside the view `l`, read in place: a broadcast scalar is one element and a
+    /// contiguous view one parallel scan (the check used to expand the view into an i64 copy first: 1 ms of a 1.8 ms
+    /// `int64 // 7` on 512K elements). Non-integer storages answer false.
+    fn int_view_has_zero(&self, l: &Layout) -> bool {
+        if l.shape().iter().product::<usize>() == 0 {
+            return false;
+        }
+        macro_rules! chk {
+            ($v:expr) => {{
+                let v = &$v[..];
+                if l.strides().iter().all(|&s| s == 0) {
+                    return v[l.offset()] == Default::default();
+                }
+                if let Some(r) = l.contiguous_range_in(v.len()) {
+                    let src = &v[r];
+                    #[cfg(feature = "rayon")]
+                    if src.len() >= CHEAP_PAR_MIN {
+                        return src.par_chunks(CHEAP_CHUNK).any(|c| c.iter().any(|x| *x == Default::default()));
+                    }
+                    return src.iter().any(|x| *x == Default::default());
+                }
+                l.storage_offsets().any(|i| v[i] == Default::default())
+            }};
+        }
+        match self {
+            Self::I64(v) => chk!(v),
+            Self::I32(v) => chk!(v),
+            Self::I16(v) => chk!(v),
+            Self::I8(v) => chk!(v),
+            Self::U8(v) => chk!(v),
+            Self::U16(v) => chk!(v),
+            Self::U32(v) => chk!(v),
+            Self::U64(v) => chk!(v),
+            _ => false,
+        }
+    }
+
     pub fn binary_op(
         &self,
         lhs_l: &Layout,
@@ -1686,8 +2353,7 @@ impl CpuStorage {
         // semantics via wrapping_div below (the wrapped quotient is MIN).
         if matches!(op, BinaryOp::Div | BinaryOp::Fmod | BinaryOp::Remainder | BinaryOp::FloorDiv) && matches!(self, Self::I32(_) | Self::I64(_) | Self::U8(_) | Self::I8(_) | Self::I16(_) | Self::U16(_) | Self::U32(_) | Self::U64(_))
         {
-            let denoms = rhs.to_vec::<i64>(rhs_l);
-            if denoms.contains(&0) {
+            if rhs.int_view_has_zero(rhs_l) {
                 return Err(Error::Msg("integer division by zero".into()));
             }
         }
@@ -1807,6 +2473,12 @@ impl CpuStorage {
                             return Ok(Self::$variant(
                                 sb.iter().map(|&y| ($f)(a_val, y)).collect(),
                             ));
+                        }
+                        // One side contiguous, the other constant over a run of trailing dims (a per-channel scale or shift
+                        // `[1, C, 1, 1]` against `[N, C, H, W]`): one scalar per run, a straight loop over each run (the
+                        // row-wise path below looped over every 56-wide row with its own offset walk: 3x the reference)
+                        if let Some(out) = run_broadcast_binary(&$a[..], lhs_l, &$b[..], rhs_l, $f) {
+                            return Ok(Self::$variant(out));
                         }
                         // Any other pair of strided / broadcast layouts: one tight loop per row of the last dimension
                         if let Some(out) = strided_binary(&$a[..], lhs_l, &$b[..], rhs_l, $f) {
@@ -1964,6 +2636,42 @@ impl CpuStorage {
                 if let (Some(ra), Some(rb)) = (lhs_l.contiguous_range_in(a.len()), rhs_l.contiguous_range_in(b.len())) {
                     return Ok(Self::F32(f32_binary_contiguous(&a[ra], &b[rb], op)));
                 }
+                // one operand a single broadcast value (a 0-d tensor, or the expanded scalar gradient of `sum` / `mean`
+                // in every loss backward): a vectorized parallel scalar loop. The per-run path below took 70 us for
+                // 131k elements here (the reference: 7 us).
+                if rhs_l.strides().iter().all(|&st| st == 0) {
+                    if let Some(ra) = lhs_l.contiguous_range_in(a.len()) {
+                        if let Some(out) = f32_scalar_binary(&a[ra], b[rhs_l.offset()], op, false) {
+                            return Ok(Self::F32(out));
+                        }
+                    }
+                }
+                if lhs_l.strides().iter().all(|&st| st == 0) {
+                    if let Some(rb) = rhs_l.contiguous_range_in(b.len()) {
+                        if let Some(out) = f32_scalar_binary(&b[rb], a[lhs_l.offset()], op, true) {
+                            return Ok(Self::F32(out));
+                        }
+                    }
+                }
+                // a per-run scalar operand (per-channel scale / shift) before the row-wise path; the operation is a constant
+                // in each closure so every run is one vectorized loop
+                macro_rules! per_run {
+                    ($op:expr) => {
+                        run_broadcast_binary(&a[..], lhs_l, &b[..], rhs_l, |x: f32, y: f32| eval_bin_f32(x, y, $op))
+                    };
+                }
+                let run_out = match op {
+                    BinaryOp::Add => per_run!(BinaryOp::Add),
+                    BinaryOp::Sub => per_run!(BinaryOp::Sub),
+                    BinaryOp::Mul => per_run!(BinaryOp::Mul),
+                    BinaryOp::Div => per_run!(BinaryOp::Div),
+                    BinaryOp::Maximum => per_run!(BinaryOp::Maximum),
+                    BinaryOp::Minimum => per_run!(BinaryOp::Minimum),
+                    _ => per_run!(op),
+                };
+                if let Some(out) = run_out {
+                    return Ok(Self::F32(out));
+                }
                 if let Some(out) = f32_row_broadcast(a, lhs_l, b, rhs_l, op) {
                     return Ok(Self::F32(out));
                 }
@@ -1990,30 +2698,34 @@ impl CpuStorage {
             (Self::F8E5M2(a), Self::F8E5M2(b)) => run_bin!(F8E5M2, a, b, |x: f8e5m2, y: f8e5m2| {
                 f8e5m2::from_f32(eval_bin_f32(x.to_f32(), y.to_f32(), op))
             }),
-            (Self::I32(a), Self::I32(b)) => run_bin!(I32, a, b, |x: i32, y: i32| match op {
-                BinaryOp::Add => x.wrapping_add(y),
-                BinaryOp::Sub => x.wrapping_sub(y),
-                BinaryOp::Mul => x.wrapping_mul(y),
-                BinaryOp::Div => x.wrapping_div(y),
-                BinaryOp::Maximum => x.max(y),
-                BinaryOp::Minimum => x.min(y),
-                BinaryOp::Pow => int_pow_kernel(x as i64, y as i64) as i32,
-                BinaryOp::Fmod => x.wrapping_rem(y),
-                BinaryOp::Remainder => int_remainder_i64(i64::from(x), i64::from(y)) as i32,
-                BinaryOp::FloorDiv => int_floor_div_i64(i64::from(x), i64::from(y)) as i32,
-            }),
-            (Self::I64(a), Self::I64(b)) => run_bin!(I64, a, b, |x: i64, y: i64| match op {
-                BinaryOp::Add => x.wrapping_add(y),
-                BinaryOp::Sub => x.wrapping_sub(y),
-                BinaryOp::Mul => x.wrapping_mul(y),
-                BinaryOp::Div => x.wrapping_div(y),
-                BinaryOp::Maximum => x.max(y),
-                BinaryOp::Minimum => x.min(y),
-                BinaryOp::Pow => int_pow_kernel(x, y),
-                BinaryOp::Fmod => x.wrapping_rem(y),
-                BinaryOp::Remainder => int_remainder_i64(x, y),
-                BinaryOp::FloorDiv => int_floor_div_i64(x, y),
-            }),
+            // the op is matched once, outside the element loop, so each arm is a tight (vectorisable) loop; the per-element
+            // `match op` ran int64 add at 2x the reference
+            (Self::I32(a), Self::I32(b)) => match op {
+                BinaryOp::Add => run_bin!(I32, a, b, |x: i32, y: i32| x.wrapping_add(y)),
+                BinaryOp::Sub => run_bin!(I32, a, b, |x: i32, y: i32| x.wrapping_sub(y)),
+                BinaryOp::Mul => run_bin!(I32, a, b, |x: i32, y: i32| x.wrapping_mul(y)),
+                BinaryOp::Div => run_bin!(I32, a, b, |x: i32, y: i32| x.wrapping_div(y)),
+                BinaryOp::Maximum => run_bin!(I32, a, b, |x: i32, y: i32| x.max(y)),
+                BinaryOp::Minimum => run_bin!(I32, a, b, |x: i32, y: i32| x.min(y)),
+                BinaryOp::Pow => run_bin!(I32, a, b, |x: i32, y: i32| int_pow_kernel(x as i64, y as i64) as i32),
+                BinaryOp::Fmod => run_bin!(I32, a, b, |x: i32, y: i32| x.wrapping_rem(y)),
+                BinaryOp::Remainder => run_bin!(I32, a, b, |x: i32, y: i32| int_remainder_i64(i64::from(x), i64::from(y)) as i32),
+                BinaryOp::FloorDiv => run_bin!(I32, a, b, |x: i32, y: i32| int_floor_div_i64(i64::from(x), i64::from(y)) as i32),
+            },
+            // the op is matched once, outside the element loop, so each arm is a tight (vectorisable) loop; the per-element
+            // `match op` ran int64 add at 2x the reference
+            (Self::I64(a), Self::I64(b)) => match op {
+                BinaryOp::Add => run_bin!(I64, a, b, |x: i64, y: i64| x.wrapping_add(y)),
+                BinaryOp::Sub => run_bin!(I64, a, b, |x: i64, y: i64| x.wrapping_sub(y)),
+                BinaryOp::Mul => run_bin!(I64, a, b, |x: i64, y: i64| x.wrapping_mul(y)),
+                BinaryOp::Div => run_bin!(I64, a, b, |x: i64, y: i64| x.wrapping_div(y)),
+                BinaryOp::Maximum => run_bin!(I64, a, b, |x: i64, y: i64| x.max(y)),
+                BinaryOp::Minimum => run_bin!(I64, a, b, |x: i64, y: i64| x.min(y)),
+                BinaryOp::Pow => run_bin!(I64, a, b, |x: i64, y: i64| int_pow_kernel(x, y)),
+                BinaryOp::Fmod => run_bin!(I64, a, b, |x: i64, y: i64| x.wrapping_rem(y)),
+                BinaryOp::Remainder => run_bin!(I64, a, b, |x: i64, y: i64| int_remainder_i64(x, y)),
+                BinaryOp::FloorDiv => run_bin!(I64, a, b, |x: i64, y: i64| int_floor_div_i64(x, y)),
+            },
             (Self::U8(a), Self::U8(b)) => run_bin!(U8, a, b, |x: u8, y: u8| match op {
                 BinaryOp::Add => x.wrapping_add(y),
                 BinaryOp::Sub => x.wrapping_sub(y),
@@ -2033,8 +2745,10 @@ impl CpuStorage {
                 BinaryOp::Maximum => x.max(y),
                 BinaryOp::Minimum => x.min(y),
                 BinaryOp::Pow => int_pow_kernel(x as i64, y as i64) as i8,
-                BinaryOp::Fmod | BinaryOp::Remainder => x % y,
-                BinaryOp::FloorDiv => x / y,
+                // signed: fmod truncates, remainder and floor_divide floor (they truncated, so -7 % 2 read -1, not 1)
+                BinaryOp::Fmod => x.wrapping_rem(y),
+                BinaryOp::Remainder => int_remainder_i64(x as i64, y as i64) as i8,
+                BinaryOp::FloorDiv => int_floor_div_i64(x as i64, y as i64) as i8,
             }),
             (Self::I16(a), Self::I16(b)) => run_bin!(I16, a, b, |x: i16, y: i16| match op {
                 BinaryOp::Add => x.wrapping_add(y),
@@ -2044,8 +2758,10 @@ impl CpuStorage {
                 BinaryOp::Maximum => x.max(y),
                 BinaryOp::Minimum => x.min(y),
                 BinaryOp::Pow => int_pow_kernel(x as i64, y as i64) as i16,
-                BinaryOp::Fmod | BinaryOp::Remainder => x % y,
-                BinaryOp::FloorDiv => x / y,
+                // signed: fmod truncates, remainder and floor_divide floor (they truncated, so -7 % 2 read -1, not 1)
+                BinaryOp::Fmod => x.wrapping_rem(y),
+                BinaryOp::Remainder => int_remainder_i64(x as i64, y as i64) as i16,
+                BinaryOp::FloorDiv => int_floor_div_i64(x as i64, y as i64) as i16,
             }),
             (Self::U16(a), Self::U16(b)) => run_bin!(U16, a, b, |x: u16, y: u16| match op {
                 BinaryOp::Add => x.wrapping_add(y),
@@ -2398,6 +3114,26 @@ impl CpuStorage {
         }
         macro_rules! bit_typed {
             ($variant:ident, $av:expr, $bv:expr) => {{
+                // contiguous operands: a straight (parallel) zip; the offset walk below cost 2 ms for 512K bools (7x the
+                // reference)
+                if let (Some(ra), Some(rb)) = (lhs_l.contiguous_range_in($av.len()), rhs_l.contiguous_range_in($bv.len())) {
+                    let (sa, sb) = (&$av[ra], &$bv[rb]);
+                    let f = |x, y| match op {
+                        BitOp::And => x & y,
+                        BitOp::Or => x | y,
+                        BitOp::Xor => x ^ y,
+                    };
+                    let mut out = vec![Default::default(); sa.len()];
+                    #[cfg(feature = "rayon")]
+                    if sa.len() >= CHEAP_PAR_MIN {
+                        out.par_chunks_mut(CHEAP_CHUNK).zip(sa.par_chunks(CHEAP_CHUNK).zip(sb.par_chunks(CHEAP_CHUNK))).for_each(
+                            |(o, (a, b))| o.iter_mut().zip(a.iter().zip(b)).for_each(|(o, (&x, &y))| *o = f(x, y)),
+                        );
+                        return Ok(Self::$variant(out));
+                    }
+                    out.iter_mut().zip(sa.iter().zip(sb)).for_each(|(o, (&x, &y))| *o = f(x, y));
+                    return Ok(Self::$variant(out));
+                }
                 let out = lhs_l
                     .storage_offsets()
                     .zip(rhs_l.storage_offsets())
@@ -2475,7 +3211,48 @@ impl CpuStorage {
             let n: usize = layout.shape().iter().product();
             return Ok(Self::Bool(vec![matches!(op, PredOp::IsFinite); n]));
         }
-        // f16/f32 widen to f64 losslessly, preserving NaN/inf exactly.
+        // contiguous data: a typed test per element into a pooled buffer, in chunks across threads (widening every
+        // element to f64 into a fresh buffer first and collecting the flags cost 1 ms for 512K f32, 40x the reference)
+        fn flags<T: Copy + Send + Sync>(src: &[T], f: impl Fn(T) -> bool + Sync) -> Vec<bool> {
+            let n = src.len();
+            let mut out: Vec<bool> = crate::pool::take::<bool>(n).unwrap_or_default();
+            if out.len() != n {
+                out = vec![false; n];
+            }
+            let run = |start: usize, o: &mut [bool]| {
+                let len = o.len();
+                for (d, &x) in o.iter_mut().zip(&src[start..start + len]) {
+                    *d = f(x);
+                }
+            };
+            #[cfg(feature = "rayon")]
+            if n >= CHEAP_PAR_MIN {
+                out.par_chunks_mut(CHEAP_CHUNK).enumerate().for_each(|(i, o)| run(i * CHEAP_CHUNK, o));
+                return out;
+            }
+            run(0, &mut out);
+            out
+        }
+        macro_rules! typed_flags {
+            ($v:expr, $conv:expr) => {
+                if let Some(r) = layout.contiguous_range_in($v.len()) {
+                    let conv = $conv;
+                    return Ok(Self::Bool(match op {
+                        PredOp::IsNan => flags(&$v[r], |x| conv(x).is_nan()),
+                        PredOp::IsInf => flags(&$v[r], |x| conv(x).is_infinite()),
+                        PredOp::IsFinite => flags(&$v[r], |x| conv(x).is_finite()),
+                    }));
+                }
+            };
+        }
+        match self {
+            Self::F32(v) => typed_flags!(v, |x: f32| x),
+            Self::F64(v) => typed_flags!(v, |x: f64| x),
+            Self::F16(v) => typed_flags!(v, |x: f16| x.to_f32()),
+            Self::BF16(v) => typed_flags!(v, |x: bf16| x.to_f32()),
+            _ => {}
+        }
+        // strided views: f16/f32 widen to f64 losslessly, preserving NaN/inf exactly.
         let out: Vec<bool> = self
             .to_vec::<f64>(layout)
             .into_iter()
@@ -2536,6 +3313,32 @@ impl CpuStorage {
         let dim = shape[ax];
         let outer: usize = shape[..ax].iter().product();
         let inner: usize = shape[ax + 1..].iter().product();
+        // one gathered element per index from a contiguous source with in-range indices (the mask-select shape): a
+        // parallel gather straight from `idx`, without the normalized copy or the per-element slice copies
+        #[cfg(feature = "rayon")]
+        if outer == 1 && inner == 1 && idx.len() >= 1 << 15 && layout.is_contiguous() && idx.par_iter().all(|&r| r >= 0 && (r as usize) < dim) {
+            macro_rules! gather1 {
+                ($variant:ident, $t:ty) => {{
+                    let Self::$variant(v) = self else { unreachable!() };
+                    if let Some(rg) = layout.contiguous_range_in(v.len()) {
+                        let src: &[$t] = &v[rg];
+                        let mut out: Vec<$t> = crate::pool::take(idx.len()).unwrap_or_default();
+                        if out.len() != idx.len() {
+                            out = vec![Default::default(); idx.len()];
+                        }
+                        out.par_iter_mut().zip(idx.par_iter()).with_min_len(4096).for_each(|(o, &i)| *o = src[i as usize]);
+                        return Ok(Self::$variant(out));
+                    }
+                }};
+            }
+            match self {
+                Self::F32(_) => gather1!(F32, f32),
+                Self::F64(_) => gather1!(F64, f64),
+                Self::I64(_) => gather1!(I64, i64),
+                Self::I32(_) => gather1!(I32, i32),
+                _ => {}
+            }
+        }
         let norm: Vec<usize> = idx
             .iter()
             .map(|&r| Self::check_index(OP, r, dim))
@@ -2556,6 +3359,24 @@ impl CpuStorage {
                 let mut out: Vec<$t> = crate::pool::take(n).unwrap_or_default();
                 if out.len() != n {
                     out = vec![Default::default(); n];
+                }
+                if inner == 1 && norm.len() > 0 {
+                    // the last axis: output row `o` gathers `norm` from source row `o`, rows in parallel (a one-element
+                    // slice copy with a division per element was 8x the same selection on an outer axis)
+                    let per = norm.len();
+                    let row = |(o, dst): (usize, &mut [$t])| {
+                        let s = &src[o * dim..(o + 1) * dim];
+                        for (d, &i) in dst.iter_mut().zip(&norm) {
+                            *d = s[i];
+                        }
+                    };
+                    #[cfg(feature = "rayon")]
+                    if n >= 65536 {
+                        out.par_chunks_mut(per).enumerate().with_min_len((EW_CHUNK / per).max(1)).for_each(row);
+                        return Ok(Self::$variant(out));
+                    }
+                    out.chunks_mut(per).enumerate().for_each(row);
+                    return Ok(Self::$variant(out));
                 }
                 if inner > 0 {
                     // slice `k` of the output is slice `norm[k % idx]` of outer block `k / idx` of the source
@@ -2630,6 +3451,28 @@ impl CpuStorage {
         ax: usize,
         idx: &[i64],
     ) -> Result<Self> {
+        self.index_add_impl(layout, other, other_layout, ax, idx, false)
+    }
+
+    /// `index_add` into a zero tensor of `dst_layout`'s (contiguous) shape without building and copying that zero
+    /// tensor first: the gradient of `index_select` / `embedding` (a large table with a few rows touched paid a full
+    /// memset plus a full copy). `src` carries the dtype; complex dtypes are not supported here.
+    pub fn index_add_into_zeros(src: &Self, dst_layout: &Layout, src_layout: &Layout, ax: usize, idx: &[i64]) -> Result<Self> {
+        if matches!(src, Self::C64(_) | Self::C128(_)) {
+            return Err(Error::Msg("index_add_into_zeros: complex dtypes are not supported".into()));
+        }
+        src.index_add_impl(dst_layout, src, src_layout, ax, idx, true)
+    }
+
+    fn index_add_impl(
+        &self,
+        layout: &Layout,
+        other: &Self,
+        other_layout: &Layout,
+        ax: usize,
+        idx: &[i64],
+        zero_base: bool,
+    ) -> Result<Self> {
         const OP: &str = "index_add";
         if self.dtype() != other.dtype() {
             return Err(Error::DTypeMismatch {
@@ -2647,17 +3490,88 @@ impl CpuStorage {
             .collect::<Result<_>>()?;
         macro_rules! add_typed {
             ($variant:ident, $t:ty, $add:expr) => {{
-                let mut dst = self.to_vec::<$t>(layout);
-                let src = other.to_vec::<$t>(other_layout);
+                let mut dst: Vec<$t> = if zero_base {
+                    // SAFETY: every element type here is plain data whose all-zero bit pattern is its zero value
+                    let zero: $t = unsafe { std::mem::zeroed::<$t>() };
+                    let len = layout.shape().iter().product::<usize>();
+                    // a recycled (already mapped) buffer cleared in parallel: a fresh zeroed allocation took a page fault
+                    // per touched page, which cost more than the adds for a large table
+                    match crate::pool::take::<$t>(len) {
+                        Some(mut buf) => {
+                            #[cfg(feature = "rayon")]
+                            buf.par_chunks_mut(1 << 16).for_each(|c| c.fill(zero));
+                            #[cfg(not(feature = "rayon"))]
+                            buf.fill(zero);
+                            buf
+                        }
+                        None => vec![zero; len],
+                    }
+                } else {
+                    pooled_copy!(self, $variant, $t, layout)
+                };
+                // the source borrowed in place when contiguous (a copy was a fresh full-size buffer)
+                let owned: Vec<$t>;
+                let src: &[$t] = match other {
+                    Self::$variant(sv) if other_layout.contiguous_range_in(sv.len()).is_some() => {
+                        &sv[other_layout.contiguous_range_in(sv.len()).unwrap_or(0..0)]
+                    }
+                    _ => {
+                        owned = other.to_vec::<$t>(other_layout);
+                        &owned
+                    }
+                };
                 let add: fn(&mut $t, $t) = $add;
-                for o in 0..outer {
+                let k_len = norm.len();
+                // columns [j0, j1) of every slice of one outer block: disjoint for different column ranges and for
+                // different outer blocks, so repeated indices never race (one thread walked everything: 26x the reference)
+                let block = |o: usize, d: &mut [$t], j0: usize, j1: usize| {
                     for (k, &i) in norm.iter().enumerate() {
-                        let dst_start = (o * dim + i) * inner;
-                        let src_start = (o * norm.len() + k) * inner;
-                        for j in 0..inner {
-                            add(&mut dst[dst_start + j], src[src_start + j]);
+                        let src_start = (o * k_len + k) * inner;
+                        let (dr, sr) = (&mut d[i * inner + j0..i * inner + j1], &src[src_start + j0..src_start + j1]);
+                        for (a, &b) in dr.iter_mut().zip(sr) {
+                            add(a, b);
                         }
                     }
+                };
+                let work = outer * k_len * inner;
+                #[cfg(feature = "rayon")]
+                if work >= 1 << 15 && dim * inner > 0 {
+                    if outer >= 8 {
+                        dst.par_chunks_mut(dim * inner).enumerate().for_each(|(o, d)| block(o, d, 0, inner));
+                        return Ok(Self::$variant(dst));
+                    }
+                    if inner >= 64 {
+                        // few outer blocks: destination rows in parallel, each adding its own sources in ascending k (the
+                        // inverse of `norm` as CSR), the same summation order as the serial walk
+                        let mut start = vec![0usize; dim + 1];
+                        for &i in &norm {
+                            start[i + 1] += 1;
+                        }
+                        for i in 0..dim {
+                            start[i + 1] += start[i];
+                        }
+                        let mut fill = start.clone();
+                        let mut by_row = vec![0usize; k_len];
+                        for (k, &i) in norm.iter().enumerate() {
+                            by_row[fill[i]] = k;
+                            fill[i] += 1;
+                        }
+                        for o in 0..outer {
+                            let d = &mut dst[o * dim * inner..(o + 1) * dim * inner];
+                            d.par_chunks_mut(inner).enumerate().for_each(|(i, row)| {
+                                for &k in &by_row[start[i]..start[i + 1]] {
+                                    let s0 = (o * k_len + k) * inner;
+                                    for (a, &b) in row.iter_mut().zip(&src[s0..s0 + inner]) {
+                                        add(a, b);
+                                    }
+                                }
+                            });
+                        }
+                        return Ok(Self::$variant(dst));
+                    }
+                }
+                for (o, d) in dst.chunks_mut((dim * inner).max(1)).enumerate().take(outer) {
+                    block(o, d, 0, inner);
                 }
                 Ok(Self::$variant(dst))
             }};
@@ -2762,19 +3676,79 @@ impl CpuStorage {
     ) -> Result<Self> {
         const OP: &str = "gather";
         let dim = layout.shape()[ax];
-        let norm: Vec<usize> = idx
-            .iter()
-            .map(|&r| Self::check_index(OP, r, dim))
-            .collect::<Result<_>>()?;
+        // validated first, then normalized on the fly: a normalized copy of a large index is a fresh allocation whose page
+        // faults cost more than the gather. Large indices are range-checked in parallel; the serial pass below only runs to
+        // name the offending entry.
+        #[cfg(feature = "rayon")]
+        let all_ok = idx.len() >= 1 << 16 && {
+            use rayon::prelude::*;
+            let d = dim as i64;
+            idx.par_chunks(1 << 14).all(|c| c.iter().all(|&r| r >= -d && r < d))
+        };
+        #[cfg(not(feature = "rayon"))]
+        let all_ok = false;
+        if !all_ok {
+            for &r in idx {
+                Self::check_index(OP, r, dim)?;
+            }
+        }
+        let wrap = |r: i64| (if r < 0 { r + dim as i64 } else { r }) as usize;
         macro_rules! gather_typed {
-            ($variant:ident, $t:ty) => {{
-                let src = self.to_vec::<$t>(layout);
+            ($variant:ident, $t:ty, $v:expr) => {{
+                // a contiguous source is read in place (the whole tensor was copied to pick out the indexed elements:
+                // cross-entropy over [N, vocab] logits copied N x vocab values to read N)
+                let owned: Vec<$t>;
+                let src: &[$t] = match layout.contiguous_range_in($v.len()) {
+                    Some(r) => &$v[r],
+                    None => {
+                        owned = self.to_vec::<$t>(layout);
+                        &owned
+                    }
+                };
+                let shp = layout.shape();
+                // the index has the source's shape except along `ax` (max-pool indices, cross-entropy targets): element n sits
+                // at (outer, i, inner) of the source directly, no per-element coordinate walk, rows in parallel when large
+                if (0..shp.len()).all(|d| d == ax || idx_shape[d] == shp[d]) {
+                    let inner: usize = shp[ax + 1..].iter().product();
+                    let k = idx_shape[ax];
+                    let at = |n: usize| -> $t {
+                        let (o, j) = (n / (k * inner).max(1), n % inner.max(1));
+                        src[(o * dim + wrap(idx[n])) * inner + j]
+                    };
+                    if idx.is_empty() {
+                        return Ok(Self::$variant(Vec::new()));
+                    }
+                    let mut out: Vec<$t> = crate::pool::take(idx.len()).unwrap_or_else(|| vec![src[0]; idx.len()]);
+                    #[cfg(feature = "rayon")]
+                    if idx.len() >= 16384 && inner == 1 && k > 0 {
+                        // gathering along the last axis (top-k / sampling / cross-entropy rows): one source row per output
+                        // row, no per-element division
+                        use rayon::prelude::*;
+                        out.par_chunks_mut(k).zip(idx.par_chunks(k)).enumerate().with_min_len((4096 / k).max(1)).for_each(|(o, (orow, irow))| {
+                            let srow = &src[o * dim..(o + 1) * dim];
+                            for (v, &r) in orow.iter_mut().zip(irow) {
+                                *v = srow[wrap(r)];
+                            }
+                        });
+                        return Ok(Self::$variant(out));
+                    }
+                    #[cfg(feature = "rayon")]
+                    if idx.len() >= 16384 {
+                        use rayon::prelude::*;
+                        out.par_chunks_mut(4096).enumerate().for_each(|(c, o)| {
+                            o.iter_mut().enumerate().for_each(|(m, v)| *v = at(c * 4096 + m));
+                        });
+                        return Ok(Self::$variant(out));
+                    }
+                    out.iter_mut().enumerate().for_each(|(n, v)| *v = at(n));
+                    return Ok(Self::$variant(out));
+                }
                 let strides = Layout::contiguous(layout.shape().to_vec())
                     .strides()
                     .to_vec();
-                let mut out = Vec::with_capacity(norm.len());
+                let mut out = Vec::with_capacity(idx.len());
                 let mut coord = vec![0usize; layout.shape().len()];
-                for &i in &norm {
+                for i in idx.iter().map(|&r| wrap(r)) {
                     let mut off = 0isize;
                     for d in 0..layout.shape().len() {
                         let c = if d == ax { i } else { coord[d] };
@@ -2793,27 +3767,27 @@ impl CpuStorage {
             }};
         }
         match self {
-            Self::Bool(_) => gather_typed!(Bool, bool),
-            Self::U8(_) => gather_typed!(U8, u8),
-            Self::I8(_) => gather_typed!(I8, i8),
-            Self::I16(_) => gather_typed!(I16, i16),
-            Self::U16(_) => gather_typed!(U16, u16),
-            Self::U32(_) => gather_typed!(U32, u32),
-            Self::U64(_) => gather_typed!(U64, u64),
-            Self::I32(_) => gather_typed!(I32, i32),
-            Self::I64(_) => gather_typed!(I64, i64),
-            Self::F16(_) => gather_typed!(F16, f16),
-            Self::BF16(_) => gather_typed!(BF16, bf16),
-            Self::F8E4M3(_) => gather_typed!(F8E4M3, f8e4m3),
-            Self::F8E5M2(_) => gather_typed!(F8E5M2, f8e5m2),
-            Self::F32(_) => gather_typed!(F32, f32),
-            Self::F64(_) => gather_typed!(F64, f64),
+            Self::Bool(v) => gather_typed!(Bool, bool, v),
+            Self::U8(v) => gather_typed!(U8, u8, v),
+            Self::I8(v) => gather_typed!(I8, i8, v),
+            Self::I16(v) => gather_typed!(I16, i16, v),
+            Self::U16(v) => gather_typed!(U16, u16, v),
+            Self::U32(v) => gather_typed!(U32, u32, v),
+            Self::U64(v) => gather_typed!(U64, u64, v),
+            Self::I32(v) => gather_typed!(I32, i32, v),
+            Self::I64(v) => gather_typed!(I64, i64, v),
+            Self::F16(v) => gather_typed!(F16, f16, v),
+            Self::BF16(v) => gather_typed!(BF16, bf16, v),
+            Self::F8E4M3(v) => gather_typed!(F8E4M3, f8e4m3, v),
+            Self::F8E5M2(v) => gather_typed!(F8E5M2, f8e5m2, v),
+            Self::F32(v) => gather_typed!(F32, f32, v),
+            Self::F64(v) => gather_typed!(F64, f64, v),
             Self::C64(_) => {
                 let Ok(Self::C64(src)) = self.to_contiguous(layout) else { unreachable!() };
                 let strides = Layout::contiguous(layout.shape().to_vec()).strides().to_vec();
-                let mut out = Vec::with_capacity(norm.len());
+                let mut out = Vec::with_capacity(idx.len());
                 let mut coord = vec![0usize; layout.shape().len()];
-                for &i in &norm {
+                for i in idx.iter().map(|&r| wrap(r)) {
                     let mut off = 0isize;
                     for d in 0..layout.shape().len() {
                         let c = if d == ax { i } else { coord[d] };
@@ -2833,9 +3807,9 @@ impl CpuStorage {
             Self::C128(_) => {
                 let Ok(Self::C128(src)) = self.to_contiguous(layout) else { unreachable!() };
                 let strides = Layout::contiguous(layout.shape().to_vec()).strides().to_vec();
-                let mut out = Vec::with_capacity(norm.len());
+                let mut out = Vec::with_capacity(idx.len());
                 let mut coord = vec![0usize; layout.shape().len()];
-                for &i in &norm {
+                for i in idx.iter().map(|&r| wrap(r)) {
                     let mut off = 0isize;
                     for d in 0..layout.shape().len() {
                         let c = if d == ax { i } else { coord[d] };
@@ -2874,20 +3848,58 @@ impl CpuStorage {
             });
         }
         let dim = layout.shape()[ax];
-        let norm: Vec<usize> = idx
-            .iter()
-            .map(|&r| Self::check_index(OP, r, dim))
-            .collect::<Result<_>>()?;
+        // validated first, then normalized on the fly (no normalized copy of the index)
+        for &r in idx {
+            Self::check_index(OP, r, dim)?;
+        }
+        let wrap = |r: i64| (if r < 0 { r + dim as i64 } else { r }) as usize;
+        let shp = layout.shape();
+        // the index has the destination's shape except along `ax` (the backward pass of a gather: max-pool, cross-entropy):
+        // element (o, p, j) of the source lands in destination row o, so rows are independent and run in parallel, and each
+        // offset is computed directly instead of by a per-element coordinate walk
+        let row_aligned = idx_shape.len() == shp.len() && (0..shp.len()).all(|d| d == ax || idx_shape[d] == shp[d]);
         macro_rules! scatter_typed {
             ($variant:ident, $t:ty, $add:expr) => {{
-                let mut dst = self.to_vec::<$t>(layout);
-                let src = other.to_vec::<$t>(other_layout);
+                let mut dst: Vec<$t> = pooled_copy!(self, $variant, $t, layout);
+                let owned: Vec<$t>;
+                let src: &[$t] = match other {
+                    Self::$variant(sv) if other_layout.contiguous_range_in(sv.len()).is_some() => {
+                        &sv[other_layout.contiguous_range_in(sv.len()).unwrap_or(0..0)]
+                    }
+                    _ => {
+                        owned = other.to_vec::<$t>(other_layout);
+                        &owned
+                    }
+                };
+                let add: fn(&mut $t, $t) = $add;
+                if row_aligned {
+                    let inner: usize = shp[ax + 1..].iter().product();
+                    let k = idx_shape[ax];
+                    let row_out = dim * inner;
+                    if row_out > 0 && k * inner > 0 {
+                        let body = |o: usize, drow: &mut [$t]| {
+                            let base = o * k * inner;
+                            for p in 0..k {
+                                for jj in 0..inner {
+                                    let n = base + p * inner + jj;
+                                    add(&mut drow[wrap(idx[n]) * inner + jj], src[n]);
+                                }
+                            }
+                        };
+                        #[cfg(feature = "rayon")]
+                        if dst.len() >= 16384 {
+                            dst.par_chunks_mut(row_out).enumerate().for_each(|(o, d)| body(o, d));
+                            return Ok(Self::$variant(dst));
+                        }
+                        dst.chunks_mut(row_out).enumerate().for_each(|(o, d)| body(o, d));
+                    }
+                    return Ok(Self::$variant(dst));
+                }
                 let strides = Layout::contiguous(layout.shape().to_vec())
                     .strides()
                     .to_vec();
-                let add: fn(&mut $t, $t) = $add;
                 let mut coord = vec![0usize; layout.shape().len()];
-                for (&i, &v) in norm.iter().zip(src.iter()) {
+                for (i, &v) in idx.iter().map(|&r| wrap(r)).zip(src.iter()) {
                     let mut off = 0isize;
                     for d in 0..layout.shape().len() {
                         let c = if d == ax { i } else { coord[d] };
@@ -2964,7 +3976,7 @@ impl CpuStorage {
                 let Ok(Self::C64(src)) = other.to_contiguous(other_layout) else { unreachable!() };
                 let strides = Layout::contiguous(layout.shape().to_vec()).strides().to_vec();
                 let mut coord = vec![0usize; layout.shape().len()];
-                for (&i, &v) in norm.iter().zip(src.iter()) {
+                for (i, &v) in idx.iter().map(|&r| wrap(r)).zip(src.iter()) {
                     let mut off = 0isize;
                     for d in 0..layout.shape().len() {
                         let c = if d == ax { i } else { coord[d] };
@@ -2987,7 +3999,7 @@ impl CpuStorage {
                 let Ok(Self::C128(src)) = other.to_contiguous(other_layout) else { unreachable!() };
                 let strides = Layout::contiguous(layout.shape().to_vec()).strides().to_vec();
                 let mut coord = vec![0usize; layout.shape().len()];
-                for (&i, &v) in norm.iter().zip(src.iter()) {
+                for (i, &v) in idx.iter().map(|&r| wrap(r)).zip(src.iter()) {
                     let mut off = 0isize;
                     for d in 0..layout.shape().len() {
                         let c = if d == ax { i } else { coord[d] };
@@ -3039,7 +4051,7 @@ impl CpuStorage {
             .collect::<Result<_>>()?;
         macro_rules! scatter_write {
             ($variant:ident, $t:ty) => {{
-                let mut dst = self.to_vec::<$t>(layout);
+                let mut dst: Vec<$t> = pooled_copy!(self, $variant, $t, layout);
                 let src = other.to_vec::<$t>(other_layout);
                 let strides = Layout::contiguous(layout.shape().to_vec())
                     .strides()
@@ -3153,6 +4165,43 @@ impl CpuStorage {
                 expected: cond_l.shape().to_vec(),
                 got: t_l.shape().to_vec(),
             });
+        }
+        // fast path: a contiguous boolean condition with contiguous or scalar-broadcast branches (the common
+        // `where(mask, x, y)` / `where(mask, x, 0.0)`), a straight slice loop instead of per-element offset walking
+        let cond_slice: Option<&[bool]> = match cond {
+            Self::Bool(cv) => cond_l.contiguous_range_in(cv.len()).map(|r| &cv[r]),
+            _ => None,
+        };
+        macro_rules! select_fast {
+            ($variant:ident, $tv:expr, $fv:expr) => {{
+                if let Some(cs) = cond_slice {
+                    let src = |v: &[_], l: &Layout| {
+                        if let Some(r) = l.contiguous_range_in(v.len()) {
+                            Some((Some(r), None))
+                        } else if l.strides().iter().all(|&s| s == 0) && l.offset() < v.len() {
+                            Some((None, Some(l.offset())))
+                        } else {
+                            None
+                        }
+                    };
+                    if let (Some((tr, ti)), Some((fr, fi))) = (src(&$tv[..], t_l), src(&$fv[..], f_l)) {
+                        // one branch-free loop per slice / scalar combination into a pooled buffer, chunked across
+                        // threads only for large tensors (the per-element closure match and the fresh collected Vec were 8x
+                        // the reference)
+                        return Ok(Self::$variant(select_into(cs, sel_src(&$tv[..], &tr, ti), sel_src(&$fv[..], &fr, fi))));
+                    }
+                }
+            }};
+        }
+        match (t, f) {
+            (Self::F32(tv), Self::F32(fv)) => select_fast!(F32, tv, fv),
+            (Self::F64(tv), Self::F64(fv)) => select_fast!(F64, tv, fv),
+            (Self::F16(tv), Self::F16(fv)) => select_fast!(F16, tv, fv),
+            (Self::BF16(tv), Self::BF16(fv)) => select_fast!(BF16, tv, fv),
+            (Self::I64(tv), Self::I64(fv)) => select_fast!(I64, tv, fv),
+            (Self::I32(tv), Self::I32(fv)) => select_fast!(I32, tv, fv),
+            (Self::Bool(tv), Self::Bool(fv)) => select_fast!(Bool, tv, fv),
+            _ => {}
         }
         let c_vec = cond.to_vec::<bool>(cond_l);
         macro_rules! select_typed {
@@ -3361,6 +4410,34 @@ impl CpuStorage {
                             *dst = run_o(o);
                         }
                         return Ok(Self::F64(out));
+                    }
+                    _ => {}
+                }
+            }
+
+            // Fast-path 2b: one block of reduced dims between kept dims ([pre, red, post] -> [pre, post]), sums and means: the
+            // pooling over a sequence or spatial axis of a `[B, T, C]` tensor, which the generic gather below took ~40x as long for
+            let first_red = red_dims.first().copied().unwrap_or(0);
+            let last_red = red_dims.last().copied().unwrap_or(0);
+            let is_middle = !red_dims.is_empty()
+                && first_red > 0
+                && last_red + 1 < ndim
+                && red_dims.windows(2).all(|w| w[1] == w[0] + 1);
+            if is_middle && matches!(op, ReduceOp::Sum | ReduceOp::Mean) {
+                let pre: usize = shape[..first_red].iter().product();
+                let post: usize = shape[last_red + 1..].iter().product();
+                let mean = op == ReduceOp::Mean;
+                match self {
+                    Self::F32(v) => {
+                        return Ok(Self::F32(reduce_middle(&v[range.clone()], pre, inner, post, mean, add_f32_into_f64, |a| a as f32)));
+                    }
+                    Self::F64(v) => {
+                        let add = |acc: &mut [f64], row: &[f64]| {
+                            for (a, &x) in acc.iter_mut().zip(row) {
+                                *a += x;
+                            }
+                        };
+                        return Ok(Self::F64(reduce_middle(&v[range.clone()], pre, inner, post, mean, add, |a| a)));
                     }
                     _ => {}
                 }
@@ -3577,6 +4654,20 @@ impl CpuStorage {
                     _ => {}
                 }
             }
+        }
+
+        // int64 / uint64: exact wrapping integer arithmetic, rows in parallel (the f64 path below rounded past 2^53:
+        // sum([2^53, 1, 1]) read 2^53, an overflowing product read i64::MIN, argmax could pick a smaller neighbour; and it
+        // was one thread over a fresh f64 copy, 40x a float sum)
+        // reduced dims all ahead of the kept ones in contiguous data: rows of `outer` values fold column-wise
+        let leading = red_dims.iter().enumerate().all(|(i, &d)| d == i) && layout.contiguous_range_in(self.len()).is_some();
+        let exact = match self {
+            Self::I64(v) => int_reduce(v, &perm_layout, layout, leading, outer, inner, op),
+            Self::U64(v) => int_reduce(v, &perm_layout, layout, leading, outer, inner, op),
+            _ => None,
+        };
+        if let Some(s) = exact {
+            return Ok(s);
         }
 
         if matches!(self, Self::C64(_) | Self::C128(_)) {
@@ -4000,7 +5091,7 @@ pub(crate) fn eval_unary_f32(x: f32, op: UnaryOp) -> f32 {
         UnaryOp::Ceil => x.ceil(),
         UnaryOp::Round => x.round_ties_even(), // half to even, like round / numpy.round / WGSL round
         UnaryOp::Erf => libm::erf(x as f64) as f32 /* double precision, then one rounding: erff alone is ~1.3 half-ulps */,
-        UnaryOp::Powf(p) => x.powf(p as f32),
+        UnaryOp::Powf(p) => small_int_pow(x, p).unwrap_or_else(|| x.powf(p as f32)),
         UnaryOp::AddScalar(s) => x + (s as f32),
         UnaryOp::MulScalar(s) => x * (s as f32),
         UnaryOp::Clamp(lo, hi) => x.clamp(lo as f32, hi as f32),
@@ -4074,7 +5165,7 @@ pub(crate) fn eval_unary_f64(x: f64, op: UnaryOp) -> f64 {
         UnaryOp::Ceil => x.ceil(),
         UnaryOp::Round => x.round_ties_even(), // half to even, like round / numpy.round / WGSL round
         UnaryOp::Erf => libm::erf(x),
-        UnaryOp::Powf(p) => x.powf(p),
+        UnaryOp::Powf(p) => small_int_pow(x, p).unwrap_or_else(|| x.powf(p)),
         UnaryOp::AddScalar(s) => x + s,
         UnaryOp::MulScalar(s) => x * s,
         UnaryOp::Clamp(lo, hi) => x.clamp(lo, hi),
@@ -4091,8 +5182,10 @@ pub(crate) fn eval_unary_f64(x: f64, op: UnaryOp) -> f64 {
 #[cfg(feature = "rayon")]
 fn reduce_slice_f32(slice: &[f32], op: ReduceOp) -> f32 {
     // sums and means accumulate in f64 (the final rounding to f32 is then the only rounding of the result)
+    // one core sums ~16 elements per ns here and waking the pool costs ~20 us: a parallel sum only pays off from ~384K
+    // elements (65K elements took 22.9 us in parallel against 3.9 us on one thread); max / min cross over near 160K
     let sum_f64 = || -> f64 {
-        if slice.len() >= 65536 {
+        if slice.len() >= 384 * 1024 {
             slice.par_chunks(16384).map(sum_f64_of_f32).sum::<f64>()
         } else {
             sum_f64_of_f32(slice)
@@ -4102,17 +5195,17 @@ fn reduce_slice_f32(slice: &[f32], op: ReduceOp) -> f32 {
         ReduceOp::Sum => sum_f64() as f32,
         ReduceOp::Mean => (sum_f64() / slice.len() as f64) as f32,
         ReduceOp::Max => {
-            if slice.len() >= 16384 {
-                slice.par_iter().copied().reduce(|| f32::NEG_INFINITY, NanProp::nmax)
+            if slice.len() >= 160 * 1024 {
+                slice.par_chunks(16384).map(|c| lanes_fold(c, f32::NEG_INFINITY, NanProp::nmax)).reduce(|| f32::NEG_INFINITY, NanProp::nmax)
             } else {
-                slice.iter().copied().fold(f32::NEG_INFINITY, NanProp::nmax)
+                lanes_fold(slice, f32::NEG_INFINITY, NanProp::nmax)
             }
         }
         ReduceOp::Min => {
-            if slice.len() >= 16384 {
-                slice.par_iter().copied().reduce(|| f32::INFINITY, NanProp::nmin)
+            if slice.len() >= 160 * 1024 {
+                slice.par_chunks(16384).map(|c| lanes_fold(c, f32::INFINITY, NanProp::nmin)).reduce(|| f32::INFINITY, NanProp::nmin)
             } else {
-                slice.iter().copied().fold(f32::INFINITY, NanProp::nmin)
+                lanes_fold(slice, f32::INFINITY, NanProp::nmin)
             }
         }
         ReduceOp::Prod => slice.iter().product(),
@@ -4125,8 +5218,8 @@ fn reduce_slice_f32(slice: &[f32], op: ReduceOp) -> f32 {
     match op {
         ReduceOp::Sum => slice.iter().map(|&x| x as f64).sum::<f64>() as f32,
         ReduceOp::Mean => (slice.iter().map(|&x| x as f64).sum::<f64>() / slice.len() as f64) as f32,
-        ReduceOp::Max => slice.iter().copied().fold(f32::NEG_INFINITY, NanProp::nmax),
-        ReduceOp::Min => slice.iter().copied().fold(f32::INFINITY, NanProp::nmin),
+        ReduceOp::Max => lanes_fold(slice, f32::NEG_INFINITY, NanProp::nmax),
+        ReduceOp::Min => lanes_fold(slice, f32::INFINITY, NanProp::nmin),
         ReduceOp::Prod => slice.iter().product(),
         _ => unreachable!(),
     }
@@ -4261,6 +5354,292 @@ impl Default for DimMap {
 
 /// Maximum / minimum that propagate NaN (`f64::max` ignores it), matching `max` / `amax`: a slice
 /// containing NaN reduces to NaN instead of looking like a normal extremum.
+/// `f(a, b)` where one operand is contiguous and the other has stride 0 over the trailing dims `k..` (and any strides
+/// before): the trailing block of `run` elements combines with a single value of the broadcast side. `None` for other
+/// layouts or runs shorter than 8.
+fn run_broadcast_binary<T: Copy + Send + Sync, U: Copy + Default + Send + Sync + 'static>(
+    a: &[T],
+    la: &Layout,
+    b: &[T],
+    lb: &Layout,
+    f: impl Fn(T, T) -> U + Sync,
+) -> Option<Vec<U>> {
+    let shape = la.shape();
+    if shape != lb.shape() || shape.len() < 2 {
+        return None;
+    }
+    // (contiguous side, broadcast side, whether the broadcast side is the left operand)
+    let (big, big_r, small, ls, small_left) = match (la.contiguous_range_in(a.len()), lb.contiguous_range_in(b.len())) {
+        (Some(r), None) => (a, r, b, lb, false),
+        (None, Some(r)) => (b, r, a, la, true),
+        _ => return None,
+    };
+    let st = ls.strides();
+    let mut k = shape.len();
+    while k > 0 && st[k - 1] == 0 {
+        k -= 1;
+    }
+    if k == 0 || k == shape.len() {
+        return None;
+    }
+    let run: usize = shape[k..].iter().product();
+    let total: usize = shape.iter().product();
+    if run < 8 || total == 0 {
+        return None;
+    }
+    let (outer_shape, outer_st, off0) = (&shape[..k], &st[..k], ls.offset() as isize);
+    // the broadcast side must stay inside its buffer for every outer index
+    let (mut lo, mut hi) = (off0, off0);
+    for (&n, &s) in outer_shape.iter().zip(outer_st) {
+        let span = (n as isize - 1) * s;
+        if span < 0 { lo += span } else { hi += span }
+    }
+    if lo < 0 || hi as usize >= small.len() {
+        return None;
+    }
+    let src = &big[big_r];
+    let mut out: Vec<U> = crate::pool::take::<U>(total).unwrap_or_default();
+    if out.len() != total {
+        out = vec![U::default(); total];
+    }
+    let value_at = |r: usize| -> T {
+        let (mut rem, mut p) = (r, off0);
+        for d in (0..k).rev() {
+            p += (rem % outer_shape[d]) as isize * outer_st[d];
+            rem /= outer_shape[d];
+        }
+        small[p as usize]
+    };
+    let block = |r: usize, o: &mut [U]| {
+        let v = value_at(r);
+        let x = &src[r * run..(r + 1) * run];
+        if small_left {
+            for (d, &y) in o.iter_mut().zip(x) {
+                *d = f(v, y);
+            }
+        } else {
+            for (d, &y) in o.iter_mut().zip(x) {
+                *d = f(y, v);
+            }
+        }
+    };
+    #[cfg(feature = "rayon")]
+    if total >= CHEAP_PAR_MIN {
+        out.par_chunks_mut(run).enumerate().with_min_len((CHEAP_CHUNK / run).max(1)).for_each(|(r, o)| block(r, o));
+        return Some(out);
+    }
+    out.chunks_mut(run).enumerate().for_each(|(r, o)| block(r, o));
+    Some(out)
+}
+
+/// 64-bit integers reduced exactly (wrapping on overflow, like the reference).
+trait ExactInt: Copy + Default + Ord + Send + Sync + 'static {
+    const ZERO: Self;
+    const ONE: Self;
+    fn wadd(self, o: Self) -> Self;
+    fn wmul(self, o: Self) -> Self;
+    fn store(v: Vec<Self>) -> CpuStorage;
+}
+
+impl ExactInt for i64 {
+    const ZERO: Self = 0;
+    const ONE: Self = 1;
+    fn wadd(self, o: Self) -> Self {
+        self.wrapping_add(o)
+    }
+    fn wmul(self, o: Self) -> Self {
+        self.wrapping_mul(o)
+    }
+    fn store(v: Vec<Self>) -> CpuStorage {
+        CpuStorage::I64(v)
+    }
+}
+
+impl ExactInt for u64 {
+    const ZERO: Self = 0;
+    const ONE: Self = 1;
+    fn wadd(self, o: Self) -> Self {
+        self.wrapping_add(o)
+    }
+    fn wmul(self, o: Self) -> Self {
+        self.wrapping_mul(o)
+    }
+    fn store(v: Vec<Self>) -> CpuStorage {
+        CpuStorage::U64(v)
+    }
+}
+
+/// `op` over the trailing `inner` elements of each of `outer` rows of `v` read through `perm` (kept dims first, reduced
+/// dims last): sum / prod wrap, max / min / argmax / argmin compare exactly (argmax / argmin report the first extremum).
+/// `None` for a mean (the float path keeps its semantics) and for an empty extremum.
+fn int_reduce<T: ExactInt>(
+    v: &[T],
+    perm: &Layout,
+    layout: &Layout,
+    leading: bool,
+    outer: usize,
+    inner: usize,
+    op: ReduceOp,
+) -> Option<CpuStorage> {
+    let extremum = matches!(op, ReduceOp::Max | ReduceOp::Min | ReduceOp::ArgMax | ReduceOp::ArgMin);
+    if matches!(op, ReduceOp::Mean) || (extremum && inner == 0) {
+        return None;
+    }
+    if leading && outer > 1 && matches!(op, ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Max | ReduceOp::Min) {
+        // [inner, outer] row-major: fold each row into the column accumulators, columns split across threads (the
+        // transposing copy below cost 20x the fold)
+        let src = &v[layout.contiguous_range_in(v.len())?];
+        let fold = |c0: usize, acc: &mut [T]| {
+            let w = acc.len();
+            match op {
+                ReduceOp::Sum => acc.iter_mut().for_each(|a| *a = T::ZERO),
+                ReduceOp::Prod => acc.iter_mut().for_each(|a| *a = T::ONE),
+                // an extremum has inner >= 1 (checked above); a sum over zero rows has no first row to read
+                _ => acc.copy_from_slice(&src[c0..c0 + w]),
+            }
+            let start = if extremum { 1 } else { 0 };
+            for r in start..inner {
+                let row = &src[r * outer + c0..r * outer + c0 + w];
+                match op {
+                    ReduceOp::Sum => acc.iter_mut().zip(row).for_each(|(a, &x)| *a = a.wadd(x)),
+                    ReduceOp::Prod => acc.iter_mut().zip(row).for_each(|(a, &x)| *a = a.wmul(x)),
+                    ReduceOp::Max => acc.iter_mut().zip(row).for_each(|(a, &x)| *a = (*a).max(x)),
+                    _ => acc.iter_mut().zip(row).for_each(|(a, &x)| *a = (*a).min(x)),
+                }
+            }
+        };
+        let mut out = vec![T::ZERO; outer];
+        let block = leading_block(outer);
+        #[cfg(feature = "rayon")]
+        if outer * inner >= 1 << 15 {
+            out.par_chunks_mut(block).enumerate().for_each(|(b, acc)| fold(b * block, acc));
+            return Some(T::store(out));
+        }
+        out.chunks_mut(block).enumerate().for_each(|(b, acc)| fold(b * block, acc));
+        return Some(T::store(out));
+    }
+    let owned: Vec<T>;
+    let data: &[T] = match perm.contiguous_range_in(v.len()) {
+        Some(r) => &v[r],
+        None => {
+            owned = strided_map(v, perm, |x| x).unwrap_or_else(|| perm.storage_offsets().map(|i| v[i]).collect());
+            &owned
+        }
+    };
+    let row = |o: usize| &data[o * inner..(o + 1) * inner];
+    fn rows<U: Copy + Default + Send + Sync>(outer: usize, par: bool, f: impl Fn(usize) -> U + Sync) -> Vec<U> {
+        let mut out = vec![U::default(); outer];
+        #[cfg(feature = "rayon")]
+        if par {
+            out.par_iter_mut().enumerate().for_each(|(o, d)| *d = f(o));
+            return out;
+        }
+        let _ = par;
+        out.iter_mut().enumerate().for_each(|(o, d)| *d = f(o));
+        out
+    }
+    let par = outer > 1 && outer * inner >= 1 << 15;
+    Some(match op {
+        ReduceOp::Sum => T::store(rows(outer, par, |o| row(o).iter().fold(T::ZERO, |a, &x| a.wadd(x)))),
+        ReduceOp::Prod => T::store(rows(outer, par, |o| row(o).iter().fold(T::ONE, |a, &x| a.wmul(x)))),
+        ReduceOp::Max => T::store(rows(outer, par, |o| *row(o).iter().max().unwrap())),
+        ReduceOp::Min => T::store(rows(outer, par, |o| *row(o).iter().min().unwrap())),
+        ReduceOp::ArgMax | ReduceOp::ArgMin => {
+            let max = op == ReduceOp::ArgMax;
+            CpuStorage::I64(rows(outer, par, |o| {
+                let r = row(o);
+                let mut best = 0usize;
+                for (k, x) in r.iter().enumerate().skip(1) {
+                    if (max && *x > r[best]) || (!max && *x < r[best]) {
+                        best = k;
+                    }
+                }
+                best as i64
+            }))
+        }
+        _ => return None,
+    })
+}
+
+/// A `where` operand: a contiguous slice of the output's length, or one broadcast value.
+#[derive(Clone, Copy)]
+enum SelSrc<'a, T> {
+    Slice(&'a [T]),
+    Scalar(T),
+}
+
+/// The operand for a contiguous range (`r`) or a broadcast element at offset `o`.
+fn sel_src<'a, T: Copy>(v: &'a [T], r: &Option<std::ops::Range<usize>>, o: Option<usize>) -> SelSrc<'a, T> {
+    match (r, o) {
+        (Some(r), _) => SelSrc::Slice(&v[r.clone()]),
+        (None, Some(o)) => SelSrc::Scalar(v[o]),
+        _ => unreachable!("a where operand is either contiguous or a broadcast scalar"),
+    }
+}
+
+/// `out[i] = if cond[i] { a[i] } else { b[i] }` for slice / scalar operands, a straight loop per combination so it
+/// vectorizes, into a pooled buffer, in 32K chunks across threads above `CHEAP_PAR_MIN` elements.
+fn select_into<T: Copy + Default + Send + Sync + 'static>(cond: &[bool], a: SelSrc<'_, T>, b: SelSrc<'_, T>) -> Vec<T> {
+    let n = cond.len();
+    let mut out: Vec<T> = crate::pool::take::<T>(n).unwrap_or_default();
+    if out.len() != n {
+        out = vec![T::default(); n];
+    }
+    let run = |start: usize, o: &mut [T]| {
+        let c = &cond[start..start + o.len()];
+        let len = o.len();
+        match (a, b) {
+            (SelSrc::Slice(x), SelSrc::Slice(y)) => {
+                let (x, y) = (&x[start..start + len], &y[start..start + len]);
+                for j in 0..len {
+                    o[j] = if c[j] { x[j] } else { y[j] };
+                }
+            }
+            (SelSrc::Slice(x), SelSrc::Scalar(y)) => {
+                let x = &x[start..start + len];
+                for j in 0..len {
+                    o[j] = if c[j] { x[j] } else { y };
+                }
+            }
+            (SelSrc::Scalar(x), SelSrc::Slice(y)) => {
+                let y = &y[start..start + len];
+                for j in 0..len {
+                    o[j] = if c[j] { x } else { y[j] };
+                }
+            }
+            (SelSrc::Scalar(x), SelSrc::Scalar(y)) => {
+                for j in 0..len {
+                    o[j] = if c[j] { x } else { y };
+                }
+            }
+        }
+    };
+    #[cfg(feature = "rayon")]
+    if n >= CHEAP_PAR_MIN {
+        out.par_chunks_mut(CHEAP_CHUNK).enumerate().for_each(|(i, o)| run(i * CHEAP_CHUNK, o));
+        return out;
+    }
+    run(0, &mut out);
+    out
+}
+
+/// NaN-propagating max / min of a slice over 16 independent lanes, so the comparisons vectorize (a sequential fold is
+/// one long dependency chain the compiler may not reorder). A NaN is sticky in its lane and wins the final combine.
+fn lanes_fold<T: NanProp + Copy>(s: &[T], init: T, f: fn(T, T) -> T) -> T {
+    let mut acc = [init; 16];
+    let mut chunks = s.chunks_exact(16);
+    for c in &mut chunks {
+        for j in 0..16 {
+            acc[j] = f(acc[j], c[j]);
+        }
+    }
+    let mut r = chunks.remainder().iter().copied().fold(init, f);
+    for a in acc {
+        r = f(r, a);
+    }
+    r
+}
+
 trait NanProp: Copy {
     fn nmax(self, other: Self) -> Self;
     fn nmin(self, other: Self) -> Self;
@@ -4271,12 +5650,15 @@ macro_rules! impl_nan_prop {
         impl NanProp for $t {
             #[inline]
             fn nmax(self, other: Self) -> Self {
-                // exactly one of the comparisons holds unless a NaN is involved, which then falls through to `+`
-                if self >= other { self } else if other > self { other } else { self + other }
+                // two selects (they vectorize): the larger, ties keep `self`; a NaN on either side wins (`other > NaN`
+                // is false, so a NaN `self` stays). Same results as the old `>=` / `>` / `self + other` chain.
+                let m = if other > self { other } else { self };
+                if other.is_nan() { other } else { m }
             }
             #[inline]
             fn nmin(self, other: Self) -> Self {
-                if self <= other { self } else if other < self { other } else { self + other }
+                let m = if other < self { other } else { self };
+                if other.is_nan() { other } else { m }
             }
         }
     };
@@ -4362,8 +5744,59 @@ fn eval_unary_c128(x: [f64; 2], op: UnaryOp) -> [f64; 2] {
         }
         UnaryOp::AddScalar(s) => [re + s, im],
         UnaryOp::MulScalar(s) => [re * s, im * s],
-        _ => [re, im],
+        UnaryOp::Sigmoid => {
+            // 1 / (1 + exp(-z))
+            let e = (-re).exp();
+            let (dr, di) = (1.0 + e * (-im).cos(), e * (-im).sin());
+            let d = dr * dr + di * di;
+            [dr / d, -di / d]
+        }
+        UnaryOp::Silu => {
+            let [sr, si] = eval_unary_c128(x, UnaryOp::Sigmoid);
+            [re * sr - im * si, re * si + im * sr]
+        }
+        UnaryOp::Sign => {
+            // sgn: z / |z|, and 0 at 0
+            let r = re.hypot(im);
+            if r == 0.0 { [0.0, 0.0] } else { [re / r, im / r] }
+        }
+        UnaryOp::Rsqrt => eval_unary_c128(eval_unary_c128(x, UnaryOp::Sqrt), UnaryOp::Recip),
+        UnaryOp::Powf(p) => {
+            if re == 0.0 && im == 0.0 {
+                return if p == 0.0 { [1.0, 0.0] } else { [0.0, 0.0] };
+            }
+            let (lr, li) = (re.hypot(im).ln(), im.atan2(re));
+            let e = (p * lr).exp();
+            [e * (p * li).cos(), e * (p * li).sin()]
+        }
+        // every other op is refused before evaluation (complex_unary_supported); it used to return z unchanged
+        _ => [f64::NAN, f64::NAN],
     }
+}
+
+/// Unary ops with a complex definition; the others (relu, floor, clamp, erf, ...) raise on complex input, as in the
+/// reference library, instead of returning the input unchanged.
+fn complex_unary_supported(op: UnaryOp) -> bool {
+    matches!(
+        op,
+        UnaryOp::Neg
+            | UnaryOp::Abs
+            | UnaryOp::Sign
+            | UnaryOp::Exp
+            | UnaryOp::Ln
+            | UnaryOp::Sqrt
+            | UnaryOp::Rsqrt
+            | UnaryOp::Sin
+            | UnaryOp::Cos
+            | UnaryOp::Tanh
+            | UnaryOp::Sigmoid
+            | UnaryOp::Silu
+            | UnaryOp::Square
+            | UnaryOp::Recip
+            | UnaryOp::Powf(_)
+            | UnaryOp::AddScalar(_)
+            | UnaryOp::MulScalar(_)
+    )
 }
 
 #[inline]
@@ -4401,4 +5834,43 @@ fn eval_bin_c128(a: [f64; 2], b: [f64; 2], op: BinaryOp) -> [f64; 2] {
 fn eval_bin_c64(a: [f32; 2], b: [f32; 2], op: BinaryOp) -> [f32; 2] {
     let [r, i] = eval_bin_c128([a[0] as f64, a[1] as f64], [b[0] as f64, b[1] as f64], op);
     [r as f32, i as f32]
+}
+
+#[cfg(test)]
+mod half_convert_tests {
+    use super::*;
+
+    #[test]
+    fn half_fast_paths_match_scalar_conversions() {
+        let mut xs: Vec<f32> = vec![0.0, -0.0, 1.0, -1.5, 65504.0, 65520.0, 1e6, -1e6, f32::INFINITY, f32::NEG_INFINITY,
+                                    6.0e-8, 3.0e-8, 2.9e-8, 6.1e-5, 1.0 / 3.0, 0.1, 2049.0, 2051.0, 1e-40];
+        let mut state = 12345u32;
+        for _ in 0..70_000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let x = f32::from_bits(state); // every exponent, overflow to inf and the f16 subnormal range included
+            if !x.is_nan() {
+                xs.push(x);
+            }
+        }
+        let mut h = vec![f16::ZERO; xs.len()];
+        f32_to_f16_slice(&xs, &mut h);
+        for (k, (&x, &got)) in xs.iter().zip(&h).enumerate() {
+            assert_eq!(got.to_bits(), f16::from_f32(x).to_bits(), "f16 of {x} at {k}");
+        }
+        let mut back = vec![0.0f32; h.len()];
+        f16_to_f32_slice(&h, &mut back);
+        for (&a, &b) in h.iter().zip(&back) {
+            assert_eq!(a.to_f32().to_bits(), b.to_bits());
+        }
+        let nan = [f32::NAN; 9];
+        let mut hn = vec![f16::ZERO; 9];
+        f32_to_f16_slice(&nan, &mut hn);
+        assert!(hn.iter().all(|v| v.to_f32().is_nan()));
+        let s = CpuStorage::F32(xs.clone());
+        let lay = Layout::contiguous(vec![xs.len()]);
+        match s.to_dtype(&lay, DType::BF16).unwrap() {
+            CpuStorage::BF16(b) => assert!(b.iter().zip(&xs).all(|(v, &x)| v.to_bits() == bf16::from_f32(x).to_bits())),
+            _ => panic!("dtype"),
+        }
+    }
 }

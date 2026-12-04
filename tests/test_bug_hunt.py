@@ -454,9 +454,8 @@ def test_py_layers_state_dict_conv2d_norms_pools_and_rnns():
         (to * to).sum().backward()
         np.testing.assert_allclose(A(ox_i.grad), pt_i.grad.numpy(), atol=1e-5)
         for pk, tp in tm.named_parameters():
-            base, layer = pk.rsplit("_l", 1)
-            ok = f"cells.{layer}.{base}"
-            np.testing.assert_allclose(A(dict(om.named_parameters())[ok].grad), tp.grad.numpy(), atol=1e-5)
+            # parameters now carry the reference names (weight_ih_l0, ...); the `cells.{k}.*` keys above still load
+            np.testing.assert_allclose(A(dict(om.named_parameters())[pk].grad), tp.grad.numpy(), atol=1e-5)
 
 
 def test_softmax_and_log_softmax_empty_and_zero_d():

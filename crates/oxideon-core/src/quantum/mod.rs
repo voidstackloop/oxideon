@@ -5,6 +5,7 @@
 
 pub mod circuit;
 pub mod continuous_variable;
+pub mod kernels;
 pub mod mitigation;
 pub mod mps;
 pub mod qaoa;

@@ -158,7 +158,8 @@ def test_optimizer_suite():
         return float(loss.item())
 
     init_loss = closure()
-    final_loss = lbfgs.step(closure)
+    assert lbfgs.step(closure) == init_loss  # step() returns the first evaluation, as in the reference
+    final_loss = closure()
     assert final_loss < init_loss
 
 

@@ -147,7 +147,9 @@ def exponential_smoothing(series: Any, alpha: float = 0.3) -> _Tensor:
             outputs.append(curr.unsqueeze(0))
         return cat(outputs, dim=0)
 
-    arr = series.to_numpy() if isinstance(series, _Tensor) else np.asarray(series, dtype=np.float32).reshape(-1)
+    arr = series.to_numpy() if isinstance(series, _Tensor) else np.asarray(series).reshape(-1)
+    out_dt = np.float64 if arr.dtype == np.float64 else np.float32  # float64 was rounded to float32
+    arr = arr.astype(np.float64)
     out = np.zeros_like(arr)
     if len(arr) == 0:
         return _from_numpy(out)
@@ -156,16 +158,20 @@ def exponential_smoothing(series: Any, alpha: float = 0.3) -> _Tensor:
     for t in range(1, len(arr)):
         out[t] = alpha * arr[t] + (1.0 - alpha) * out[t - 1]
 
-    return _from_numpy(np.ascontiguousarray(out, dtype=np.float32))
+    return _from_numpy(np.ascontiguousarray(out, dtype=out_dt))
 
 
 def autocorrelation(series: Any, max_lag: int = 20) -> _Tensor:
     """Computes sample autocorrelation function (ACF) up to max_lag."""
-    arr = series.to_numpy() if isinstance(series, _Tensor) else np.asarray(series, dtype=np.float32).reshape(-1)
+    arr = series.to_numpy() if isinstance(series, _Tensor) else np.asarray(series).reshape(-1)
+    out_dt = np.float64 if arr.dtype == np.float64 else np.float32
+    arr = arr.astype(np.float64)
     n = len(arr)
     mean = float(np.mean(arr))
-    var = float(np.var(arr)) + 1e-12
-    acf = np.zeros(max_lag + 1, dtype=np.float32)
+    var = float(np.var(arr))
+    # guard only a constant series (all-zero ACF as before): the old `+ 1e-12` made acf[0] ~ 1e-6 when var ~ 1e-18
+    var = var if var > 0.0 else 1.0
+    acf = np.zeros(max_lag + 1, dtype=out_dt)
     for lag in range(max_lag + 1):
         if lag < n:
             acf[lag] = float(np.mean((arr[: n - lag] - mean) * (arr[lag:] - mean))) / var

@@ -81,4 +81,6 @@ pub mod python_interop;
 #[cfg(feature = "python")]
 pub mod python_foundry;
 #[cfg(feature = "python")]
+pub mod python_quantum;
+#[cfg(feature = "python")]
 pub mod python_vision;

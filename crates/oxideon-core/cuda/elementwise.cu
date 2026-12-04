@@ -55,15 +55,68 @@ __device__ __forceinline__ i64 d2i64(double v) {
 }
 
 #if IS_FLOAT
+// The functions the CPU backend evaluates in f64 with libm (`run_unary_f64`, `special::unary`): the same in double here,
+// then rounded to the element type (they used to download the tensor, run on the host and upload the result).
+__device__ __forceinline__ double unary_f64_math(double x, int op) {
+    switch (op) {
+        case 0: return tan(x);  // tan
+        case 1: return asin(x);  // asin
+        case 2: return acos(x);  // acos
+        case 3: return atan(x);  // atan
+        case 4: return sinh(x);  // sinh
+        case 5: return cosh(x);  // cosh
+        case 6: return asinh(x);  // asinh
+        case 7: return acosh(x);  // acosh
+        case 8: return atanh(x);  // atanh
+        case 9: return expm1(x);  // expm1
+        case 10: return log1p(x);  // log1p
+        case 11: return log2(x);  // log2
+        case 12: return log10(x);  // log10
+        case 13: return exp2(x);  // exp2
+        case 14: return trunc(x);  // trunc
+        case 15: return erfc(x);  // erfc
+        case 16: return erfinv(x);  // erfinv
+        case 17: return lgamma(x);  // lgamma
+        case 18: return cyl_bessel_i0(x);  // i0
+        case 19: return cyl_bessel_i1(x);  // i1
+        case 20: return j0(x);  // bessel_j0
+        case 21: return j1(x);  // bessel_j1
+        case 22: return y0(x);  // bessel_y0
+        case 23: return y1(x);  // bessel_y1
+        case 24: return normcdfinv(x);  // ndtri
+        default: return x;
+    }
+}
+
+// atan2(y, x) in double over two strided (broadcast) operands, like the CPU's f64 `atan2`
+extern "C" __global__ void atan2_f64(const T* y, const T* x, T* out, u64 n, Strided s) {
+    GRID_STRIDE_LOOP(i, n) { out[i] = st((C)atan2((double)ld(y[offset_of<0>(s, i)]), (double)ld(x[offset_of<1>(s, i)]))); }
+}
+
+extern "C" __global__ void unary_f64(const T* x, T* y, u64 n, int op, Strided s) {
+    GRID_STRIDE_LOOP(i, n) { y[i] = st((C)unary_f64_math((double)ld(x[offset_of<0>(s, i)]), op)); }
+}
+
 extern "C" __global__ void unary(const T* x, T* y, u64 n, int op, double p0, double p1, Strided s) {
     GRID_STRIDE_LOOP(i, n) { y[i] = st(unary_math<C>(ld(x[offset_of<0>(s, i)]), op, (C)p0, (C)p1)); }
 }
 #elif DTYPE != DT_BOOL
 // integer tensors: the CPU backend evaluates in f64 and converts back (truncation, then wrap to the element width)
 extern "C" __global__ void unary(const T* x, T* y, u64 n, int op, double p0, double p1, Strided s) {
+    const bool is_signed = (T)-1 < (T)0;
     GRID_STRIDE_LOOP(i, n) {
-        const double v = (double)ld(x[offset_of<0>(s, i)]);
-        y[i] = (T)d2i64(unary_math<double>(v, op, p0, p1));
+        const T xi = x[offset_of<0>(s, i)];
+        const u64 u = (u64)xi;  // sign-extended for signed types: wrapping arithmetic in u64, then truncate to the width
+        // Neg / Abs / Sign / Square are exact wrapping integer ops on the CPU (no f64 round trip: an f64 square of a big
+        // value saturated instead of wrapping)
+        switch (op) {
+            case 0: y[i] = (T)(0ull - u); continue;                                    // Neg
+            case 1: y[i] = (is_signed && xi < (T)0) ? (T)(0ull - u) : xi; continue;    // Abs
+            case 2: y[i] = xi > (T)0 ? (T)1 : (xi < (T)0 ? (T)-1 : (T)0); continue;    // Sign
+            case 17: y[i] = (T)(u * u); continue;                                      // Square
+            default: break;
+        }
+        y[i] = (T)d2i64(unary_math<double>((double)ld(xi), op, p0, p1));
     }
 }
 #endif
@@ -157,6 +210,16 @@ extern "C" __global__ void logic(const T* a, const T* b, u8* out, u64 n, int op,
 // ---- select ------------------------------------------------------------------------------------------------------------------
 extern "C" __global__ void where_sel(const u8* cond, const T* a, const T* b, T* out, u64 n, Strided s) {
     GRID_STRIDE_LOOP(i, n) { out[i] = cond[offset_of<0>(s, i)] ? a[offset_of<1>(s, i)] : b[offset_of<2>(s, i)]; }
+}
+
+// ---- tril / triu -------------------------------------------------------------------------------------------------------------
+// keeps x[.., i, j] where j <= i + diagonal (lower) or j >= i + diagonal (upper) of every r x c matrix and zeroes the rest
+extern "C" __global__ void tri_apply(const T* x, T* y, u64 n, u64 r, u64 c, i64 diagonal, int lower) {
+    GRID_STRIDE_LOOP(k, n) {
+        const i64 j = (i64)(k % c), i = (i64)((k / c) % r);
+        const bool keep = lower ? (j <= i + diagonal) : (j >= i + diagonal);
+        y[k] = keep ? x[k] : st((C)0);
+    }
 }
 
 // ---- fill ----------------------------------------------------------------------------------------------------------------------

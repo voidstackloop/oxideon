@@ -352,9 +352,38 @@ fn function_node(value: &PyTensor, inputs: Vec<PyRef<'_, PyTensor>>, backward: P
     Tensor::apply_custom(PyBackwardOp { value: v, backward }, &ins).map(wrap).map_err(err)
 }
 
+/// Registers the Python callable `hook(grad) -> tensor or None` with the autograd engine, which runs it whenever a
+/// gradient for `t` is computed (leaf, intermediate or root; before it is accumulated into `.grad`). Returns the id
+/// `_remove_grad_hook` takes.
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(name = "_register_grad_hook")]
+fn register_grad_hook(t: &PyTensor, hook: Py<PyAny>) -> u64 {
+    t.inner.register_hook(move |g: &Tensor| {
+        Python::attach(|py| -> PyResult<Option<Tensor>> {
+            let res = hook.call1(py, (wrap(g.clone()),))?;
+            if res.is_none(py) {
+                return Ok(None);
+            }
+            let t: PyRef<'_, PyTensor> = res.extract(py)?;
+            Ok(Some(t.inner.clone()))
+        })
+        .map_err(|e| crate::error::Error::Msg(format!("tensor hook failed: {e}")))
+    })
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(name = "_remove_grad_hook")]
+fn remove_grad_hook(t: &PyTensor, id: u64) -> bool {
+    t.inner.remove_hook(id)
+}
+
 #[cfg(feature = "python")]
 pub fn register_toolkit_functions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(function_node, m)?)?;
+    m.add_function(wrap_pyfunction!(register_grad_hook, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_grad_hook, m)?)?;
     m.add_function(wrap_pyfunction!(morphology, m)?)?;
     m.add_function(wrap_pyfunction!(multiscale_ssim, m)?)?;
     m.add_function(wrap_pyfunction!(solve_tridiagonal, m)?)?;

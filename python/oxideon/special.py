@@ -255,6 +255,8 @@ def multigammaln(input: _Tensor, p: int) -> _Tensor:
     """Computes the multivariate log-gamma function of dimension p."""
     if p < 1:
         raise ValueError(f"p must be >= 1, got {p}")
+    if p > 1 << 16:  # one lgamma term per dimension: a huge p looped that many times
+        raise RuntimeError(f"multigammaln: p = {p} is above the limit of {1 << 16}")
     if hasattr(input, "mvlgamma"):
         return input.mvlgamma(p)
     a = _to_np(input).astype(np.float64)
@@ -594,10 +596,11 @@ def xlog1py(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
 
 def log1pexp(input: _Tensor) -> _Tensor:
     """Computes log(1 + exp(x)) in a numerically stable manner."""
-    x = _to_np(input).astype(np.float64)
-    with np.errstate(over="ignore"):
-        res = np.where(x > 20.0, x, np.log1p(np.exp(np.clip(x, -50.0, 20.0))))
-    return _wrap(res, input)
+    # -logsigmoid(-x): the stable native kernel, exact everywhere with the gradient sigmoid(x) (the clipped numpy form
+    # read log1p(e^-50) = 1.9e-22 for every x < -50 and returned x itself from 20 on, 1e-10 relative off there)
+    from .functional import logsigmoid
+    x = input if isinstance(input, _Tensor) else _wrap(np.asarray(input, dtype=np.float64), input)
+    return -logsigmoid(-x)
 
 
 def gammainc(input: Any, other: Union[_Tensor, float]) -> _Tensor:
@@ -868,7 +871,12 @@ def scaled_modified_bessel_k1(input: _Tensor) -> _Tensor:
 
 
 def airy_ai(input: _Tensor) -> _Tensor:
-    """Computes the Airy function Ai(x)."""
+    """Computes the Airy function Ai(x) (natively, with its gradient Ai'(x)). The fallback below is only for builds
+    without the native kernel: its truncated series is a rough approximation away from 0."""
+    if hasattr(input, "airy_ai"):
+        return input.airy_ai()
+    if hasattr(_Tensor, "airy_ai"):
+        return _wrap(_to_np(_Tensor.airy_ai(_from_numpy(_contig(_to_np(input).astype(np.float64))))), input)
     x = _to_np(input).astype(np.float64)
     c1 = 0.3550280538878172
     c2 = 0.2588194037928068
@@ -1100,8 +1108,14 @@ def modified_bessel_i1(input: Any) -> _Tensor:
     return i1(input)
 
 
+def logsumexp(input: Any, dim: Any, keepdim: bool = False) -> _Tensor:
+    """`log(sum(exp(input)))` over `dim` (the same function as `oxideon.logsumexp`)."""
+    from .tensor_utils import logsumexp as _lse
+    return _lse(input, dim, keepdim)
+
+
 __all__ += [
-    "hermite_polynomial_he", "shifted_chebyshev_polynomial_t", "shifted_chebyshev_polynomial_u",
+    "logsumexp", "hermite_polynomial_he", "shifted_chebyshev_polynomial_t", "shifted_chebyshev_polynomial_u",
     "shifted_chebyshev_polynomial_v", "shifted_chebyshev_polynomial_w", "modified_bessel_i0", "modified_bessel_i1",
 ]
 

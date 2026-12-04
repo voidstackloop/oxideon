@@ -845,6 +845,82 @@ impl WgpuStorage {
         }))
     }
 
+    /// im2col of a `[N, C, H, W]` f32 tensor into `[N, C*kh*kw, oh*ow]`, zero padding included. `geo` is
+    /// `[c, h, w, kh, kw, sh, sw, ph, pw, dh, dw, oh, ow]`. `None` (CPU path) for other dtypes or sizes past 32-bit
+    /// indexing. The CPU fallback downloaded the input and uploaded the 9x larger columns: a 3x3 conv2d took 63 ms here.
+    pub fn im2col(&self, layout: &Layout, n: usize, geo: [usize; 13]) -> Result<Option<Self>> {
+        let [c, h, w, kh, kw, ..] = geo;
+        let (oh, ow) = (geo[11], geo[12]);
+        let total = n * c * kh * kw * oh * ow;
+        if self.dtype != DType::F32 || total == 0 || total > u32::MAX as usize || layout.numel() > u32::MAX as usize
+            || geo.iter().any(|&v| v > u32::MAX as usize) || !self.device.fits_grid(total, WG)
+        {
+            return Ok(None);
+        }
+        debug_assert_eq!(layout.numel(), n * c * h * w);
+        let src = self.to_contiguous(layout)?;
+        self.device.check_bytes("GPU tensor", total as u64 * 4)?;
+        let out = self.device.out_buffer(total);
+        let mut params = [0u32; 16];
+        params[0] = total as u32;
+        for (k, v) in geo.iter().enumerate() {
+            params[k + 1] = *v as u32;
+        }
+        params[14] = (c * kh * kw) as u32;
+        let groups = self.device.grid_1d(total, WG);
+        self.device.dispatch_wgsl(IM2COL_WGSL, &[&src.buffer, &out], Some(bytemuck::bytes_of(&params)), groups)?;
+        Ok(Some(Self { buffer: Arc::new(out), len: total, dtype: DType::F32, device: self.device.clone() }))
+    }
+
+    /// 2-D max pooling (no dilation) of `planes` f32 planes: the pooled values and, as f32, the flat `ih * W + iw` position
+    /// of each window's winner, with the CPU backend's rules (padding never wins, a NaN wins, the first of equal values
+    /// wins). `geo` is `[h, w, kh, kw, sh, sw, ph, pw, oh, ow]`. `None` past 32-bit indexing or for planes of 2^24 or
+    /// more elements (positions must be exact in f32). The host window scan read the whole tensor back: 29 ms here.
+    pub fn max_pool2d(&self, layout: &Layout, planes: usize, geo: [usize; 10]) -> Result<Option<(Self, Self)>> {
+        let total = planes * geo[8] * geo[9];
+        if self.dtype != DType::F32 || total == 0 || total > u32::MAX as usize || layout.numel() > u32::MAX as usize
+            || geo[0] * geo[1] >= 1 << 24 || geo.iter().any(|&v| v > u32::MAX as usize) || !self.device.fits_grid(total, WG)
+        {
+            return Ok(None);
+        }
+        let src = self.to_contiguous(layout)?;
+        let (vals, arg) = (self.device.out_buffer(total), self.device.out_buffer(total));
+        let mut params = [0u32; 12];
+        params[0] = total as u32;
+        for (k, v) in geo.iter().enumerate() {
+            params[k + 1] = *v as u32;
+        }
+        let groups = self.device.grid_1d(total, WG);
+        self.device.dispatch_wgsl(MAXPOOL2D_WGSL, &[&src.buffer, &vals, &arg], Some(bytemuck::bytes_of(&params)), groups)?;
+        let wrap = |b| Self { buffer: Arc::new(b), len: total, dtype: DType::F32, device: self.device.clone() };
+        Ok(Some((wrap(vals), wrap(arg))))
+    }
+
+    /// Layer normalization over the last axis of an f32 tensor in one dispatch (a workgroup per row): the output and, with
+    /// `keep_stats`, the normalized values and the per-row `1 / sqrt(var + eps)` for the backward. The composed form made
+    /// seven passes with as many temporaries (4.4 ms against 0.37 ms on the CPU for 2048 x 2048).
+    pub fn layer_norm_last(&self, layout: &Layout, w: Option<&Self>, b: Option<&Self>, eps: f64, keep_stats: bool) -> Result<Option<(Self, Option<Self>, Option<Self>)>> {
+        let (Some(&n), total) = (layout.shape().last(), layout.numel()) else { return Ok(None) };
+        let f32_ok = |t: Option<&Self>| t.is_none_or(|t| t.dtype == DType::F32 && t.len == n);
+        if self.dtype != DType::F32 || n == 0 || total == 0 || total > u32::MAX as usize || !f32_ok(w) || !f32_ok(b)
+            || !self.device.fits_grid(total / n, 1)
+        {
+            return Ok(None);
+        }
+        let rows = total / n;
+        let src = self.to_contiguous(layout)?;
+        self.device.check_bytes("GPU tensor", total as u64 * 4)?;
+        let y = self.device.out_buffer(total);
+        let (yh, rs) = if keep_stats { (self.device.out_buffer(total), self.device.out_buffer(rows)) } else { (self.device.out_buffer(1), self.device.out_buffer(1)) };
+        let flags = w.is_some() as u32 | (b.is_some() as u32) << 1 | (keep_stats as u32) << 2;
+        let params = [rows as u32, n as u32, flags, (eps as f32).to_bits()];
+        let (wb, bb) = (w.map_or(&src.buffer, |t| &t.buffer), b.map_or(&src.buffer, |t| &t.buffer));
+        let groups = self.device.grid_1d(rows, 1);
+        self.device.dispatch_wgsl(LAYER_NORM_WGSL, &[&src.buffer, wb, bb, &y, &yh, &rs], Some(bytemuck::bytes_of(&params)), groups)?;
+        let wrap = |buf, len| Self { buffer: Arc::new(buf), len, dtype: DType::F32, device: self.device.clone() };
+        Ok(Some(if keep_stats { (wrap(y, total), Some(wrap(yh, total)), Some(wrap(rs, rows))) } else { (wrap(y, total), None, None) }))
+    }
+
     pub fn reduce_op(&self, layout: &Layout, axes: &[usize], op: ReduceOp) -> Result<Self> {
         if self.dtype == DType::F32 {
             if let Some(out) = self.reduce_on_device(layout, axes, op)? {
@@ -1261,6 +1337,125 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 /// One pass of a row reduction: workgroup `w` reduces chunk `w % splits` of row `w / splits` of an `[outer, inner]` buffer
 /// and writes one value to `dst[w]`. Each thread folds a strided share of the chunk, then a shared-memory tree combines them.
 /// op: 0 sum, 1 max, 2 min, 3 prod; `scale` multiplies the result (the mean's 1/n on the last pass).
+const IM2COL_WGSL: &str = r#"
+struct P { total: u32, c: u32, h: u32, w: u32, kh: u32, kw: u32, sh: u32, sw: u32,
+           ph: u32, pw: u32, dh: u32, dw: u32, oh: u32, ow: u32, ck: u32, pad0: u32 };
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> cols: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.y * (nwg.x * 256u) + gid.x;
+    if (i >= p.total) { return; }
+    let ll = p.oh * p.ow;
+    let l = i % ll;
+    let t = i / ll;
+    let ck = t % p.ck;
+    let b = t / p.ck;
+    let kk = p.kh * p.kw;
+    let cc = ck / kk;
+    let rem = ck % kk;
+    let r = rem / p.kw;
+    let s = rem % p.kw;
+    let ih = i32((l / p.ow) * p.sh + r * p.dh) - i32(p.ph);
+    let iw = i32((l % p.ow) * p.sw + s * p.dw) - i32(p.pw);
+    var v = 0.0;
+    if (ih >= 0 && ih < i32(p.h) && iw >= 0 && iw < i32(p.w)) {
+        v = x[((b * p.c + cc) * p.h + u32(ih)) * p.w + u32(iw)];
+    }
+    cols[i] = v;
+}
+"#;
+
+const MAXPOOL2D_WGSL: &str = r#"
+struct P { total: u32, h: u32, w: u32, kh: u32, kw: u32, sh: u32, sw: u32, ph: u32, pw: u32, oh: u32, ow: u32, pad0: u32 };
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> vals: array<f32>;
+@group(0) @binding(2) var<storage, read_write> arg: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+
+fn is_nan(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.y * (nwg.x * 256u) + gid.x;
+    if (i >= p.total) { return; }
+    let l = i % (p.oh * p.ow);
+    let plane = i / (p.oh * p.ow);
+    let base = plane * p.h * p.w;
+    let y0 = i32((l / p.ow) * p.sh) - i32(p.ph);
+    let x0 = i32((l % p.ow) * p.sw) - i32(p.pw);
+    var best = 0.0;
+    var best_at = 0u;
+    var found = false;
+    for (var r = 0u; r < p.kh; r = r + 1u) {
+        let ih = y0 + i32(r);
+        if (ih < 0 || ih >= i32(p.h)) { continue; }
+        for (var s = 0u; s < p.kw; s = s + 1u) {
+            let iw = x0 + i32(s);
+            if (iw < 0 || iw >= i32(p.w)) { continue; }
+            let at = u32(ih) * p.w + u32(iw);
+            let v = x[base + at];
+            if (!found || (!is_nan(best) && (is_nan(v) || v > best))) {
+                best = v;
+                best_at = at;
+                found = true;
+            }
+        }
+    }
+    vals[i] = best;
+    arg[i] = f32(best_at);
+}
+"#;
+
+const LAYER_NORM_WGSL: &str = r#"
+struct P { rows: u32, n: u32, flags: u32, eps_bits: u32 };
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> wt: array<f32>;
+@group(0) @binding(2) var<storage, read> bs: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read_write> yh: array<f32>;
+@group(0) @binding(5) var<storage, read_write> rs: array<f32>;
+@group(0) @binding(6) var<uniform> p: P;
+var<workgroup> red: array<f32, 256>;
+
+fn block_sum(li: u32, v: f32) -> f32 {
+    red[li] = v;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (li < s) { red[li] = red[li] + red[li + s]; }
+        workgroupBarrier();
+    }
+    let total = red[0];
+    workgroupBarrier();
+    return total;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+        @builtin(local_invocation_index) li: u32) {
+    let row = wg.y * nw.x + wg.x;
+    if (row >= p.rows) { return; }
+    let base = row * p.n;
+    var acc = 0.0;
+    for (var j = li; j < p.n; j = j + 256u) { acc = acc + x[base + j]; }
+    let mean = block_sum(li, acc) / f32(p.n);
+    acc = 0.0;
+    for (var j = li; j < p.n; j = j + 256u) { let c = x[base + j] - mean; acc = acc + c * c; }
+    let r = inverseSqrt(block_sum(li, acc) / f32(p.n) + bitcast<f32>(p.eps_bits));
+    for (var j = li; j < p.n; j = j + 256u) {
+        let h = (x[base + j] - mean) * r;
+        var o = h;
+        if ((p.flags & 1u) != 0u) { o = o * wt[j]; }
+        if ((p.flags & 2u) != 0u) { o = o + bs[j]; }
+        y[base + j] = o;
+        if ((p.flags & 4u) != 0u) { yh[base + j] = h; }
+    }
+    if ((p.flags & 4u) != 0u && li == 0u) { rs[row] = r; }
+}
+"#;
+
 const SOFTMAX_WGSL: &str = r#"
 struct P { rows: u32, n: u32, log: u32, pad: u32 };
 @group(0) @binding(0) var<storage, read> x: array<f32>;

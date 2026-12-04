@@ -29,6 +29,24 @@ extern "C" __global__ void im2col(const T* x, T* cols, u64 total, Geo g) {
     }
 }
 
+// Same result as im2col, one block per row of `cols` (a (b, c, r, s) tuple, decoded once per thread) striding over the
+// oh*ow positions: one 32-bit div/mod per element instead of six 64-bit ones, which made the flat kernel integer-bound
+// (2.75 ms for a 115 MB unfold that is a 0.5 ms write). Launched when oh*ow and the row count fit in 31 bits.
+extern "C" __global__ void im2col_rows(const T* x, T* cols, Geo g) {
+    const unsigned L = (unsigned)g.oh * (unsigned)g.ow, K = (unsigned)g.kh * (unsigned)g.kw;
+    const unsigned row = blockIdx.x;  // b * (C*K) + cc * K + rem
+    const unsigned ck = row % ((unsigned)g.c * K), b = row / ((unsigned)g.c * K);
+    const int cc = (int)(ck / K), rem = (int)(ck % K);
+    const int r = rem / g.kw, s = rem % g.kw;
+    const T* plane = x + ((u64)b * g.c + cc) * g.h * g.w;
+    T* dst = cols + (u64)row * L;
+    for (unsigned l = threadIdx.x; l < L; l += blockDim.x) {
+        const int oh = (int)(l / (unsigned)g.ow), ow = (int)(l - (unsigned)oh * (unsigned)g.ow);
+        const int ih = oh * g.sh + r * g.dh - g.ph, iw = ow * g.sw + s * g.dw - g.pw;
+        dst[l] = (ih >= 0 && ih < g.h && iw >= 0 && iw < g.w) ? plane[(u64)ih * g.w + iw] : (T)0;
+    }
+}
+
 extern "C" __global__ void col2im(const T* cols, T* img, u64 total, Geo g) {
     const u64 L = (u64)g.oh * g.ow, K = (u64)g.kh * g.kw;
     GRID_STRIDE_LOOP(i, total) {

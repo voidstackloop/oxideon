@@ -166,7 +166,10 @@ def pad_sequence(
         for s in sequences
     ]
     max_len = max(len(s) for s in seq_lists) if seq_lists else 0
-    padded = np.full((len(seq_lists), max_len), padding_value, dtype=np.int64)
+    # float sequences were written into an int64 buffer ([0.5, 1.7] -> [0, 1]); token-id lists keep the float32 output
+    any_f64 = any(str(getattr(s, "dtype", "")) == "f64" for s in sequences)
+    is_float = any_f64 or any(isinstance(v, float) and not float(v).is_integer() for s in seq_lists for v in s)
+    padded = np.full((len(seq_lists), max_len), padding_value, dtype=np.float64 if is_float else np.int64)
 
     for i, s in enumerate(seq_lists):
         padded[i, : len(s)] = s
@@ -174,7 +177,7 @@ def pad_sequence(
     if not batch_first:
         padded = np.transpose(padded)
 
-    return _from_numpy(np.ascontiguousarray(padded, dtype=np.float32))
+    return _from_numpy(np.ascontiguousarray(padded, dtype=np.float64 if any_f64 else np.float32))
 
 
 # ---------------------------------------------------------------------------

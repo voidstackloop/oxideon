@@ -24,8 +24,15 @@ from .oxideon import (
 )
 
 
+def _values_array(values: Any) -> np.ndarray:
+    """The stored values: float64 stays float64, anything else becomes float32."""
+    arr = values.to_numpy() if isinstance(values, _Tensor) else np.asarray(values)
+    return arr.astype(np.float64 if arr.dtype == np.float64 else np.float32, copy=False)
+
+
 class COOTensor:
-    """Coordinate format (COO) sparse matrix."""
+    """Coordinate format (COO) sparse matrix. Duplicate coordinates are allowed (their values add up, as in the
+    reference library); `coalesce()` merges them."""
 
     def __init__(
         self,
@@ -38,19 +45,37 @@ class COOTensor:
         else:
             indices = np.asarray(indices, dtype=np.int64)
 
-        if isinstance(values, _Tensor):
-            values = values.to_numpy().astype(np.float32)
-        else:
-            values = np.asarray(values, dtype=np.float32)
+        values = _values_array(values)
 
         if indices.ndim != 2 or indices.shape[0] != 2:
             raise ValueError(f"indices must have shape [2, nnz], got {indices.shape}")
         if values.ndim != 1 or values.shape[0] != indices.shape[1]:
             raise ValueError(f"values must have shape [{indices.shape[1]}], got {values.shape}")
+        shape = (int(shape[0]), int(shape[1]))
+        if indices.shape[1] and (indices.min() < 0 or indices[0].max() >= shape[0] or indices[1].max() >= shape[1]):
+            # a negative index used to wrap around silently and a too-large one failed only at to_dense
+            raise ValueError(f"COOTensor: indices out of range for shape {shape} "
+                             f"(rows {indices[0].min()}..{indices[0].max()}, cols {indices[1].min()}..{indices[1].max()})")
 
         self.indices = indices
         self.values = values
-        self.shape = (int(shape[0]), int(shape[1]))
+        self.shape = shape
+
+    def coalesce(self) -> "COOTensor":
+        """The same matrix with duplicate coordinates summed and the entries in row-major order."""
+        if self.nnz == 0:
+            return COOTensor(self.indices.copy(), self.values.copy(), self.shape)
+        lin = self.indices[0] * self.shape[1] + self.indices[1]
+        uniq, inv = np.unique(lin, return_inverse=True)
+        vals = np.zeros(uniq.shape[0], dtype=self.values.dtype)
+        np.add.at(vals, inv.reshape(-1), self.values)
+        return COOTensor(np.stack([uniq // self.shape[1], uniq % self.shape[1]]), vals, self.shape)
+
+    def is_coalesced(self) -> bool:
+        if self.nnz < 2:
+            return True
+        lin = self.indices[0] * self.shape[1] + self.indices[1]
+        return bool(np.all(lin[1:] > lin[:-1]))
 
     @property
     def nnz(self) -> int:
@@ -66,35 +91,24 @@ class COOTensor:
         return 1.0 - self.density
 
     def norm(self, p: float = 2) -> float:
-        """Computes p-norm across non-zero values."""
-        return float(np.linalg.norm(self.values, ord=p))
+        """The p-norm of the matrix's entries (duplicates are summed first)."""
+        return float(np.linalg.norm(self.coalesce().values, ord=p))
 
     def transpose(self) -> "COOTensor":
         return sparse_transpose(self)
 
     def to_csr(self) -> "CSRTensor":
-        """Converts COO matrix into CSR representation."""
-        nrows, ncols = self.shape
-        row_idx = self.indices[0]
-        col_idx = self.indices[1]
-        vals = self.values
-
-        order = np.lexsort((col_idx, row_idx))
-        sorted_rows = row_idx[order]
-        sorted_cols = col_idx[order]
-        sorted_vals = vals[order]
-
-        indptr = np.zeros(nrows + 1, dtype=np.int64)
-        np.add.at(indptr[1:], sorted_rows, 1)
-        np.cumsum(indptr, out=indptr)
-
-        return CSRTensor(indptr, sorted_cols, sorted_vals, self.shape)
+        """Converts COO matrix into CSR representation (duplicates summed)."""
+        c = self.coalesce()
+        indptr = np.zeros(self.shape[0] + 1, dtype=np.int64)
+        np.cumsum(np.bincount(c.indices[0], minlength=self.shape[0]), out=indptr[1:])
+        return CSRTensor(indptr, c.indices[1], c.values, self.shape)
 
     def to_dense(self) -> _Tensor:
-        """Converts COOTensor to a dense Oxideon Tensor."""
-        dense = np.zeros(self.shape, dtype=np.float32)
+        """Converts COOTensor to a dense Oxideon Tensor (in the values' dtype)."""
+        dense = np.zeros(self.shape, dtype=self.values.dtype)
         np.add.at(dense, (self.indices[0], self.indices[1]), self.values)
-        return _from_numpy(np.ascontiguousarray(dense, dtype=np.float32))
+        return _from_numpy(np.ascontiguousarray(dense))
 
     def to_oxideon_coo(self) -> _SparseCoo:
         """Converts to native Rust SparseCoo."""
@@ -155,10 +169,18 @@ class CSRTensor:
         values: Any,
         shape: Tuple[int, int],
     ):
-        self.indptr = np.asarray(indptr, dtype=np.int64)
-        self.indices = np.asarray(indices, dtype=np.int64)
-        self.values = np.asarray(values, dtype=np.float32)
+        self.indptr = np.asarray(indptr.to_numpy() if isinstance(indptr, _Tensor) else indptr, dtype=np.int64)
+        self.indices = np.asarray(indices.to_numpy() if isinstance(indices, _Tensor) else indices, dtype=np.int64)
+        self.values = _values_array(values)
         self.shape = (int(shape[0]), int(shape[1]))
+        ip, n = self.indptr, self.indices.shape[0]
+        if ip.ndim != 1 or ip.shape[0] != self.shape[0] + 1 or ip[0] != 0 or ip[-1] != n or np.any(np.diff(ip) < 0):
+            raise ValueError(f"CSRTensor: indptr must be non-decreasing, of length rows + 1 = {self.shape[0] + 1}, "
+                             f"start at 0 and end at nnz = {n}")
+        if self.values.shape != (n,):
+            raise ValueError(f"CSRTensor: values must have shape [{n}], got {self.values.shape}")
+        if n and (self.indices.min() < 0 or self.indices.max() >= self.shape[1]):
+            raise ValueError(f"CSRTensor: column indices out of range for shape {self.shape}")
 
     @property
     def nnz(self) -> int:
@@ -174,45 +196,21 @@ class CSRTensor:
         return 1.0 - self.density
 
     def norm(self, p: float = 2) -> float:
-        """Computes p-norm across non-zero values."""
-        return float(np.linalg.norm(self.values, ord=p))
+        """The p-norm of the matrix's entries (duplicates are summed first)."""
+        return self.to_coo().norm(p)
 
     def to_coo(self) -> COOTensor:
         """Converts CSR matrix into COO representation."""
-        nrows, ncols = self.shape
-        row_indices = []
-        col_indices = []
-        vals = []
-        for i in range(nrows):
-            start = self.indptr[i]
-            end = self.indptr[i + 1]
-            if start < end:
-                for idx in range(start, end):
-                    row_indices.append(i)
-                    col_indices.append(self.indices[idx])
-                    vals.append(self.values[idx])
-        if len(row_indices) == 0:
-            idx = np.zeros((2, 0), dtype=np.int64)
-            v = np.zeros(0, dtype=np.float32)
-        else:
-            idx = np.array([row_indices, col_indices], dtype=np.int64)
-            v = np.array(vals, dtype=np.float32)
-        return COOTensor(idx, v, self.shape)
+        rows = np.repeat(np.arange(self.shape[0], dtype=np.int64), np.diff(self.indptr))
+        return COOTensor(np.stack([rows, self.indices]), self.values.copy(), self.shape)
 
     def transpose(self) -> "CSRTensor":
         """Transposes CSRTensor."""
         return self.to_coo().transpose().to_csr()
 
     def to_dense(self) -> _Tensor:
-        nrows, ncols = self.shape
-        dense = np.zeros((nrows, ncols), dtype=np.float32)
-        for i in range(nrows):
-            start = self.indptr[i]
-            end = self.indptr[i + 1]
-            cols = self.indices[start:end]
-            vals = self.values[start:end]
-            dense[i, cols] = vals
-        return _from_numpy(np.ascontiguousarray(dense, dtype=np.float32))
+        # through COO: entries repeated in a row add up (they were overwritten, so A + A densified to A)
+        return self.to_coo().to_dense()
 
     def to_oxideon_csr(self) -> _SparseCsr:
         """Converts to native Rust SparseCsr."""
@@ -292,7 +290,7 @@ def sparse_add(a: COOTensor, b: COOTensor) -> COOTensor:
 
     new_indices = np.concatenate([a.indices, b.indices], axis=1)
     new_values = np.concatenate([a.values, b.values], axis=0)
-    return COOTensor(new_indices, new_values, a.shape)
+    return COOTensor(new_indices, new_values, a.shape).coalesce()
 
 
 def sparse_sub(a: COOTensor, b: COOTensor) -> COOTensor:
@@ -303,12 +301,12 @@ def sparse_sub(a: COOTensor, b: COOTensor) -> COOTensor:
     neg_b_values = -b.values
     new_indices = np.concatenate([a.indices, b.indices], axis=1)
     new_values = np.concatenate([a.values, neg_b_values], axis=0)
-    return COOTensor(new_indices, new_values, a.shape)
+    return COOTensor(new_indices, new_values, a.shape).coalesce()
 
 
 def sparse_norm(sparse_mat: Union[COOTensor, CSRTensor], p: float = 2) -> float:
-    """Calculates matrix norm over non-zero values of sparse matrix."""
-    return float(np.linalg.norm(sparse_mat.values, ord=p))
+    """The p-norm of a sparse matrix's entries (duplicates are summed first)."""
+    return sparse_mat.norm(p)
 
 
 def spmm(sparse_mat: Union[COOTensor, CSRTensor], dense_mat: Any) -> _Tensor:
@@ -338,27 +336,11 @@ def spmm(sparse_mat: Union[COOTensor, CSRTensor], dense_mat: Any) -> _Tensor:
             f"Shape mismatch for spmm: sparse {sparse_mat.shape} vs dense {b.shape}"
         )
 
-    out_rows = sparse_mat.shape[0]
-    out_cols = b.shape[1]
-    out = np.zeros((out_rows, out_cols), dtype=np.float32)
-
-    if isinstance(sparse_mat, COOTensor):
-        row_idx = sparse_mat.indices[0]
-        col_idx = sparse_mat.indices[1]
-        vals = sparse_mat.values[:, None]  # [nnz, 1]
-        # Multiply and accumulate
-        weighted_b = vals * b[col_idx]  # [nnz, out_cols]
-        np.add.at(out, row_idx, weighted_b)
-    elif isinstance(sparse_mat, CSRTensor):
-        for i in range(out_rows):
-            start = sparse_mat.indptr[i]
-            end = sparse_mat.indptr[i + 1]
-            if start < end:
-                cols = sparse_mat.indices[start:end]
-                vals = sparse_mat.values[start:end, None]
-                out[i] = np.sum(vals * b[cols], axis=0)
-
-    return _from_numpy(np.ascontiguousarray(out, dtype=np.float32))
+    coo = sparse_mat.to_coo() if isinstance(sparse_mat, CSRTensor) else sparse_mat
+    dt = np.float64 if np.float64 in (coo.values.dtype, b.dtype) else np.float32
+    out = np.zeros((sparse_mat.shape[0], b.shape[1]), dtype=dt)
+    np.add.at(out, coo.indices[0], coo.values[:, None].astype(dt) * b[coo.indices[1]].astype(dt))
+    return _from_numpy(np.ascontiguousarray(out))
 
 
 def spspmm(

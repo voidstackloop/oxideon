@@ -214,14 +214,64 @@ impl Sgd {
     }
 }
 
+/// A CUDA parameter waiting for the multi-tensor SGD launch: (param, contiguous grad, momentum buffer, first step).
+type SgdPending = (Tensor, Tensor, Option<Tensor>, bool);
+
+/// Runs the deferred CUDA SGD updates, one launch group per (device, dtype).
+fn flush_sgd(pending: &mut Vec<SgdPending>, lr: f64, wd: f64, momentum: f64, dampening: f64, nesterov: bool) -> Result<()> {
+    pending.sort_by_key(|(p, ..)| (format!("{:?}", p.device()), p.dtype() as u8));
+    for group in pending.chunk_by(|a, b| a.0.device() == b.0.device() && a.0.dtype() == b.0.dtype()) {
+        let items: Vec<_> = group.iter().map(|(p, g, b, first)| (p.storage(), p.layout(), g.storage(), g.layout(), b.as_ref().map(Tensor::storage), *first)).collect();
+        crate::backend::Storage::cuda_sgd_multi(&items, lr, wd, momentum, dampening, nesterov)?;
+    }
+    pending.clear();
+    Ok(())
+}
+
 impl Optimizer for Sgd {
     fn step(&mut self) -> Result<()> {
         if self.nesterov && (self.momentum <= 0.0 || self.dampening != 0.0) {
             return Err(crate::error::Error::Msg("Sgd: Nesterov momentum requires momentum > 0 and zero dampening".into()));
         }
         no_grad(|| {
+            let mut pending: Vec<SgdPending> = Vec::new();
             for (p, vel) in self.params.iter().zip(&mut self.velocity) {
                 let Some(mut g) = p.grad() else { continue };
+                // CUDA: one fused kernel updating the parameter and its momentum buffer in place, instead of five
+                // element-wise launches per parameter (the step was ~10x slower than on the CPU for small layers)
+                if !self.maximize && p.device().is_cuda() && g.device() == p.device() && g.dtype() == p.dtype() {
+                    let gc = g.contiguous()?;
+                    let first = vel.is_none();
+                    // without momentum the kernel never touches the buffer: the gradient stands in for it
+                    let buf = if self.momentum == 0.0 {
+                        None
+                    } else {
+                        Some(match vel.take() {
+                            Some(v) if v.dtype() == p.dtype() && v.is_contiguous() => v.reshape(p.shape())?,
+                            Some(v) => v.to_dtype(p.dtype())?.contiguous()?.reshape(p.shape())?,
+                            None => Tensor::zeros(p.shape(), p.dtype(), &p.device())?,
+                        })
+                    };
+                    // deferred to one multi-tensor launch after the loop
+                    if p.storage().cuda_sgd_multi_ok(p.layout(), gc.storage(), gc.layout(), buf.as_ref().map(Tensor::storage)) {
+                        // a parameter listed twice updates twice, in order (one launch would race on it)
+                        if pending.iter().any(|e: &SgdPending| e.0.storage().ptr_eq(p.storage())) {
+                            flush_sgd(&mut pending, self.lr, self.weight_decay, self.momentum, self.dampening, self.nesterov)?;
+                        }
+                        pending.push((p.clone(), gc, buf.clone(), first));
+                        *vel = buf;
+                        continue;
+                    }
+                    let bs = buf.as_ref().map_or(gc.storage(), Tensor::storage);
+                    let done = p.storage().cuda_sgd_step(p.layout(), gc.storage(), gc.layout(), bs, self.lr, self.weight_decay, self.momentum, self.dampening, self.nesterov, first);
+                    if done {
+                        *vel = buf;
+                        continue;
+                    }
+                    if !first {
+                        *vel = buf; // the generic path below continues from the existing buffer
+                    }
+                }
                 if self.maximize {
                     g = g.neg()?;
                 }
@@ -241,7 +291,7 @@ impl Optimizer for Sgd {
                 let new_p = p.sub(&update.mul_scalar(self.lr)?)?;
                 p.assign(&new_p)?;
             }
-            Ok(())
+            flush_sgd(&mut pending, self.lr, self.weight_decay, self.momentum, self.dampening, self.nesterov)
         })
     }
 
@@ -361,6 +411,20 @@ impl Adam {
     }
 }
 
+/// A CUDA parameter waiting for the multi-tensor Adam launch: (param, grad, m, v, bias correction 1, 2).
+type AdamPending = (Tensor, Tensor, Tensor, Tensor, f64, f64);
+
+/// Runs the deferred CUDA Adam updates, one launch group per (device, dtype) since a model may span devices.
+fn flush_adam(pending: &mut Vec<AdamPending>, lr: f64, b1: f64, b2: f64, eps: f64, wd: f64, decoupled: bool) -> Result<()> {
+    pending.sort_by_key(|(p, ..)| (format!("{:?}", p.device()), p.dtype() as u8));
+    for group in pending.chunk_by(|a, b| a.0.device() == b.0.device() && a.0.dtype() == b.0.dtype()) {
+        let items: Vec<_> = group.iter().map(|(p, g, m, v, c1, c2)| (p.storage(), p.layout(), g.storage(), g.layout(), m.storage(), v.storage(), *c1, *c2)).collect();
+        crate::backend::Storage::cuda_adam_multi(&items, lr, b1, b2, eps, wd, decoupled)?;
+    }
+    pending.clear();
+    Ok(())
+}
+
 impl Optimizer for Adam {
     fn step(&mut self) -> Result<()> {
         if !(0.0..1.0).contains(&self.beta1) || !(0.0..1.0).contains(&self.beta2) {
@@ -370,6 +434,7 @@ impl Optimizer for Adam {
             )));
         }
         no_grad(|| {
+            let mut pending: Vec<AdamPending> = Vec::new();
             for ((((p, m_slot), v_slot), t_slot), vmax_slot) in self
                 .params
                 .iter()
@@ -406,6 +471,15 @@ impl Optimizer for Adam {
                             v_slot.as_mut().unwrap()
                         }
                     };
+                    // CUDA: deferred to one multi-tensor launch after the loop
+                    if on_cuda && p.storage().cuda_adam_multi_ok(p.layout(), g.storage(), g.layout(), m_buf.storage(), v_buf.storage()) {
+                        // a parameter listed twice updates twice, in order (one launch would race on it)
+                        if pending.iter().any(|e: &AdamPending| e.0.storage().ptr_eq(p.storage())) {
+                            flush_adam(&mut pending, self.lr, self.beta1, self.beta2, self.eps, self.weight_decay, self.decoupled)?;
+                        }
+                        pending.push((p.clone(), g, m_buf.clone(), v_buf.clone(), bc1, bc2));
+                        continue;
+                    }
                     if p.storage().try_adam_step_f32(
                         p.layout(),
                         g.storage(),
@@ -464,6 +538,7 @@ impl Optimizer for Adam {
                 *m_slot = Some(m_new);
                 *v_slot = Some(v_new);
             }
+            flush_adam(&mut pending, self.lr, self.beta1, self.beta2, self.eps, self.weight_decay, self.decoupled)?;
             Ok(())
         })
     }

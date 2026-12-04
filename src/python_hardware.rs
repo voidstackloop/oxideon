@@ -357,6 +357,17 @@ fn cuda_kernel_profile() -> Vec<(String, u64, f64)> {
     crate::backend::cuda_driver::cuda_kernel_profile_take()
 }
 
+/// Host <-> device copies counted by the CUDA backend: `{"h2d_copies", "h2d_bytes", "d2h_copies", "d2h_bytes"}`.
+/// `reset=True` returns the counts and starts again from zero. An op that silently runs on the CPU for a CUDA tensor
+/// (a download, the CPU kernel, an upload) shows up as extra copies.
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (reset=false))]
+fn cuda_transfer_stats(reset: bool) -> std::collections::HashMap<&'static str, u64> {
+    let v = crate::backend::cuda_driver::cuda_transfer_stats(reset);
+    [("h2d_copies", v[0]), ("h2d_bytes", v[1]), ("d2h_copies", v[2]), ("d2h_bytes", v[3])].into_iter().collect()
+}
+
 /// `(live, peak, pooled)` CUDA bytes: held by tensors, high-water mark since the last `reset_peak=True`, kept for reuse.
 #[cfg(feature = "python")]
 #[pyfunction]
@@ -525,6 +536,7 @@ pub fn register_hardware_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cuda_mem_info, m)?)?;
     m.add_function(wrap_pyfunction!(cuda_synchronize, m)?)?;
     m.add_function(wrap_pyfunction!(cuda_kernel_profile, m)?)?;
+    m.add_function(wrap_pyfunction!(cuda_transfer_stats, m)?)?;
     m.add_function(wrap_pyfunction!(cuda_memory_stats, m)?)?;
     Ok(())
 }

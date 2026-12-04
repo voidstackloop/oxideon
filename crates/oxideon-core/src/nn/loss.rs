@@ -25,12 +25,77 @@ pub fn huber_loss(pred: &Tensor, target: &Tensor, delta: f64) -> Result<Tensor> 
             "huber_loss requires a positive finite delta, got {delta}"
         )));
     }
+    if let Some(t) = huber_mean_host(pred, target, delta)? {
+        return Ok(t);
+    }
     let diff = pred.sub(target)?.abs()?;
     let thresh = diff.full_like(delta)?;
     let cond = diff.le(&thresh)?;
     let quad = diff.square()?.mul_scalar(0.5)?;
     let lin = diff.sub_scalar(0.5 * delta)?.mul_scalar(delta)?;
     Tensor::where_cond(&cond, &quad, &lin)?.mean()
+}
+
+/// Mean Huber loss of two same-shape contiguous f32 / f64 host tensors in one parallel pass (per element in the input
+/// width as the composite computes it, summed in f64; the composite ran eight full-size ops: 13x the reference). The
+/// backward is `g * clamp(pred - target, -delta, delta) / n` (minus that for the target), itself differentiable.
+fn huber_mean_host(pred: &Tensor, target: &Tensor, delta: f64) -> Result<Option<Tensor>> {
+    use crate::backend::CpuStorage;
+    use crate::dtype::DType;
+    let n = pred.numel();
+    if !pred.device().is_cpu()
+        || !target.device().is_cpu()
+        || pred.shape() != target.shape()
+        || pred.dtype() != target.dtype()
+        || !matches!(pred.dtype(), DType::F32 | DType::F64)
+        || n == 0
+    {
+        return Ok(None);
+    }
+    fn total<T: Copy + Send + Sync>(a: &[T], b: &[T], f: impl Fn(T, T) -> f64 + Sync) -> f64 {
+        let part = |(x, y): (&[T], &[T])| x.iter().zip(y).map(|(&p, &q)| f(p, q)).sum::<f64>();
+        #[cfg(feature = "rayon")]
+        if a.len() >= 1 << 15 {
+            use rayon::prelude::*;
+            return a.par_chunks(1 << 14).zip(b.par_chunks(1 << 14)).map(part).sum();
+        }
+        part((a, b))
+    }
+    let sum = {
+        let (ga, gb) = (pred.storage().cpu_ref()?, target.storage().cpu_ref()?);
+        match (&*ga, &*gb) {
+            (CpuStorage::F32(a), CpuStorage::F32(b)) => {
+                let (Some(ra), Some(rb)) = (pred.layout().contiguous_range_in(a.len()), target.layout().contiguous_range_in(b.len())) else {
+                    return Ok(None);
+                };
+                let d = delta as f32;
+                total(&a[ra], &b[rb], |p, q| {
+                    let e = (p - q).abs();
+                    (if e <= d { 0.5 * (e * e) } else { (e - 0.5 * d) * d }) as f64
+                })
+            }
+            (CpuStorage::F64(a), CpuStorage::F64(b)) => {
+                let (Some(ra), Some(rb)) = (pred.layout().contiguous_range_in(a.len()), target.layout().contiguous_range_in(b.len())) else {
+                    return Ok(None);
+                };
+                total(&a[ra], &b[rb], |p, q| {
+                    let e = (p - q).abs();
+                    if e <= delta { 0.5 * (e * e) } else { (e - 0.5 * delta) * delta }
+                })
+            }
+            _ => return Ok(None),
+        }
+    };
+    let value = Tensor::from_slice_on(&[sum / n as f64], &[], &pred.device())?.to_dtype(pred.dtype())?;
+    if !(crate::tensor::is_grad_enabled() && (pred.requires_grad() || target.requires_grad())) {
+        return Ok(Some(value));
+    }
+    let (p, t) = (pred.clone(), target.clone());
+    Ok(Some(Tensor::from_op(value.storage().clone(), value.layout().clone(), "huber_loss", vec![pred.clone(), target.clone()], move |g| {
+        let dx = p.sub(&t)?.clamp(-delta, delta)?.mul(&g.div_scalar(n as f64)?)?;
+        let dt = dx.neg()?;
+        Ok(vec![Some(dx), Some(dt)])
+    })))
 }
 
 /// Negative log-likelihood loss on `log_probs: [batch, classes]` with class targets.
@@ -1217,4 +1282,174 @@ mod tests {
         p.backward().unwrap();
         assert!(new.grad().is_some() && old.grad().is_none() && adv.grad().is_none());
     }
+}
+
+
+/// exp of `src` into `dst` with the SIMD kernel (a scalar loop where it is unavailable).
+fn exp_block(src: &[f32], dst: &mut [f32]) {
+    if !crate::backend::simd_x86::exp_f32_slice(src, dst) {
+        dst.iter_mut().zip(src).for_each(|(d, &x)| *d = x.exp());
+    }
+}
+
+/// Cross-entropy of `[N, C]` `f32` host logits against integer class `targets` (`[N]`), rows equal to `ignore_index`
+/// skipped, `reduction` "mean" (over the rows kept; no rows gives NaN), "sum" or "none" (`[N]`, zero for skipped rows).
+/// One fused pass per row computes log-sum-exp and the loss, and the first-order backward is
+/// `go * (softmax - one_hot)` in one more pass (a differentiable composite when the backward itself is recorded).
+/// `Ok(None)` when the input does not qualify (another dtype or device, a strided view, a non-finite row), for the
+/// caller's composed path. Targets outside `[0, C)` that are not `ignore_index` are an index error.
+pub fn cross_entropy_indices_f32(logits: &Tensor, targets: &Tensor, ignore_index: i64, reduction: &str) -> Result<Option<Tensor>> {
+    use crate::backend::{CpuStorage, Storage};
+    use crate::dtype::DType;
+    use crate::layout::Layout;
+    if logits.ndim() != 2
+        || logits.dtype() != DType::F32
+        || !logits.device().is_cpu()
+        || targets.ndim() != 1
+        || targets.dtype().is_floating_point()
+        || targets.shape()[0] != logits.shape()[0]
+        || !matches!(reduction, "mean" | "sum" | "none")
+    {
+        return Ok(None);
+    }
+    let (n, c) = (logits.shape()[0], logits.shape()[1]);
+    if n == 0 || c == 0 {
+        return Ok(None);
+    }
+    let tg = targets.to_vec::<i64>()?;
+    for &t in &tg {
+        if t != ignore_index && (t < 0 || t >= c as i64) {
+            return Err(Error::IndexOutOfBounds { op: "cross_entropy", index: t as isize, dim_size: c });
+        }
+    }
+    let keep = |i: usize| tg[i] != ignore_index;
+    let kept = (0..n).filter(|&i| keep(i)).count();
+    let mut lse = vec![0.0f32; n];
+    let mut loss = vec![0.0f64; n];
+    {
+        let guard = logits.storage().cpu_ref()?;
+        let CpuStorage::F32(v) = &*guard else { return Ok(None) };
+        let Some(range) = logits.layout().contiguous_range_in(v.len()) else { return Ok(None) };
+        let x = &v[range];
+        // per row: Some((log-sum-exp, loss)) or None for a non-finite row
+        let row = |i: usize| -> Option<(f32, f64)> {
+            let xr = &x[i * c..(i + 1) * c];
+            let m = xr.iter().fold(f32::NEG_INFINITY, |m, &v| if v > m { v } else { m });
+            if !m.is_finite() {
+                return None;
+            }
+            let (mut shifted, mut e) = ([0.0f32; 64], [0.0f32; 64]);
+            let mut s = 0.0f64;
+            for blk in xr.chunks(64) {
+                let k = blk.len();
+                shifted[..k].iter_mut().zip(blk).for_each(|(t, &v)| *t = v - m);
+                exp_block(&shifted[..k], &mut e[..k]);
+                s += e[..k].iter().map(|&v| v as f64).sum::<f64>();
+            }
+            if !s.is_finite() {
+                return None;
+            }
+            let l = m as f64 + s.ln();
+            let li = if keep(i) { l - xr[tg[i] as usize] as f64 } else { 0.0 };
+            Some((l as f32, li))
+        };
+        #[cfg(feature = "rayon")]
+        let rows: Vec<Option<(f32, f64)>> = {
+            use rayon::prelude::*;
+            if n * c >= 16384 { (0..n).into_par_iter().map(row).collect() } else { (0..n).map(row).collect() }
+        };
+        #[cfg(not(feature = "rayon"))]
+        let rows: Vec<Option<(f32, f64)>> = (0..n).map(row).collect();
+        for (i, r) in rows.into_iter().enumerate() {
+            let Some((l, li)) = r else { return Ok(None) };
+            lse[i] = l;
+            loss[i] = li;
+        }
+    }
+    let total: f64 = loss.iter().sum();
+    let (out_vals, out_shape): (Vec<f32>, Vec<usize>) = match reduction {
+        "none" => (loss.iter().map(|&v| v as f32).collect(), vec![n]),
+        "sum" => (vec![total as f32], vec![]),
+        _ => (vec![(total / kept as f64) as f32], vec![]),
+    };
+    let out_storage = Storage::new_cpu(CpuStorage::F32(out_vals));
+    let out_layout = Layout::contiguous(out_shape);
+    if !(crate::tensor::is_grad_enabled() && logits.requires_grad()) {
+        return Ok(Some(Tensor::from_storage(out_storage, out_layout)));
+    }
+    let xs = logits.clone();
+    let red = reduction.to_string();
+    Ok(Some(Tensor::from_op(out_storage, out_layout, "cross_entropy", vec![logits.clone()], move |g| {
+        // weight of each row's gradient: the upstream gradient over the kept-row count (mean), as is (sum), or per row (none)
+        let row_scale = |gv: &[f32], i: usize| -> f32 {
+            if tg[i] == ignore_index {
+                0.0
+            } else {
+                match red.as_str() {
+                    "none" => gv[i],
+                    "sum" => gv[0],
+                    _ => (gv[0] as f64 / kept as f64) as f32,
+                }
+            }
+        };
+        if crate::tensor::is_grad_enabled() {
+            // recorded backward (create_graph): (softmax(x) - one_hot) * scale, built from differentiable operations
+            let mut one_hot = vec![0.0f32; n * c];
+            let mut keep_w = vec![0.0f32; n];
+            for i in 0..n {
+                if tg[i] != ignore_index {
+                    one_hot[i * c + tg[i] as usize] = 1.0;
+                    keep_w[i] = match red.as_str() {
+                        "mean" => (1.0 / kept as f64) as f32,
+                        _ => 1.0,
+                    };
+                }
+            }
+            let dev = xs.device();
+            let oh = Tensor::from_slice_on(&one_hot, &[n, c], &dev)?;
+            let kw = Tensor::from_slice_on(&keep_w, &[n, 1], &dev)?;
+            let gcol = if red == "none" { g.reshape(&[n, 1])? } else { g.reshape(&[1, 1])? };
+            let gx = xs.softmax(-1)?.sub(&oh)?.mul(&kw)?.mul(&gcol)?;
+            return Ok(vec![Some(gx)]);
+        }
+        let gv = g.to_vec::<f32>()?;
+        let guard = xs.storage().cpu_ref()?;
+        let CpuStorage::F32(v) = &*guard else {
+            return Err(Error::Msg("cross_entropy backward: logits storage changed".into()));
+        };
+        let Some(range) = xs.layout().contiguous_range_in(v.len()) else {
+            return Err(Error::Msg("cross_entropy backward: logits layout changed".into()));
+        };
+        let x = &v[range];
+        let mut out = crate::pool::take_f32(n * c).unwrap_or_else(|| vec![0.0; n * c]);
+        let fill = |i: usize, o: &mut [f32]| {
+            let go = row_scale(&gv, i);
+            if go == 0.0 {
+                o.iter_mut().for_each(|v| *v = 0.0);
+                return;
+            }
+            let xr = &x[i * c..(i + 1) * c];
+            let mut shifted = [0.0f32; 64];
+            for (o_b, x_b) in o.chunks_mut(64).zip(xr.chunks(64)) {
+                let k = x_b.len();
+                shifted[..k].iter_mut().zip(x_b).for_each(|(t, &v)| *t = v - lse[i]);
+                exp_block(&shifted[..k], o_b);
+                o_b.iter_mut().for_each(|v| *v *= go);
+            }
+            o[tg[i] as usize] -= go;
+        };
+        #[cfg(feature = "rayon")]
+        {
+            use rayon::prelude::*;
+            if n * c >= 16384 {
+                out.par_chunks_mut(c).enumerate().for_each(|(i, o)| fill(i, o));
+            } else {
+                out.chunks_mut(c).enumerate().for_each(|(i, o)| fill(i, o));
+            }
+        }
+        #[cfg(not(feature = "rayon"))]
+        out.chunks_mut(c).enumerate().for_each(|(i, o)| fill(i, o));
+        drop(guard);
+        Ok(vec![Some(Tensor::from_storage(Storage::new_cpu(CpuStorage::F32(out)), Layout::contiguous(vec![n, c])))])
+    })))
 }

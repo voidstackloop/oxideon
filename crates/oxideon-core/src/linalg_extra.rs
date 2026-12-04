@@ -89,7 +89,7 @@ impl Tensor {
         }
         let (r, c) = (self.ndim() as isize - 2, self.ndim() as isize - 1);
         let out = match ord {
-            "fro" => self.square()?.sum_axes(&[r, c], false)?.sqrt()?,
+            "fro" => Tensor::root_where_nonzero(&self.square()?.sum_axes(&[r, c], false)?, 0.5)?,
             "nuc" => self.svdvals()?.sum_axis(-1, false)?,
             "2" => self.svdvals()?.amax(&[-1], false)?,
             "-2" => self.svdvals()?.amin(&[-1], false)?,
@@ -200,6 +200,9 @@ impl Tensor {
     }
 
     fn eig_impl(&self, vectors: bool) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        if self.dtype().is_complex() {
+            return self.eig_complex_input(vectors);
+        }
         let nd = self.ndim();
         if nd < 2 || self.shape()[nd - 1] != self.shape()[nd - 2] {
             return Err(Error::Msg("eig: expects a (batch of) square matrix [..., n, n]".into()));
@@ -251,43 +254,43 @@ impl Tensor {
 // ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct C {
-    re: f64,
-    im: f64,
+pub(crate) struct C {
+    pub(crate) re: f64,
+    pub(crate) im: f64,
 }
 
 impl C {
-    const ZERO: C = C { re: 0.0, im: 0.0 };
-    const ONE: C = C { re: 1.0, im: 0.0 };
-    fn new(re: f64, im: f64) -> C {
+    pub(crate) const ZERO: C = C { re: 0.0, im: 0.0 };
+    pub(crate) const ONE: C = C { re: 1.0, im: 0.0 };
+    pub(crate) fn new(re: f64, im: f64) -> C {
         C { re, im }
     }
-    fn abs(self) -> f64 {
+    pub(crate) fn abs(self) -> f64 {
         self.re.hypot(self.im)
     }
-    fn conj(self) -> C {
+    pub(crate) fn conj(self) -> C {
         C::new(self.re, -self.im)
     }
-    fn add(self, o: C) -> C {
+    pub(crate) fn add(self, o: C) -> C {
         C::new(self.re + o.re, self.im + o.im)
     }
-    fn sub(self, o: C) -> C {
+    pub(crate) fn sub(self, o: C) -> C {
         C::new(self.re - o.re, self.im - o.im)
     }
-    fn mul(self, o: C) -> C {
+    pub(crate) fn mul(self, o: C) -> C {
         C::new(self.re * o.re - self.im * o.im, self.re * o.im + self.im * o.re)
     }
-    fn scale(self, s: f64) -> C {
+    pub(crate) fn scale(self, s: f64) -> C {
         C::new(self.re * s, self.im * s)
     }
-    fn div(self, o: C) -> C {
+    pub(crate) fn div(self, o: C) -> C {
         let d = o.re * o.re + o.im * o.im;
         C::new(
             (self.re * o.re + self.im * o.im) / d,
             (self.im * o.re - self.re * o.im) / d,
         )
     }
-    fn sqrt(self) -> C {
+    pub(crate) fn sqrt(self) -> C {
         let m = self.abs();
         let re = ((m + self.re) / 2.0).max(0.0).sqrt();
         let im = ((m - self.re) / 2.0).max(0.0).sqrt();
@@ -339,7 +342,35 @@ fn eigenvalues(a: &[f64], n: usize) -> Result<Vec<C>> {
         return Err(Error::Msg("eig: the matrix contains non-finite values".into()));
     }
     let hr = hessenberg(a, n);
-    let mut h: Vec<C> = hr.iter().map(|&v| C::new(v, 0.0)).collect();
+    let h: Vec<C> = hr.iter().map(|&v| C::new(v, 0.0)).collect();
+    let mut eig = eigenvalues_c(h, n)?;
+    // pair conjugates: positive imaginary part first
+    let tol = 1e-10;
+    let mut i = 0;
+    while i + 1 < n {
+        if eig[i].im.abs() > tol * (1.0 + eig[i].re.abs()) && (eig[i].im + eig[i + 1].im).abs() <= tol * (1.0 + eig[i].im.abs()) {
+            if eig[i].im < 0.0 {
+                eig.swap(i, i + 1);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    // real matrices have exactly real eigenvalues up to rounding: clean the tiny imaginary parts
+    for z in &mut eig {
+        if z.im.abs() <= 1e-13 * (1.0 + z.re.abs()) {
+            z.im = 0.0;
+        }
+    }
+    Ok(eig)
+}
+
+/// Eigenvalues of a complex upper-Hessenberg matrix (row-major `n x n`) by single-shift complex QR iteration.
+pub(crate) fn eigenvalues_c(mut h: Vec<C>, n: usize) -> Result<Vec<C>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
     let mut eig = vec![C::ZERO; n];
     let mut hi = n - 1;
     let mut iter = 0usize;
@@ -416,30 +447,17 @@ fn eigenvalues(a: &[f64], n: usize) -> Result<Vec<C>> {
             h[k * n + k] = h[k * n + k].add(mu);
         }
     }
-    // pair conjugates: positive imaginary part first
-    let tol = 1e-10;
-    let mut i = 0;
-    while i + 1 < n {
-        if eig[i].im.abs() > tol * (1.0 + eig[i].re.abs()) && (eig[i].im + eig[i + 1].im).abs() <= tol * (1.0 + eig[i].im.abs()) {
-            if eig[i].im < 0.0 {
-                eig.swap(i, i + 1);
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    // real matrices have exactly real eigenvalues up to rounding: clean the tiny imaginary parts
-    for z in &mut eig {
-        if z.im.abs() <= 1e-13 * (1.0 + z.re.abs()) {
-            z.im = 0.0;
-        }
-    }
     Ok(eig)
 }
 
 /// Unit-norm eigenvectors by complex inverse iteration.
 fn eigenvectors(a: &[f64], n: usize, vals: &[C]) -> Vec<Vec<C>> {
+    let ac: Vec<C> = a.iter().map(|&v| C::new(v, 0.0)).collect();
+    eigenvectors_c(&ac, n, vals)
+}
+
+/// Unit-norm eigenvectors of a (possibly complex) matrix by inverse iteration.
+pub(crate) fn eigenvectors_c(a: &[C], n: usize, vals: &[C]) -> Vec<Vec<C>> {
     let scale = a.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1.0);
     vals.iter()
         .map(|&lam| {
@@ -448,7 +466,7 @@ fn eigenvectors(a: &[f64], n: usize, vals: &[C]) -> Vec<Vec<C>> {
             let mut m = vec![C::ZERO; n * n];
             for i in 0..n {
                 for j in 0..n {
-                    m[i * n + j] = C::new(a[i * n + j], 0.0);
+                    m[i * n + j] = a[i * n + j];
                 }
                 m[i * n + i] = m[i * n + i].sub(shift);
             }

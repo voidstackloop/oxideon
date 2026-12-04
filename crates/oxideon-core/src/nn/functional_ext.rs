@@ -194,7 +194,89 @@ pub fn layer_norm(
     {
         return Ok(y);
     }
+    if k == 1
+        && let Some(y) = layer_norm_last_cuda(x, weight, bias, eps)?
+    {
+        return Ok(y);
+    }
     layer_norm_composed(x, normalized_shape, weight, bias, eps)
+}
+
+/// Fused last-axis layer normalization of a CUDA tensor (one kernel; the composed form launched about twenty and ran slower than
+/// the CPU), with the closed-form backward on the device: dx = rstd * (gy - mean(gy) - x_hat * mean(gy * x_hat)), gy = g * w.
+/// `None` when the tensor is not on a CUDA device with the `.cu` kernels available, or weight / bias do not match.
+fn layer_norm_last_cuda(x: &Tensor, weight: Option<&Tensor>, bias: Option<&Tensor>, eps: f64) -> Result<Option<Tensor>> {
+    use crate::layout::Layout;
+    let nd = x.ndim();
+    let d = x.shape()[nd - 1];
+    if !(x.device().is_cuda() || x.device().is_wgpu()) || d == 0 || x.numel() == 0 {
+        return Ok(None);
+    }
+    let ok = |t: &Tensor| t.device() == x.device() && t.dtype() == x.dtype() && t.shape() == [d];
+    if weight.is_some_and(|w| !ok(w)) || bias.is_some_and(|b| !ok(b)) {
+        return Ok(None);
+    }
+    let needs_grad = crate::tensor::is_grad_enabled() && (x.requires_grad() || weight.is_some_and(Tensor::requires_grad) || bias.is_some_and(Tensor::requires_grad));
+    let wc = weight.map(Tensor::contiguous).transpose()?;
+    let bc = bias.map(Tensor::contiguous).transpose()?;
+    let (ws, bs) = (wc.as_ref().map(Tensor::storage), bc.as_ref().map(Tensor::storage));
+    // the same fused forward on wgpu (one dispatch instead of seven passes); the backward below is device-neutral
+    let fused = if x.device().is_cuda() { x.storage().cuda_layer_norm(x.layout(), ws, bs, eps, needs_grad)? } else { x.storage().wgpu_layer_norm(x.layout(), ws, bs, eps, needs_grad)? };
+    let Some((y, y_hat, rstd)) = fused else {
+        return Ok(None);
+    };
+    let shape = x.shape().to_vec();
+    if !needs_grad {
+        return Ok(Some(Tensor::from_storage(y, Layout::contiguous(shape))));
+    }
+    let (Some(y_hat), Some(rstd)) = (y_hat, rstd) else { return Ok(None) };
+    let mut stat_shape = shape.clone();
+    stat_shape[nd - 1] = 1;
+    let y_hat = Tensor::from_storage(y_hat, Layout::contiguous(shape.clone()));
+    let rstd = Tensor::from_storage(rstd, Layout::contiguous(stat_shape)).to_dtype(x.dtype())?;
+    let (xi, wi, bi) = (x.clone(), weight.cloned(), bias.cloned());
+    let mut inputs = vec![x.clone()];
+    inputs.extend(weight.cloned());
+    inputs.extend(bias.cloned());
+    let lead: Vec<isize> = (0..nd as isize - 1).collect();
+    Ok(Some(Tensor::from_op(y, Layout::contiguous(shape), "layer_norm", inputs, move |g| {
+        // create_graph: the statistics must be functions of x again
+        let (yh, rs) = if crate::tensor::is_grad_enabled() {
+            let c = xi.sub(&xi.mean_axis(-1, true)?)?;
+            let rs = c.square()?.mean_axis(-1, true)?.add_scalar(eps)?.rsqrt()?;
+            (c.mul(&rs)?, rs)
+        } else {
+            (y_hat.clone(), rstd.clone())
+        };
+        // CUDA without create_graph: one fused kernel for dx (the composed form below is ~15 launches per LayerNorm)
+        let fused = if g.device().is_cuda() && !crate::tensor::is_grad_enabled() && g.dtype() == yh.dtype() && rs.dtype() == yh.dtype() {
+            let wc = wi.as_ref().map(Tensor::contiguous).transpose()?;
+            g.storage()
+                .cuda_layer_norm_bwd_dx(g.layout(), yh.storage(), yh.layout(), rs.storage(), rs.layout(), wc.as_ref().map(Tensor::storage))?
+                .map(|s| Tensor::from_storage(s, Layout::contiguous(g.shape().to_vec())))
+        } else {
+            None
+        };
+        let dx = match fused {
+            Some(dx) => dx,
+            None => {
+                let gy = match &wi {
+                    Some(w) => g.mul(w)?,
+                    None => g.clone(),
+                };
+                gy.sub(&gy.mean_axis(-1, true)?)?.sub(&yh.mul(&gy.mul(&yh)?.mean_axis(-1, true)?)?)?.mul(&rs)?
+            }
+        };
+        let mut grads = vec![Some(dx)];
+        if wi.is_some() {
+            let gw = g.mul(&yh)?;
+            grads.push(Some(if lead.is_empty() { gw } else { gw.sum_axes(&lead, false)? }));
+        }
+        if bi.is_some() {
+            grads.push(Some(if lead.is_empty() { g.clone() } else { g.sum_axes(&lead, false)? }));
+        }
+        Ok(grads)
+    })))
 }
 
 /// Layer normalization written as a chain of differentiable tensor operations (any dtype, device and
@@ -298,11 +380,38 @@ fn layer_norm_last_f32(x: &Tensor, weight: Option<&Tensor>, bias: Option<&Tensor
         } else {
             (y_hat.clone(), rstd.clone())
         };
-        let gy = match &wi {
-            Some(w) => g.mul(w)?,
-            None => g.clone(),
+        // first-order backward on f32 host rows: dx = rstd * (gy - mean(gy) - y_hat * mean(gy * y_hat)), gy = g * w, in one pass
+        let fused = if crate::tensor::is_grad_enabled() {
+            None
+        } else {
+            let wv = wi.as_ref().map(|w| w.to_vec::<f32>()).transpose()?;
+            let rv = rs.to_vec::<f32>()?;
+            crate::ops::fused_rows_f32(&[g, &yh], |r, rows, o| {
+                let (gr, hr) = (rows[0], rows[1]);
+                let gy = |j: usize| wv.as_ref().map_or(gr[j], |w| gr[j] * w[j]);
+                let (mut m1, mut m2) = (0.0f64, 0.0f64);
+                for j in 0..gr.len() {
+                    let v = gy(j);
+                    m1 += v as f64;
+                    m2 += (v * hr[j]) as f64;
+                }
+                let inv = 1.0 / gr.len() as f64;
+                let (m1, m2, rstd) = ((m1 * inv) as f32, (m2 * inv) as f32, rv[r]);
+                for (j, o) in o.iter_mut().enumerate() {
+                    *o = rstd * (gy(j) - m1 - hr[j] * m2);
+                }
+            })?
         };
-        let dx = gy.sub(&gy.mean_axis(-1, true)?)?.sub(&yh.mul(&gy.mul(&yh)?.mean_axis(-1, true)?)?)?.mul(&rs)?;
+        let dx = match fused {
+            Some(dx) => dx,
+            None => {
+                let gy = match &wi {
+                    Some(w) => g.mul(w)?,
+                    None => g.clone(),
+                };
+                gy.sub(&gy.mean_axis(-1, true)?)?.sub(&yh.mul(&gy.mul(&yh)?.mean_axis(-1, true)?)?)?.mul(&rs)?
+            }
+        };
         let mut grads = vec![Some(dx)];
         if wi.is_some() {
             let gw = g.mul(&yh)?;
@@ -611,6 +720,26 @@ pub fn interpolate(
     if out_sizes.contains(&0) {
         return Err(Error::Msg("interpolate: output size must be positive".into()));
     }
+    // refuse outputs (and per-axis resampling matrices) that can never fit before reserving them: a huge size used
+    // to abort the process on the allocation
+    let mut out_shape = x.shape()[..2].to_vec();
+    out_shape.extend_from_slice(&out_sizes);
+    crate::limits::check_elements("interpolate", &out_sizes)?;
+    crate::limits::check_elements("interpolate", &out_shape)?;
+    for (&i, &o) in in_sizes.iter().zip(&out_sizes) {
+        crate::limits::check_elements("interpolate", &[i.max(1), o])?;
+    }
+    if mode == InterpMode::Area && (1..=3).contains(&nsp) {
+        // the reference's area mode is adaptive average pooling: exact windows (the resampling matmul summed every
+        // input of a row with zero weights, so one inf or NaN turned the whole row into NaN)
+        return super::conv_ext::adaptive_avg_pool_nd(x, &out_sizes);
+    }
+    // linear / bicubic keep the resampling matmul for finite data (one GEMM per axis, faster than tap gathers); an
+    // inf or NaN anywhere would leak through its zero weights (0 * inf = NaN) into the whole row, so such inputs, and
+    // every nearest mode, read their taps with index_select instead, the reference's own formula
+    let taps_only = matches!(mode, InterpMode::Nearest | InterpMode::NearestExact)
+        || !x.dtype().is_floating_point()
+        || !no_grad(|| x.isfinite()?.all())?.item::<bool>()?;
     let mut y = x.clone();
     for d in 0..nsp {
         let axis = (d + 2) as isize;
@@ -619,11 +748,78 @@ pub fn interpolate(
             continue;
         }
         let m = resample_matrix(n_in, n_out, mode, align_corners, hints[d]);
+        if taps_only {
+            y = resample_taps(&y, d + 2, &m, n_in, n_out, mode, align_corners, hints[d])?;
+            continue;
+        }
         // [in, out] so that (… , in) @ (in, out) resamples the last axis
         let wt = Tensor::from_slice_on(&m, &[n_out, n_in], &x.device())?.to_dtype(x.dtype())?.t()?;
         y = y.transpose(axis, -1)?.matmul(&wt)?.transpose(axis, -1)?;
     }
     Ok(y)
+}
+
+/// Resamples one axis by its taps: nearest modes gather one index per output (no arithmetic, so values pass through
+/// exactly); linear and bicubic sum their 2 / 4 clamped taps times the reference's weights, so an inf or NaN reaches
+/// only the outputs that read it. `m` is the `[out, in]` resampling matrix (nearest reads its single 1 per row).
+#[allow(clippy::too_many_arguments)]
+fn resample_taps(
+    y: &Tensor,
+    axis: usize,
+    m: &[f64],
+    n_in: usize,
+    n_out: usize,
+    mode: InterpMode,
+    align_corners: bool,
+    hint: Option<f64>,
+) -> Result<Tensor> {
+    let dev = y.device();
+    if matches!(mode, InterpMode::Nearest | InterpMode::NearestExact) {
+        let idx: Vec<i64> = (0..n_out).map(|o| m[o * n_in..(o + 1) * n_in].iter().position(|&w| w != 0.0).unwrap_or(0) as i64).collect();
+        return y.index_select(axis as isize, &Tensor::from_slice_on(&idx, &[n_out], &dev)?);
+    }
+    let scale = if align_corners && n_out > 1 {
+        (n_in as f64 - 1.0) / (n_out as f64 - 1.0)
+    } else if let Some(s) = hint {
+        1.0 / s
+    } else {
+        n_in as f64 / n_out as f64
+    };
+    let last = n_in as i64 - 1;
+    let k = if mode == InterpMode::Bicubic { 4 } else { 2 };
+    let mut idx = vec![vec![0i64; n_out]; k];
+    let mut wts = vec![vec![0.0f64; n_out]; k];
+    for o in 0..n_out {
+        if mode == InterpMode::Bicubic {
+            let src = if align_corners { o as f64 * scale } else { (o as f64 + 0.5) * scale - 0.5 };
+            let i0 = src.floor();
+            let w = cubic_weights(src - i0);
+            for t in 0..4 {
+                idx[t][o] = (i0 as i64 - 1 + t as i64).clamp(0, last);
+                wts[t][o] = w[t];
+            }
+        } else {
+            let src = if align_corners { o as f64 * scale } else { ((o as f64 + 0.5) * scale - 0.5).max(0.0) };
+            let i0 = (src.floor() as i64).min(last);
+            idx[0][o] = i0;
+            idx[1][o] = (i0 + 1).min(last);
+            wts[0][o] = 1.0 - (src - i0 as f64);
+            wts[1][o] = src - i0 as f64;
+        }
+    }
+    let mut bshape = vec![1usize; y.ndim()];
+    bshape[axis] = n_out;
+    let mut out: Option<Tensor> = None;
+    for t in 0..k {
+        let g = y.index_select(axis as isize, &Tensor::from_slice_on(&idx[t], &[n_out], &dev)?)?;
+        let w = Tensor::from_slice_on(&wts[t], &bshape, &dev)?.to_dtype(y.dtype())?;
+        let term = g.mul(&w)?;
+        out = Some(match out {
+            None => term,
+            Some(acc) => acc.add(&term)?,
+        });
+    }
+    out.ok_or_else(|| Error::Msg("interpolate: no taps".into()))
 }
 
 /// Resizing layer around [`interpolate`].

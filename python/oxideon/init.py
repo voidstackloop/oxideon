@@ -7,7 +7,7 @@ Provides standard weight initialization routines:
   - orthogonal_
 """
 
-from typing import Tuple, Optional
+from typing import Any, Tuple, Optional
 import math
 import numpy as np
 
@@ -43,7 +43,12 @@ def calculate_gain(nonlinearity: str, param: Optional[float] = None) -> float:
     elif nonlinearity == "relu":
         return math.sqrt(2.0)
     elif nonlinearity == "leaky_relu":
-        negative_slope = 0.01 if param is None else float(param)
+        if param is None:
+            negative_slope = 0.01
+        elif isinstance(param, bool) or not isinstance(param, (int, float)):
+            raise ValueError(f"negative_slope {param} not a valid number")
+        else:
+            negative_slope = float(param)
         return math.sqrt(2.0 / (1.0 + negative_slope ** 2))
     elif nonlinearity == "selu":
         return 3.0 / 4.0
@@ -52,16 +57,36 @@ def calculate_gain(nonlinearity: str, param: Optional[float] = None) -> float:
 
 
 def _assign_inplace(tensor: _Tensor, arr: np.ndarray) -> _Tensor:
-    new_t = _from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
+    # in the tensor's own precision: float64 weights were filled with float32-rounded values (constant_(w, 0.7) gave
+    # 0.69999999)
+    dt = np.float64 if str(getattr(tensor, "dtype", "")) == "f64" else np.float32
+    new_t = _from_numpy(np.ascontiguousarray(arr, dtype=dt))
     if hasattr(tensor, "assign"):
         tensor.assign(new_t)
         return tensor
     return new_t
 
 
+def _is_generator(src) -> bool:
+    return src is not None and not isinstance(src, (int, np.integer))
+
+
+def _source(seed, generator):
+    """The random source for an initialiser: an explicit `seed` wins, else the reference library's `generator=`
+    (an `ox.Generator`, advanced in place so successive calls differ), else oxideon's global generator."""
+    return seed if seed is not None else generator
+
+
+def _offset(src, k: int):
+    """A distinct stream for the k-th extra draw: seed + k for an int seed; a generator simply advances."""
+    return src + k if isinstance(src, (int, np.integer)) else src
+
+
 def _uniform01(shape, seed: Optional[int]) -> np.ndarray:
     """U[0, 1) samples: from `seed` when given, else from oxideon's own generator, so `ox.manual_seed` makes
     initialization reproducible (it used numpy's global generator, which manual_seed does not touch)."""
+    if _is_generator(seed):
+        return np.asarray(seed._uniform(int(np.prod(shape, dtype=np.int64))), dtype=np.float64).reshape(tuple(shape))
     if seed is not None:
         return np.random.default_rng(seed).random(size=tuple(shape))
     from . import rand as _ox_rand
@@ -69,21 +94,25 @@ def _uniform01(shape, seed: Optional[int]) -> np.ndarray:
 
 
 def _standard_normal(shape, seed: Optional[int]) -> np.ndarray:
+    if _is_generator(seed):
+        return np.asarray(seed._normal(int(np.prod(shape, dtype=np.int64))), dtype=np.float64).reshape(tuple(shape))
     if seed is not None:
         return np.random.default_rng(seed).standard_normal(size=tuple(shape))
     from . import randn as _ox_randn
     return np.asarray(_ox_randn(list(shape)).to_numpy(), dtype=np.float64).reshape(tuple(shape))
 
 
-def uniform_(tensor: _Tensor, a: float = 0.0, b: float = 1.0, seed: Optional[int] = None) -> _Tensor:
+def uniform_(tensor: _Tensor, a: float = 0.0, b: float = 1.0, seed: Optional[int] = None, generator: Any = None) -> _Tensor:
     """Fills the input Tensor with values drawn from uniform distribution U(a, b)."""
-    arr = (a + (b - a) * _uniform01(tensor.shape, seed)).astype(np.float32)
+    seed = _source(seed, generator)
+    arr = (a + (b - a) * _uniform01(tensor.shape, seed)).astype(np.float64)
     return _assign_inplace(tensor, arr)
 
 
-def normal_(tensor: _Tensor, mean: float = 0.0, std: float = 1.0, seed: Optional[int] = None) -> _Tensor:
+def normal_(tensor: _Tensor, mean: float = 0.0, std: float = 1.0, seed: Optional[int] = None, generator: Any = None) -> _Tensor:
     """Fills the input Tensor with values drawn from normal distribution N(mean, std^2)."""
-    arr = (mean + std * _standard_normal(tensor.shape, seed)).astype(np.float32)
+    seed = _source(seed, generator)
+    arr = (mean + std * _standard_normal(tensor.shape, seed)).astype(np.float64)
     return _assign_inplace(tensor, arr)
 
 
@@ -93,9 +122,10 @@ def trunc_normal_(
     std: float = 1.0,
     a: float = -2.0,
     b: float = 2.0,
-    seed: Optional[int] = None,
+    seed: Optional[int] = None, generator: Any = None,
 ) -> _Tensor:
     """Fills the input Tensor with values drawn from a truncated normal distribution."""
+    seed = _source(seed, generator)
     if a >= b:
         raise ValueError(f"trunc_normal_ requires a < b, got a={a}, b={b}")
     if not std > 0:
@@ -112,17 +142,17 @@ def trunc_normal_(
     while filled < numel:
         need = numel - filled
         n_draw = int(math.ceil(need / p_acc * 1.2)) + 16
-        cand = mean + std * _standard_normal((n_draw,), None if seed is None else seed + round_no)
+        cand = mean + std * _standard_normal((n_draw,), _offset(seed, round_no))
         cand = cand[(cand >= a) & (cand <= b)][:need]
         out[filled:filled + len(cand)] = cand
         filled += len(cand)
         round_no += 1
-    return _assign_inplace(tensor, out.reshape(tensor.shape).astype(np.float32))
+    return _assign_inplace(tensor, out.reshape(tensor.shape).astype(np.float64))
 
 
 def constant_(tensor: _Tensor, val: float) -> _Tensor:
     """Fills the input Tensor with the constant value val."""
-    arr = np.full(tensor.shape, val, dtype=np.float32)
+    arr = np.full(tensor.shape, val, dtype=np.float64)
     return _assign_inplace(tensor, arr)
 
 
@@ -141,22 +171,24 @@ def eye_(tensor: _Tensor) -> _Tensor:
     shape = tensor.shape
     if len(shape) != 2:
         raise ValueError("eye_ only supports 2D tensors")
-    arr = np.eye(shape[0], shape[1], dtype=np.float32)
+    arr = np.eye(shape[0], shape[1], dtype=np.float64)
     return _assign_inplace(tensor, arr)
 
 
-def xavier_uniform_(tensor: _Tensor, gain: float = 1.0, seed: Optional[int] = None) -> _Tensor:
+def xavier_uniform_(tensor: _Tensor, gain: float = 1.0, seed: Optional[int] = None, generator: Any = None) -> _Tensor:
     """Fills the input Tensor with values according to the method described in
     'Understanding the difficulty of training deep feedforward neural networks' (Glorot & Bengio).
     """
+    seed = _source(seed, generator)
     fan_in, fan_out = _calculate_fan_in_and_fan_out(tensor)
     std = gain * math.sqrt(2.0 / float(fan_in + fan_out))
     a = math.sqrt(3.0) * std
     return uniform_(tensor, -a, a, seed=seed)
 
 
-def xavier_normal_(tensor: _Tensor, gain: float = 1.0, seed: Optional[int] = None) -> _Tensor:
+def xavier_normal_(tensor: _Tensor, gain: float = 1.0, seed: Optional[int] = None, generator: Any = None) -> _Tensor:
     """Fills the input Tensor with values according to Xavier normal initialization."""
+    seed = _source(seed, generator)
     fan_in, fan_out = _calculate_fan_in_and_fan_out(tensor)
     std = gain * math.sqrt(2.0 / float(fan_in + fan_out))
     return normal_(tensor, 0.0, std, seed=seed)
@@ -167,9 +199,10 @@ def kaiming_uniform_(
     a: float = 0.0,
     mode: str = "fan_in",
     nonlinearity: str = "leaky_relu",
-    seed: Optional[int] = None,
+    seed: Optional[int] = None, generator: Any = None,
 ) -> _Tensor:
     """Fills the input Tensor with values according to He / Kaiming uniform initialization."""
+    seed = _source(seed, generator)
     fan_in, fan_out = _calculate_fan_in_and_fan_out(tensor)
     if mode not in ("fan_in", "fan_out"):
         raise ValueError(f"mode must be 'fan_in' or 'fan_out', got {mode!r}")
@@ -185,9 +218,10 @@ def kaiming_normal_(
     a: float = 0.0,
     mode: str = "fan_in",
     nonlinearity: str = "leaky_relu",
-    seed: Optional[int] = None,
+    seed: Optional[int] = None, generator: Any = None,
 ) -> _Tensor:
     """Fills the input Tensor with values according to He / Kaiming normal initialization."""
+    seed = _source(seed, generator)
     fan_in, fan_out = _calculate_fan_in_and_fan_out(tensor)
     if mode not in ("fan_in", "fan_out"):
         raise ValueError(f"mode must be 'fan_in' or 'fan_out', got {mode!r}")
@@ -197,8 +231,9 @@ def kaiming_normal_(
     return normal_(tensor, 0.0, std, seed=seed)
 
 
-def orthogonal_(tensor: _Tensor, gain: float = 1.0, seed: Optional[int] = None) -> _Tensor:
+def orthogonal_(tensor: _Tensor, gain: float = 1.0, seed: Optional[int] = None, generator: Any = None) -> _Tensor:
     """Fills the input Tensor with a (semi) orthogonal matrix."""
+    seed = _source(seed, generator)
     shape = tensor.shape
     if len(shape) < 2:
         raise ValueError("Only tensors with 2 or more dimensions are supported")
@@ -208,7 +243,7 @@ def orthogonal_(tensor: _Tensor, gain: float = 1.0, seed: Optional[int] = None) 
     for s in shape[1:]:
         cols *= s
 
-    flattened = _standard_normal((rows, cols), seed).astype(np.float32)
+    flattened = _standard_normal((rows, cols), seed).astype(np.float64)
     if rows < cols:
         flattened = flattened.T
 
@@ -221,7 +256,7 @@ def orthogonal_(tensor: _Tensor, gain: float = 1.0, seed: Optional[int] = None) 
     if rows < cols:
         q = q.T
 
-    arr = (gain * q).reshape(shape).astype(np.float32)
+    arr = (gain * q).reshape(shape).astype(np.float64)
     return _assign_inplace(tensor, arr)
 
 
@@ -250,7 +285,7 @@ def dirac_(tensor: _Tensor, groups: int = 1) -> _Tensor:
         raise ValueError("dirac_ needs a 3-, 4- or 5-d convolution weight")
     if shape[0] % groups:
         raise ValueError("dirac_: out channels must divide into groups")
-    arr = np.zeros(shape, dtype=np.float32)
+    arr = np.zeros(shape, dtype=np.float64)
     per = shape[0] // groups
     centre = tuple(k // 2 for k in shape[2:])
     for g in range(groups):
@@ -260,3 +295,21 @@ def dirac_(tensor: _Tensor, groups: int = 1) -> _Tensor:
 
 
 __all__.append("dirac_")
+
+
+def sparse_(tensor: _Tensor, sparsity: float, std: float = 0.01, seed: Optional[int] = None, generator: Any = None) -> _Tensor:
+    """Fills a 2-d tensor as a sparse matrix (Martens, 2010): N(0, std) values with `ceil(sparsity * rows)` randomly
+    chosen entries of every column set to zero."""
+    seed = _source(seed, generator)
+    shape = tuple(tensor.shape)
+    if len(shape) != 2:
+        raise ValueError("Only tensors with 2 dimensions are supported")
+    rows, cols = shape
+    num_zeros = int(math.ceil(sparsity * rows))
+    arr = std * _standard_normal(shape, seed)
+    order = np.argsort(_uniform01(shape, _offset(seed, 1)), axis=0)  # a random permutation per column
+    np.put_along_axis(arr, order[:num_zeros], 0.0, axis=0)
+    return _assign_inplace(tensor, arr)
+
+
+__all__.append("sparse_")

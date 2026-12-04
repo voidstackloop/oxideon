@@ -54,12 +54,138 @@ def _atomic_write_path(final_path: str) -> str:
     return tmp
 
 
-def _reconstruct_tensor(arr, requires_grad: bool = False):
-    """Reconstruct an Oxideon Tensor from pickled NumPy data."""
+def _reconstruct_tensor(arr, requires_grad: bool = False, dtype: Optional[str] = None, device: Optional[str] = None):
+    """Reconstruct an Oxideon Tensor from pickled NumPy data (`dtype` restores float16 / bfloat16, which NumPy
+    carries as float32; `device` puts a GPU tensor back on its device; pickles written without them still load)."""
     t = from_numpy(arr)
+    if dtype is not None and str(t.dtype) != dtype:
+        t = t.to_dtype(dtype)
+    if device is not None:
+        try:
+            t = t.to_device(device)
+        except Exception as e:  # pickled on a GPU this machine does not have: keep the data, on the CPU
+            import warnings
+            warnings.warn(f"tensor pickled on {device!r} restored on the CPU: {e}", RuntimeWarning, stacklevel=2)
     if requires_grad:
         t = t.requires_grad_(True)
     return t
+
+
+def _device_tag(t) -> Optional[str]:
+    """`cuda:N` / `wgpu` for GPU tensors, None on the CPU."""
+    dev = t.device
+    kind = str(getattr(dev, "type", dev)).lower()
+    if kind.startswith("cuda"):
+        idx = getattr(dev, "index", None)
+        return f"cuda:{idx if idx is not None else 0}"
+    return "wgpu" if kind.startswith("wgpu") else None
+
+
+def _tensor_reduce(self):
+    """Pickle support that keeps the exact dtype (the native reduction stored float16 / bfloat16 as float32) and the
+    device: copy.deepcopy / copy.copy / pickle of a CUDA or wgpu tensor gave a CPU tensor, so a deep-copied GPU model
+    (swa_utils.AveragedModel, EMA copies, target networks) lived on the CPU and failed beside the original."""
+    args = (self.detach().numpy(), bool(self.requires_grad), str(self.dtype))
+    dev = _device_tag(self)
+    return (_reconstruct_tensor, args + ((dev,) if dev else ()))
+
+
+Tensor.__reduce__ = _tensor_reduce
+
+
+# --- reading the reference library's zip checkpoints without importing it -------------------------------------
+_TORCH_STORAGE_DTYPES = {
+    "FloatStorage": "float32", "DoubleStorage": "float64", "HalfStorage": "float16", "BFloat16Storage": "bfloat16",
+    "LongStorage": "int64", "IntStorage": "int32", "ShortStorage": "int16", "CharStorage": "int8",
+    "ByteStorage": "uint8", "BoolStorage": "bool",
+}
+
+
+class _TorchStorageType:
+    def __init__(self, name: str):
+        self.dtype = _TORCH_STORAGE_DTYPES[name]
+
+
+def _torch_rebuild_tensor(storage, storage_offset, size, stride, requires_grad=False, backward_hooks=None, metadata=None):
+    import numpy as np
+    arr, dtype = storage
+    view = np.lib.stride_tricks.as_strided(arr[storage_offset:], shape=tuple(size),
+                                           strides=tuple(s * arr.itemsize for s in stride)) if len(size) else arr[storage_offset:storage_offset + 1].reshape(())
+    t = from_numpy(np.ascontiguousarray(view))
+    if dtype == "bfloat16":  # carried as the top 16 bits of float32
+        t = from_numpy(np.ascontiguousarray((np.asarray(view, dtype=np.uint32) << 16).view(np.float32))).to_dtype("bf16")
+    if requires_grad:
+        t.requires_grad_(True)
+    return t
+
+
+def _torch_rebuild_parameter(data, requires_grad=True, backward_hooks=None):
+    if requires_grad:
+        data.requires_grad_(True)
+    return data
+
+
+_TORCH_GLOBALS = {
+    ("torch._utils", "_rebuild_tensor_v2"): _torch_rebuild_tensor,
+    ("torch._utils", "_rebuild_tensor"): _torch_rebuild_tensor,
+    ("torch._utils", "_rebuild_parameter"): _torch_rebuild_parameter,
+    ("torch.nn.parameter", "Parameter"): _torch_rebuild_parameter,
+}
+
+
+def _is_torch_zip(f: Any) -> bool:
+    import zipfile
+    try:
+        pos = f.tell() if hasattr(f, "tell") else None
+        ok = zipfile.is_zipfile(f)
+        if pos is not None:
+            f.seek(pos)
+        return ok
+    except Exception:
+        return False
+
+
+def _load_torch_zip(f: Any) -> Any:
+    """Reads a checkpoint written by the reference library's `save` (its zip format) into oxideon tensors, without
+    importing that library. Only tensors, parameters, containers and plain values are rebuilt (weights only)."""
+    import zipfile
+    import numpy as np
+    zf = zipfile.ZipFile(f)
+    names = zf.namelist()
+    pkl = [n for n in names if n.endswith("/data.pkl") or n == "data.pkl"]
+    if not pkl:
+        raise pickle.UnpicklingError("not a reference-library checkpoint (no data.pkl in the archive)")
+    prefix = pkl[0][: -len("data.pkl")]
+    big_endian = False
+    if prefix + "byteorder" in names:
+        big_endian = zf.read(prefix + "byteorder").decode().strip() == "big"
+    cache: Dict[str, Any] = {}
+
+    class _Unpickler(pickle.Unpickler):
+        def find_class(self, module: str, name: str) -> Any:
+            if (module, name) in _TORCH_GLOBALS:
+                return _TORCH_GLOBALS[(module, name)]
+            if module == "torch" and name in _TORCH_STORAGE_DTYPES:
+                return _TorchStorageType(name)
+            if (module, name) in _SAFE_GLOBALS:
+                return super().find_class(module, name)
+            raise pickle.UnpicklingError(f"reference checkpoint: refused global '{module}.{name}' (weights-only reader)")
+
+        def persistent_load(self, pid: Any) -> Any:
+            if not (isinstance(pid, tuple) and pid and pid[0] == "storage"):
+                raise pickle.UnpicklingError(f"unsupported persistent id {pid!r}")
+            storage_type, key = pid[1], str(pid[2])
+            dtype = storage_type.dtype
+            if key not in cache:
+                raw = zf.read(f"{prefix}data/{key}")
+                np_dt = np.dtype("uint16") if dtype == "bfloat16" else np.dtype(dtype)
+                if big_endian:
+                    np_dt = np_dt.newbyteorder(">")
+                cache[key] = (np.frombuffer(raw, dtype=np_dt).astype(np_dt.newbyteorder("=")), dtype)
+            return cache[key]
+
+    with zf.open(pkl[0]) as fh:
+        return _Unpickler(fh).load()
 
 
 def save_file(
@@ -246,10 +372,14 @@ def inspect_safetensors(filename: Union[str, os.PathLike]) -> Dict[str, Any]:
 
 def save(
     obj: Any,
-    filename: Union[str, os.PathLike],
+    filename: Union[str, os.PathLike, Any],
     metadata: Optional[Dict[str, str]] = None,
 ) -> None:
-    """Saves an object (Module, state dict, Tensor, optimizer, or checkpoint dict) to a file."""
+    """Saves an object (Module, state dict, Tensor, optimizer, or checkpoint dict) to a file, or pickles it into a
+    writable binary file object (`io.BytesIO`, an open file)."""
+    if hasattr(filename, "write") and not isinstance(filename, (str, os.PathLike)):
+        pickle.dump(obj, filename, protocol=pickle.HIGHEST_PROTOCOL)
+        return
     path = Path(filename).expanduser().resolve()
     path_str = str(path)
 
@@ -285,14 +415,38 @@ def save(
 PICKLE_EXTENSIONS = frozenset({".pt", ".pth", ".pkl", ".ckpt", ".ox", ".bin"})
 
 
+def _unpickle(f: Any, weights_only: Optional[bool], where: str) -> Any:
+    """Unpickles `f`. Unless `weights_only=False` is passed, only tensors, containers, NumPy data and plain values
+    are rebuilt (as the reference library does since 2.6): a pickle can name any function, so loading an untrusted
+    file with the plain unpickler runs whatever code it holds."""
+    if weights_only is False:
+        return pickle.load(f)
+    try:
+        return _WeightsOnlyUnpickler(f).load()
+    except pickle.UnpicklingError as err:
+        hint = "" if weights_only else (" (load now defaults to weights-only reading; pass weights_only=False only "
+                                        "for a file you trust, e.g. a whole pickled Module)")
+        raise ValueError(f"Refusing to unpickle {where} with weights_only=True: {err}{hint}") from err
+
+
 def load(
-    filename: Union[str, os.PathLike],
+    filename: Union[str, os.PathLike, Any],
     model: Optional[Any] = None,
     device: Optional[str] = None,
     strict: bool = True,
-    weights_only: bool = False,
+    weights_only: Optional[bool] = None,
+    map_location: Any = None,
 ) -> Any:
-    """Loads a saved AI model, tensor collection, or checkpoint from a file."""
+    """Loads a saved AI model, tensor collection, or checkpoint from a file or a readable binary file object.
+    Pickled checkpoints are read weights-only unless `weights_only=False` is passed (a pickle can run arbitrary code).
+    Checkpoints written by the reference library's `save` (zip format) are read too, without importing it.
+    `map_location` takes a device string as `device` does; a callable or dict mapping is accepted and leaves tensors
+    on the CPU."""
+    if device is None and isinstance(map_location, str):
+        device = map_location
+    if hasattr(filename, "read") and not isinstance(filename, (str, os.PathLike)):
+        obj = _load_torch_zip(filename) if _is_torch_zip(filename) else _unpickle(filename, weights_only, "the file object")
+        return _apply_loaded(obj, model, device, strict)
     path = Path(filename).expanduser().resolve()
     path_str = str(path)
     if not os.path.exists(path_str):
@@ -307,24 +461,14 @@ def load(
         if Path(path_str).suffix.lower() not in PICKLE_EXTENSIONS:
             raise
         with open(path_str, "rb") as f:
-            if weights_only:
+            if _is_torch_zip(f):
+                obj = _load_torch_zip(f)
+            else:
                 try:
-                    obj = _WeightsOnlyUnpickler(f).load()
-                except pickle.UnpicklingError as err:
-                    raise ValueError(f"Refusing to unpickle '{path_str}' with weights_only=True: {err}") from exc
-            else:
-                obj = pickle.load(f)
-        if model is not None:
-            if isinstance(obj, dict) and "state_dict" in obj:
-                model.load_state_dict(obj["state_dict"], strict=strict)
-            elif isinstance(obj, dict):
-                model.load_state_dict(obj, strict=strict)
-            else:
-                raise TypeError(f"Cannot load {type(obj).__name__} into model; expected a state dict.")
-            if device is not None and hasattr(model, "to"):
-                model.to(device=device)
-            return model
-        return obj
+                    obj = _unpickle(f, weights_only, f"'{path_str}'")
+                except ValueError as err:
+                    raise err from exc
+        return _apply_loaded(obj, model, device, strict)
 
     if model is not None:
         if hasattr(model, "load_state_dict") and callable(model.load_state_dict):
@@ -334,6 +478,21 @@ def load(
             return model
         raise TypeError(f"Target model of type {type(model).__name__} lacks load_state_dict() method.")
     return result
+
+
+def _apply_loaded(obj: Any, model: Optional[Any], device: Optional[str], strict: bool) -> Any:
+    """Puts an unpickled checkpoint into `model` (when given) or returns it."""
+    if model is None:
+        return obj
+    if isinstance(obj, dict) and "state_dict" in obj:
+        model.load_state_dict(obj["state_dict"], strict=strict)
+    elif isinstance(obj, dict):
+        model.load_state_dict(obj, strict=strict)
+    else:
+        raise TypeError(f"Cannot load {type(obj).__name__} into model; expected a state dict.")
+    if device is not None and hasattr(model, "to"):
+        model.to(device=device)
+    return model
 
 
 _DTYPE_ITEMSIZE = {

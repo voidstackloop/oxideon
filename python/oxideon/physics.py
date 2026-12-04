@@ -343,3 +343,100 @@ def orbital_period(a: float, m_central: float, g: float = 1.0) -> float:
     m_central = _check_positive(m_central, "m_central", "orbital_period")
     g = _check_positive(g, "G", "orbital_period")
     return 2.0 * math.pi * math.sqrt(a ** 3 / (g * m_central))
+
+
+
+def velocity_verlet(
+    accel_fn: Callable[[np.ndarray], Any],
+    q0: Any,
+    v0: Any,
+    dt: float = 0.01,
+    num_steps: int = 100,
+) -> Tuple[np.ndarray, _Tensor, _Tensor]:
+    """2nd-order symplectic Velocity-Verlet integrator for conservative systems."""
+    dt = _check_positive(dt, "dt", "velocity_verlet")
+    num_steps = _check_num_steps(num_steps, "velocity_verlet")
+    q = (q0.to_numpy() if isinstance(q0, _Tensor) else np.asarray(q0, dtype=np.float64)).astype(np.float64).copy()
+    v = (v0.to_numpy() if isinstance(v0, _Tensor) else np.asarray(v0, dtype=np.float64)).astype(np.float64).copy()
+    if q.shape != v.shape:
+        raise ValueError(f"q0 shape {q.shape} != v0 shape {v.shape}")
+
+    def _acc(pos: np.ndarray) -> np.ndarray:
+        a = accel_fn(pos)
+        return (a.to_numpy() if isinstance(a, _Tensor) else np.asarray(a, dtype=np.float64)).astype(np.float64)
+
+    a = _acc(q)
+    t_hist = [0.0]
+    q_hist = [q.copy()]
+    v_hist = [v.copy()]
+    for _ in range(num_steps):
+        q = q + v * dt + 0.5 * a * (dt * dt)
+        a_next = _acc(q)
+        v = v + 0.5 * (a + a_next) * dt
+        a = a_next
+        t_hist.append(t_hist[-1] + dt)
+        q_hist.append(q.copy())
+        v_hist.append(v.copy())
+    return (
+        np.array(t_hist, dtype=np.float64),
+        _from_numpy(np.array(q_hist, dtype=np.float64)),
+        _from_numpy(np.array(v_hist, dtype=np.float64)),
+    )
+
+
+def double_pendulum_simulate(
+    theta1: float,
+    omega1: float,
+    theta2: float,
+    omega2: float,
+    l1: float = 1.0,
+    l2: float = 1.0,
+    m1: float = 1.0,
+    m2: float = 1.0,
+    g: float = 9.81,
+    dt: float = 0.01,
+    num_steps: int = 200,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Simulates a planar double pendulum via RK4, returning `(times, states)` of shape `(N+1, 4)`."""
+    l1 = _check_positive(l1, "l1", "double_pendulum_simulate")
+    l2 = _check_positive(l2, "l2", "double_pendulum_simulate")
+    m1 = _check_positive(m1, "m1", "double_pendulum_simulate")
+    m2 = _check_positive(m2, "m2", "double_pendulum_simulate")
+    g = _check_positive(g, "g", "double_pendulum_simulate")
+    dt = _check_positive(dt, "dt", "double_pendulum_simulate")
+    num_steps = _check_num_steps(num_steps, "double_pendulum_simulate")
+
+    def rhs(s: np.ndarray) -> np.ndarray:
+        th1, w1, th2, w2 = s
+        delta = th1 - th2
+        sin_d = math.sin(delta)
+        cos_d = math.cos(delta)
+        denom = 2.0 * m1 + m2 - m2 * math.cos(2.0 * delta)
+        dw1 = (
+            -g * (2.0 * m1 + m2) * math.sin(th1)
+            - m2 * g * math.sin(th1 - 2.0 * th2)
+            - 2.0 * sin_d * m2 * (w2 * w2 * l2 + w1 * w1 * l1 * cos_d)
+        ) / (l1 * denom)
+        dw2 = (
+            2.0
+            * sin_d
+            * (
+                w1 * w1 * l1 * (m1 + m2)
+                + g * (m1 + m2) * math.cos(th1)
+                + w2 * w2 * l2 * m2 * cos_d
+            )
+        ) / (l2 * denom)
+        return np.array([w1, dw1, w2, dw2], dtype=np.float64)
+
+    state = np.array([float(theta1), float(omega1), float(theta2), float(omega2)], dtype=np.float64)
+    times = np.arange(num_steps + 1, dtype=np.float64) * dt
+    traj = np.empty((num_steps + 1, 4), dtype=np.float64)
+    traj[0] = state
+    for i in range(num_steps):
+        k1 = rhs(state)
+        k2 = rhs(state + 0.5 * dt * k1)
+        k3 = rhs(state + 0.5 * dt * k2)
+        k4 = rhs(state + dt * k3)
+        state = state + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        traj[i + 1] = state
+    return times, traj

@@ -4,7 +4,7 @@ Includes PointNet feature encoder, Farthest Point Sampling (FPS), Chamfer Distan
 Also includes registration and analysis tools: Umeyama alignment, point-to-point ICP,
 voxel downsampling, PCA normal estimation, Earth Mover's distance, Hausdorff distance.
 """
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from .oxideon import Tensor, from_numpy as _from_numpy
 from .nn import Module, Linear
@@ -141,9 +141,12 @@ def random_rotation_3d(points: Tensor, seed: Optional[int] = None) -> Tensor:
         [1.0 - 2.0*(qy**2 + qz**2), 2.0*(qx*qy - qz*qw), 2.0*(qx*qz + qy*qw)],
         [2.0*(qx*qy + qz*qw), 1.0 - 2.0*(qx**2 + qz**2), 2.0*(qy*qz - qx*qw)],
         [2.0*(qx*qz - qy*qw), 2.0*(qy*qz + qx*qw), 1.0 - 2.0*(qx**2 + qy**2)]
-    ], dtype=np.float32)
-
-    return points.matmul(_from_numpy(R.T))
+    ], dtype=np.float64)
+    if not isinstance(points, Tensor):
+        points = _from_numpy(np.ascontiguousarray(np.asarray(points, dtype=np.float32)))
+    # the rotation follows the points' dtype (a float32 R broke float64 clouds in matmul)
+    R = R.astype(np.float64 if str(points.dtype) == "f64" else np.float32)
+    return points.matmul(_from_numpy(np.ascontiguousarray(R.T)))
 
 
 def _to_np(t: Any) -> np.ndarray:
@@ -324,3 +327,113 @@ def hausdorff_distance(p1: Any, p2: Any) -> float:
     ab = max(float(_sq_dists(a[r], b).min(axis=1).max()) for r in _row_blocks(len(a), len(b)))
     ba = max(float(_sq_dists(b[r], a).min(axis=1).max()) for r in _row_blocks(len(b), len(a)))
     return float(np.sqrt(max(ab, ba)))
+
+
+
+class _KDNode:
+    __slots__ = ("axis", "split", "left", "right", "indices")
+
+    def __init__(self, axis: int, split: float, left: Any, right: Any, indices: Optional[np.ndarray] = None):
+        self.axis = axis
+        self.split = split
+        self.left = left
+        self.right = right
+        self.indices = indices
+
+
+class KDTree:
+    """Euclidean KD-Tree for fast k-nearest-neighbor and radius spatial queries."""
+
+    def __init__(self, points: Any, leaf_size: int = 16):
+        pts = np.asarray(points, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[0] == 0:
+            raise ValueError(f"KDTree expects non-empty 2D array, got {pts.shape}")
+        self.data = np.ascontiguousarray(pts)
+        self.n, self.d = self.data.shape
+        self.leaf_size = max(1, int(leaf_size))
+        self.root = self._build(np.arange(self.n, dtype=np.int64), 0)
+
+    def _build(self, idx: np.ndarray, depth: int) -> _KDNode:
+        if idx.size <= self.leaf_size:
+            return _KDNode(-1, 0.0, None, None, idx)
+        axis = depth % self.d
+        vals = self.data[idx, axis]
+        mid = idx.size // 2
+        part = np.argpartition(vals, mid)
+        ordered = idx[part]
+        split = float(self.data[ordered[mid], axis])
+        return _KDNode(
+            axis,
+            split,
+            self._build(ordered[:mid], depth + 1),
+            self._build(ordered[mid:], depth + 1),
+        )
+
+    def _query_one(self, pt: np.ndarray, k: int) -> Tuple[np.ndarray, np.ndarray]:
+        best_d2: List[float] = []
+        best_i: List[int] = []
+
+        def _visit(node: _KDNode) -> None:
+            if node.indices is not None:
+                diffs = self.data[node.indices] - pt
+                d2s = np.sum(diffs * diffs, axis=1)
+                for dist2, idx in zip(d2s.tolist(), node.indices.tolist()):
+                    if len(best_d2) < k:
+                        best_d2.append(dist2)
+                        best_i.append(idx)
+                    else:
+                        worst = int(np.argmax(best_d2))
+                        if dist2 < best_d2[worst]:
+                            best_d2[worst] = dist2
+                            best_i[worst] = idx
+                return
+            diff = float(pt[node.axis]) - node.split
+            first, second = (node.left, node.right) if diff < 0.0 else (node.right, node.left)
+            _visit(first)
+            worst_d2 = max(best_d2) if len(best_d2) == k else float("inf")
+            if diff * diff <= worst_d2:
+                _visit(second)
+
+        _visit(self.root)
+        order = np.argsort(best_d2)
+        return np.sqrt(np.array(best_d2)[order]), np.array(best_i, dtype=np.int64)[order]
+
+    def query(self, x: Any, k: int = 1) -> Tuple[np.ndarray, np.ndarray]:
+        """Finds `k` nearest neighbors returning `(distances, indices)`."""
+        if k < 1 or k > self.n:
+            raise ValueError(f"k must be in 1..={self.n}, got {k}")
+        q = np.asarray(x, dtype=np.float64)
+        single = q.ndim == 1
+        pts = q[None, :] if single else q
+        dists = np.empty((pts.shape[0], k), dtype=np.float64)
+        idxs = np.empty((pts.shape[0], k), dtype=np.int64)
+        for i, pt in enumerate(pts):
+            d, ind = self._query_one(pt, k)
+            dists[i], idxs[i] = d, ind
+        if single:
+            return (dists[0, 0], idxs[0, 0]) if k == 1 else (dists[0], idxs[0])
+        return (dists[:, 0], idxs[:, 0]) if k == 1 else (dists, idxs)
+
+    def query_ball_point(self, x: Any, r: float) -> List[int]:
+        """Returns sorted indices of all points within Euclidean radius `r` of `x`."""
+        pt = np.asarray(x, dtype=np.float64).reshape(-1)
+        r2 = float(r) * float(r)
+        found: List[int] = []
+
+        def _visit(node: _KDNode) -> None:
+            if node.indices is not None:
+                diffs = self.data[node.indices] - pt
+                d2s = np.sum(diffs * diffs, axis=1)
+                for dist2, idx in zip(d2s.tolist(), node.indices.tolist()):
+                    if dist2 <= r2:
+                        found.append(idx)
+                return
+            diff = float(pt[node.axis]) - node.split
+            first, second = (node.left, node.right) if diff < 0.0 else (node.right, node.left)
+            _visit(first)
+            if diff * diff <= r2:
+                _visit(second)
+
+        _visit(self.root)
+        found.sort()
+        return found

@@ -343,6 +343,9 @@ pub fn sytrs_lower(a: &[f64], ipiv: &[i32], n: usize, b: &mut [f64], nrhs: usize
 
 /// `[..., m, n]` split into (batch shape, m, n), with a readable error for anything else.
 fn mats(t: &Tensor, op: &str) -> Result<(Vec<usize>, usize, usize)> {
+    if t.dtype().is_complex() {
+        return Err(Error::Msg(format!("{op}: complex matrices are not supported")));
+    }
     if t.ndim() < 2 {
         return Err(Error::Msg(format!("{op}: expected a tensor of matrices ([..., m, n]), got shape {:?}", t.shape())));
     }
@@ -396,6 +399,9 @@ fn rhs(b: &Tensor, batch: &[usize], n: usize, op: &str) -> Result<(Vec<f64>, usi
 impl Tensor {
     /// `lu_factor_ex`: the packed LU, the 1-based pivots (`i32`) and `info` (`i32`, one per matrix).
     pub fn lu_factor_ex(&self) -> Result<(Tensor, Tensor, Tensor)> {
+        if self.dtype().is_complex() {
+            return self.lu_factor_complex();
+        }
         let (batch, m, n) = mats(self, "lu_factor_ex")?;
         let k = m.min(n);
         let mut a = self.to_vec::<f64>()?;
@@ -412,6 +418,12 @@ impl Tensor {
 
     /// Solves `A X = B` (or `X A = B` with `left == false`) from `lu_factor_ex`'s packed LU and 1-based pivots.
     pub fn lu_solve_packed(lu: &Tensor, pivots: &Tensor, b: &Tensor, left: bool) -> Result<Tensor> {
+        if lu.dtype().is_complex() || b.dtype().is_complex() {
+            if !left {
+                return Err(Error::Msg("lu_solve: left=False is not supported for complex matrices".into()));
+            }
+            return Tensor::lu_solve_complex(lu, pivots, b);
+        }
         let (batch, n) = square(lu, "lu_solve")?;
         let a = lu.to_vec::<f64>()?;
         let piv: Vec<i32> = pivots.to_vec::<i64>()?.into_iter().map(|p| p as i32).collect();
@@ -446,6 +458,9 @@ impl Tensor {
 
     /// `inv_ex`: the inverse and `info` (non-zero for a singular matrix, whose "inverse" is then inf / nan).
     pub fn inv_ex(&self) -> Result<(Tensor, Tensor)> {
+        if self.dtype().is_complex() {
+            return self.inv_ex_complex();
+        }
         let (batch, n) = square(self, "inv_ex")?;
         let (lu, piv, info) = self.lu_factor_ex()?;
         let a = lu.to_dtype(DType::F64)?.to_vec::<f64>()?;
@@ -470,6 +485,9 @@ impl Tensor {
     /// `solve_ex`: solves `A X = B` (`left`) or `X A = B`, returning `info` instead of failing on a
     /// singular `A` (whose solution is then nan).
     pub fn solve_ex(a: &Tensor, b: &Tensor, left: bool) -> Result<(Tensor, Tensor)> {
+        if a.dtype().is_complex() || b.dtype().is_complex() {
+            return Tensor::solve_ex_complex(a, b, left);
+        }
         let (lu, piv, info) = a.lu_factor_ex()?;
         let lu64 = lu.to_dtype(DType::F64)?;
         let x = Tensor::lu_solve_packed(&lu64, &piv, b, left)?;
@@ -490,6 +508,9 @@ impl Tensor {
     /// `cholesky_ex`: the lower (or, with `upper`, upper) Cholesky factor and `info` (0, or the order of
     /// the first leading minor that is not positive definite).
     pub fn cholesky_ex(&self, upper: bool) -> Result<(Tensor, Tensor)> {
+        if self.dtype().is_complex() {
+            return self.cholesky_ex_complex(upper);
+        }
         let (batch, n) = square(self, "cholesky_ex")?;
         let mut a = self.to_vec::<f64>()?;
         let count: usize = batch.iter().product();
@@ -608,6 +629,9 @@ impl Tensor {
     /// `qr` for any `[..., m, n]` shape: `mode` reduced (`complete == false`) or complete, computed with
     /// LAPACK-convention Householder reflections (forward-only).
     pub fn qr_householder(&self, complete: bool) -> Result<(Tensor, Tensor)> {
+        if self.dtype().is_complex() {
+            return self.qr_complex(complete);
+        }
         let (batch, m, n) = mats(self, "qr")?;
         let k = m.min(n);
         let a = self.to_vec::<f64>()?;

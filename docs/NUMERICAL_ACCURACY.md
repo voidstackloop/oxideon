@@ -97,8 +97,8 @@ matmul_k8192 6.1x / 11.9x; conv2d_16ch 12.7x / 8.7x; conv2d_64ch 19.4x / 17.1x. 
   type is float32. These cases are reported as ties. (`ln`, `expm1`, `atan`, `erf` and `softplus` do show the reference library a little above the
   floor on the worst element.)
 * **`tanh` is now level with the reference library on both worst (0.996 vs 0.996) and mean (0.133 vs 0.133).** Both return the nearest float32, so
-  this is a tie at the floor. Getting there needed the hi/lo `exp` pair itself to be accurate to about 0.03 ulp (reduced argument
-  carried as `rh + rl`, `rh^2/2` kept as an exact pair, minimax-refit cubic tail; before, 0.09-0.27 ulp), a degree-4 small-argument
+  this is a tie at the floor. Getting there needed the hi/lo `exp` pair itself to be accurate to a small fraction of an ulp (now
+  table-driven, about 0.003 ulp, see the techniques table; the first such pair was 0.09-0.27 ulp, then 0.03), a degree-4 small-argument
   polynomial on `x^2 in [0, 1/16]`, and `(E - 1)/(E + 1)` with TwoSum numerator/denominator and a residual-corrected quotient for
   `|x| >= 1/4`. The same exp pair lifted sigmoid worst to 2.46x and silu worst to 2.78x. `var_offset` is an exact tie (0.99 vs 0.99).
 * **Matmul and conv2d depend on the mode.** Default (`Balanced`): matmul 2.35x / 1.66x and 1.64x / 1.58x (worst / mean), conv2d 2.69x / 1.54x
@@ -231,7 +231,7 @@ five-term Abramowitz-Stegun erfc (102 us vs the reference library's ~109 us; sti
 | batch_norm / group_norm / var / std / LayerNorm / BatchNorm layers | `Tensor::centered_by_mean`: `x - mean_hi` followed by `- mean(x - mean_hi)`, a constant correction term (gradients unchanged) |
 | softmax | `x - max` error recovered with TwoSum and folded into the exponent (`e = e0 + e0*err`) |
 | log_softmax | `ln_1p` of the tail sum when one logit dominates (avoids `1 + 1e-6` rounding) |
-| exp | reduced argument `rh + rl` (no reduction rounding), `1 + rh + rh^2/2` as exact pairs plus a rounded cubic tail; returns `hi + lo` good to ~0.03 ulp (unit-tested) |
+| exp pair (inside sigmoid / silu / tanh) | `x = (8k + j) ln2/8 + r`, `|r| <= ln2/16`, with a three-part Cody-Waite `ln2` (only the last, tiny product is rounded, and `rl` recovers it); `2^(j/8)` as hi/lo pairs from an in-register table; `e^r = 1 + rh + q` where only `q` (< 0.001) is a rounded polynomial. Returns `hi + lo` good to ~0.003 ulp (unit-tested; the earlier table-free pair was ~0.03 ulp with a third more instructions) |
 | sigmoid / silu | `e^-|x|` as a hi/lo pair, quotient corrected with the exact residual (rounded once; silu multiplies both parts) |
 | tanh | degree-4 polynomial in `x^2` (one fused rounding) for `|x| < 1/4`; above, `(E - 1)/(E + 1)` with `E = e^(2x)` hi/lo, TwoSum numerator/denominator, residual-corrected quotient |
 | erf | `libm::erf` in f64, rounded once |
@@ -240,6 +240,7 @@ five-term Abramowitz-Stegun erfc (102 us vs the reference library's ~109 us; sti
 | normalize (L2) / var / std | no-grad host path: norm, mean and squared deviations in f64, one rounding per element |
 | matmul | `Highest`: f64 products and sums; `Balanced`: 48-deep f32 chains (groups of 32 summed in the kernel, group totals in f64); `Fastest`: plain f32 accumulation in 256-deep slices |
 | conv2d (Winograd) | filter transform in f64; channel chains of 4 (8 from 32 channels) combined with TwoSum, each TwoSum error feeding the next chain (`Fastest`: one chain) |
+| conv2d backward | input gradient of a 3x3 stride-1 layer: the same Winograd kernel on the flipped filter, so the same chains; weight gradient: 64-deep f32 chains whose totals are added in image order (`Highest`: both through the f64 GEMM) |
 
 ## Reproducing
 

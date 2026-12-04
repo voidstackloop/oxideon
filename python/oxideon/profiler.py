@@ -36,6 +36,7 @@ class _FunctionEvent:
         self.end_ns = end_ns
         self.cpu_time_total_us = (end_ns - start_ns) / 1000.0
         self.input_shapes = input_shapes or []
+        self.count = 1  # invocations this event stands for (more than one after key_averages)
 
     def __repr__(self) -> str:
         return f"<FunctionEvent '{self.name}': {self.cpu_time_total_us:.2f}us>"
@@ -90,7 +91,7 @@ class _EventList(list):
                     "total_us": 0.0,
                     "shapes": set(),
                 }
-            agg[ev.name]["count"] += 1
+            agg[ev.name]["count"] += getattr(ev, "count", 1)
             agg[ev.name]["total_us"] += ev.cpu_time_total_us
             if ev.input_shapes:
                 agg[ev.name]["shapes"].add(str(ev.input_shapes))
@@ -139,6 +140,7 @@ class _EventList(list):
                 first.start_ns + int(total_dur * 1000),
                 input_shapes=first.input_shapes,
             )
+            agg_ev.count = sum(getattr(e, "count", 1) for e in ev_list)  # the table's Calls column read 1 for every row
             out.append(agg_ev)
         return out
 
@@ -190,6 +192,29 @@ class profile:
         self._is_active = False
         self._unsaved = False  # events recorded since the last on_trace_ready call
         self._clear_on_begin = False  # a saved cycle is dropped when the next one starts recording
+        self._native_origin_ns: Optional[int] = None  # set while this profiler owns the native operation recorder
+
+    def _native_start(self) -> None:
+        """Records the native operations too (matmul, unary / binary / reduction kernels, `<op>_backward` steps); only the
+        outermost profiler owns the recorder, a nested one sees its ranges through the outer one."""
+        try:
+            from . import oxideon as _ext
+        except ImportError:
+            return
+        start, active = getattr(_ext, "_profiler_start", None), getattr(_ext, "_profiler_active", None)
+        if start is None or active is None or active():
+            return
+        start()
+        self._native_origin_ns = time.perf_counter_ns()
+
+    def _native_stop(self) -> None:
+        if self._native_origin_ns is None:
+            return
+        from . import oxideon as _ext
+        origin, self._native_origin_ns = self._native_origin_ns, None
+        for name, start_us, dur_us, shape in _ext._profiler_stop():
+            s = origin + int(start_us * 1000)
+            self._events.append(_FunctionEvent(name, s, s + int(dur_us * 1000), input_shapes=[list(shape)] if self.record_shapes else None))
 
     def _begin(self) -> None:
         if self._is_active:
@@ -201,9 +226,11 @@ class profile:
         record_function._active_profiler = self
         self._is_active = True
         self._unsaved = True
+        self._native_start()
 
     def _end(self) -> None:
         if self._is_active:
+            self._native_stop()
             record_function._active_profiler = self._prev_profiler
             self._is_active = False
 

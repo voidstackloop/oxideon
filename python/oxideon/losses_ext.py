@@ -104,20 +104,24 @@ class LabelSmoothingCrossEntropy(Module):
 
 
 class TripletMarginWithDistanceLoss(Module):
-    """Triplet loss with customizable distance metric."""
+    """Triplet loss with customizable distance metric (torch signature: a tensor `distance_function`, `margin`,
+    `swap`, `reduction`). The older `distance_fn` takes numpy arrays and is evaluated without gradients."""
 
-    def __init__(self, margin: float = 1.0, distance_fn: Optional[Callable[[np.ndarray, np.ndarray], np.ndarray]] = None):
+    def __init__(self, margin: float = 1.0, distance_fn: Optional[Callable[[np.ndarray, np.ndarray], np.ndarray]] = None,
+                 *, distance_function: Optional[Callable[[_Tensor, _Tensor], _Tensor]] = None, swap: bool = False,
+                 reduction: str = "mean"):
         super().__init__()
         self.margin = float(margin)
         self.distance_fn = distance_fn
+        self.distance_function = distance_function
+        self.swap = bool(swap)
+        self.reduction = reduction
 
     def forward(self, anchor: _Tensor, positive: _Tensor, negative: _Tensor) -> _Tensor:
         if self.distance_fn is None:
-            diff_pos = anchor - positive
-            diff_neg = anchor - negative
-            d_pos = ((diff_pos * diff_pos).sum(dim=-1) + 1e-12).sqrt()
-            d_neg = ((diff_neg * diff_neg).sum(dim=-1) + 1e-12).sqrt()
-            return (d_pos - d_neg + self.margin).relu().mean().reshape([1])
+            from .functional import triplet_margin_with_distance_loss
+            return triplet_margin_with_distance_loss(anchor, positive, negative, distance_function=self.distance_function,
+                                                     margin=self.margin, swap=self.swap, reduction=self.reduction)
 
         a = anchor.to_numpy()
         p = positive.to_numpy()
