@@ -239,14 +239,23 @@ def nonzero_padded(x: Any, size: int, fill_value: int = -1) -> _Tensor:
     return _from_numpy(out)
 
 
+def _shift(x: Any, n: Any, left: bool) -> _Tensor:
+    """`x << n` / `x >> n` computed in int64 and wrapped back to a narrow integer `x`, as the reference keeps the dtype."""
+    k = _ints(n).long() if isinstance(n, (list, tuple, np.ndarray, _Tensor)) else int(n)  # 2 ** n must not overflow n's own dtype
+    src = x.dtype if isinstance(x, _Tensor) else None
+    wide = _ints(x).long() if src in ("i8", "i16", "i32", "u8") else _ints(x)
+    out = wide << k if left else wide >> k
+    return out.to_dtype(str(src)) if src in ("i8", "i16", "i32", "u8") else out
+
+
 def bitwise_left_shift(x: Any, n: Any) -> _Tensor:
     """Element-wise `x << n` on integer tensors."""
-    return _ints(x) << (_ints(n) if isinstance(n, (list, tuple, np.ndarray, _Tensor)) else int(n))
+    return _shift(x, n, True)
 
 
 def bitwise_right_shift(x: Any, n: Any) -> _Tensor:
     """Element-wise `x >> n` on integer tensors (arithmetic shift for signed types)."""
-    return _ints(x) >> (_ints(n) if isinstance(n, (list, tuple, np.ndarray, _Tensor)) else int(n))
+    return _shift(x, n, False)
 
 
 def uniform_like(x: _Tensor, low: float = 0.0, high: float = 1.0) -> _Tensor:

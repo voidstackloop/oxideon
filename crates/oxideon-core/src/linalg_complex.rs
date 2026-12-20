@@ -290,7 +290,7 @@ impl Tensor {
             let info = (0..n).find(|&i| m[i * n + i].abs() == 0.0).map_or(0, |i| i as i32 + 1);
             infos.push(info);
             if info != 0 {
-                out.extend(std::iter::repeat(C::new(f64::INFINITY, 0.0)).take(n * n));
+                out.extend(std::iter::repeat_n(C::new(f64::INFINITY, 0.0), n * n));
                 continue;
             }
             let mut x = vec![cz(); n * n];
@@ -362,7 +362,7 @@ impl Tensor {
                 for k in 0..j {
                     d -= l[j * n + k].abs().powi(2);
                 }
-                if !(d > 0.0) {
+                if d <= 0.0 || d.is_nan() {
                     infos[bi] = j as i32 + 1;
                     break 'cols;
                 }
@@ -397,7 +397,7 @@ impl Tensor {
                 for k in 0..j {
                     d -= l[j * n + k].abs().powi(2);
                 }
-                if !(d > 0.0) {
+                if d <= 0.0 || d.is_nan() {
                     return Err(Error::Msg("cholesky: the matrix is not positive definite".into()));
                 }
                 let ljj = d.sqrt();

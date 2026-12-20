@@ -62,6 +62,22 @@ backward paths): whole Transformer LM step 70.3 ms against PyTorch's 77.2 ms (0.
 transformer encoder layer 1.11x; MLP 0.96x; GRU 0.74x; conv net 1.39-1.41x; LSTM 2.7x. Later runs on that day were disturbed
 by other load on the machine and are not used here.
 
+Re-measured on 2026-12-05 after the CPU work of 2026-12-04 (warm worker threads between ops, fused batch / group norm,
+the recurrent step team), one library per process, two interleaved rounds each (the laptop throttles, so absolute times
+moved between days; compare within a row):
+
+| Workload (forward + backward) | PyTorch | oxideon | oxideon / PyTorch time |
+|---|---|---|---|
+| MLP 512-1024-1024-10 | 3.13-3.17 ms | 2.85 ms | 0.90 |
+| Small conv net | 3.26-3.72 ms | 2.77-2.83 ms | 0.80 |
+| Transformer encoder layer (256 wide, 8 x 128) | 13.8-14.4 ms | 14.3-15.1 ms | 1.04 |
+| 2-layer LSTM (128 -> 256) | 12.1 ms | 11.6-12.2 ms | 0.98 |
+| GRU (128 -> 256) | 15.0-15.3 ms | 4.5-4.8 ms | 0.31 |
+| LayerNorm + Linear | 1.40-1.41 ms | 1.20-1.21 ms | 0.86 |
+
+With the warm threads turned off (`OXIDEON_KEEP_WARM_US=0`) the same oxideon steps took 10-20% longer (transformer
+17.4-18.4 ms, MLP 3.4-3.5 ms).
+
 GPU: the same Transformer LM training step on the RTX 4060 Laptop through oxideon's CUDA backend takes 16-18 ms (113-129 k
 tokens/s), about 5x the PyTorch CPU step above. `Module.cuda()` now moves to real CUDA like `Tensor.cuda()` (it used to pick the wgpu backend,
 which made a module moved with `.cuda()` fail on CUDA data).

@@ -19,13 +19,17 @@ def _to_np(x: Any) -> np.ndarray:
     return np.asarray(x, dtype=np.float32)
 
 
-def _to_complex_np(x: Any) -> np.ndarray:
+def _to_complex_np(x: Any, pairs: bool = True) -> np.ndarray:
+    """`x` ready for np.fft. With `pairs` a real array ending in 2 holds (real, imag) pairs, the layout the transforms
+    return (inverse and Hermitian transforms); forward transforms pass False, a real signal being real at any shape."""
     if hasattr(x, "numpy") and callable(x.numpy):
         arr = x.numpy()
         if np.iscomplexobj(arr):
             return arr
+    if not isinstance(x, _Tensor) and np.iscomplexobj(x):
+        return np.asarray(x)  # the float32 cast below dropped the imaginary part
     arr = _to_np(x)
-    if arr.ndim > 0 and arr.shape[-1] == 2:
+    if pairs and arr.ndim > 0 and arr.shape[-1] == 2:
         return arr[..., 0] + 1j * arr[..., 1]
     return arr.astype(np.complex128 if arr.dtype == np.float64 else np.complex64)
 
@@ -90,10 +94,10 @@ def view_as_complex(input: Any) -> Any:
     return input
 
 
-def _as_complex_pair(t: _Tensor) -> Tuple[_Tensor, bool]:
+def _as_complex_pair(t: _Tensor, pairs: bool = True) -> Tuple[_Tensor, bool]:
     if str(t.dtype) in ("c64", "c128"):
         return _Tensor.stack([t.real(), t.imag()], dim=-1), True
-    if t.ndim >= 1 and t.shape[-1] == 2:
+    if pairs and t.ndim >= 1 and t.shape[-1] == 2:
         return t, True
     zeros = _Tensor.zeros(list(t.shape), dtype=t.dtype, device=t.device)
     return _Tensor.stack([t, zeros], dim=-1), False
@@ -149,10 +153,25 @@ def fft(
     dim: int = -1,
     norm: Optional[str] = None,
 ) -> Any:
-    """Computes the 1D discrete Fourier transform of input, returning [..., 2] real-imag representation or ComplexTensor."""
+    """Computes the 1D discrete Fourier transform of input, returning [..., 2] real-imag representation or ComplexTensor.
+
+    A real input is a real signal. Complex input is a c64 / c128 tensor or a ComplexTensor (for (real, imag) pairs, pass
+    `view_as_complex(pairs)`)."""
     if isinstance(input, _Tensor):
-        return _fft_1d_rust(input, n=n, dim=dim, norm=norm, inverse=False)
-    arr = _to_complex_np(input)
+        if input.ndim >= 1 and (dim == -1 or dim == input.ndim - 1) \
+                and str(input.dtype) in ("f16", "bf16", "f32", "f64") and (n is None or int(n) >= 1):
+            # real input: the one-sided transform (half the work, no zero imaginary part stacked on) and the rest of the
+            # spectrum mirrored from it, X[n - j] = conj(X[j]) (a 64 x 4096 transform took 90x the reference's time)
+            n_fft = input.shape[-1] if n is None else int(n)
+            half = rfft(input, n=n_fft, dim=-1, norm=norm)
+            rest = n_fft - half.shape[-2]
+            if rest > 0:
+                tail = half.narrow(-2, 1, rest).flip([half.ndim - 2])
+                tail = _Tensor.cat([tail.narrow(-1, 0, 1), tail.narrow(-1, 1, 1).neg()], dim=-1)
+                half = _Tensor.cat([half, tail], dim=-2)
+            return half
+        return _fft_1d_rust(_as_complex_pair(input, pairs=False)[0], n=n, dim=dim, norm=norm, inverse=False)
+    arr = _to_complex_np(input, pairs=False)
     res = np.fft.fft(arr, n=n, axis=dim, norm=norm)
     return _out_c(res, input, arr)
 
@@ -239,7 +258,7 @@ def fft2(
 ) -> _Tensor:
     """Computes the 2D discrete Fourier transform of input."""
     if isinstance(input, _Tensor):
-        pair, _ = _as_complex_pair(input)
+        pair, _ = _as_complex_pair(input, pairs=False)
         logical_ndim = pair.ndim - 1
         d0 = dim[0] if dim[0] >= 0 else logical_ndim + dim[0]
         d1 = dim[1] if dim[1] >= 0 else logical_ndim + dim[1]
@@ -248,7 +267,7 @@ def fft2(
         s0, s1 = (s[0], s[1]) if s is not None else (None, None)
         out = _fft_1d_rust(pair, n=s1, dim=d1, norm=norm, inverse=False)
         return _fft_1d_rust(out, n=s0, dim=d0, norm=norm, inverse=False)
-    arr = _to_complex_np(input)
+    arr = _to_complex_np(input, pairs=False)
     res = np.fft.fft2(arr, s=s, axes=dim, norm=norm)
     return _out_c(res, input, arr)
 
@@ -310,7 +329,7 @@ def fftn(
     norm: Optional[str] = None,
 ) -> _Tensor:
     """Computes the N-dimensional discrete Fourier transform of input."""
-    arr = _to_complex_np(input)
+    arr = _to_complex_np(input, pairs=False)
     res = np.fft.fftn(arr, s=s, axes=dim, norm=norm)
     return _out_c(res, input, arr)
 

@@ -22,6 +22,30 @@ fn ew_out(n: usize) -> Vec<f32> {
 /// 32K elements took 21 us in parallel against 7.7 us for the reference); per-element libm work keeps `EW_CHUNK`.
 const CHEAP_PAR_MIN: usize = 1 << 18;
 const CHEAP_CHUNK: usize = 1 << 15;
+/// With the pool's workers warm (a parallel op ran within the last millisecond, see [`crate::hot`]) a loop on them costs a
+/// few microseconds instead of a wake-up, so memory-bound ops pay off across threads from two chunks.
+const WARM_PAR_MIN: usize = 2 * CHEAP_CHUNK;
+
+/// A comparison's `n` results: `f(i, out)` fills `out` with those of elements `i..i + out.len()`, in pieces on the warm
+/// threads when large, into a pooled buffer (a parallel `collect` per call made `x > 0` of 1M floats 2.4x the reference).
+fn cmp_fill(n: usize, f: impl Fn(usize, &mut [bool]) + Sync + Send) -> Vec<bool> {
+    let mut out = crate::pool::take::<bool>(n).unwrap_or_else(|| vec![false; n]);
+    #[cfg(feature = "rayon")]
+    if cheap_par(n) {
+        crate::hot::for_chunks_mut(&mut out, CHEAP_CHUNK, |c, o| f(c * CHEAP_CHUNK, o));
+        return out;
+    }
+    if n > 0 {
+        f(0, &mut out);
+    }
+    out
+}
+
+/// Whether a memory-bound op of `n` elements runs across threads: from [`CHEAP_PAR_MIN`] elements, or from [`WARM_PAR_MIN`]
+/// while the pool's workers are warm.
+fn cheap_par(n: usize) -> bool {
+    n >= CHEAP_PAR_MIN || (n >= WARM_PAR_MIN && crate::hot::warm())
+}
 /// Parallel thresholds of the AVX2 transcendental kernels. Waking the pool costs ~20 us here, so `exp` (~0.6 ns per
 /// element on one core) stays on one thread up to ~96K elements (16K took 28.6 us in parallel against 8 us alone);
 /// tanh / sigmoid / gelu / silu (~1.3 ns per element) cross over near 16K, the previous threshold. With the table-driven
@@ -30,6 +54,592 @@ const CHEAP_CHUNK: usize = 1 << 15;
 const SIMD_EXP_PAR_MIN: usize = 96 * 1024;
 const SIMD_TRANSCENDENTAL_PAR_MIN: usize = 16384;
 const SIMD_TANH_SIGMOID_PAR_MIN: usize = 40 * 1024;
+
+/// `(erf(k / 32), erf'(k / 32))` for `k <= 128`.
+static ERF_NODES: std::sync::LazyLock<[[f64; 2]; 129]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|k| {
+        let x = k as f64 / 32.0;
+        [libm::erf(x), std::f64::consts::FRAC_2_SQRT_PI * (-x * x).exp()]
+    }));
+
+/// `erf` of an `f32`: the Taylor series to `h^5` about the nearest node `k / 32` (the derivatives of `exp(-x^2)` are Hermite
+/// polynomials), in `f64` to about 1e-12 and rounded once. Above 4 the `f32` result is 1. A `libm::erf` call per element
+/// was 12x the reference.
+#[inline(always)]
+fn erf_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return x;
+    }
+    let a = (x.abs() as f64).min(4.0);
+    let k = (a * 32.0 + 0.5) as usize;
+    let [e, d] = ERF_NODES[k.min(128)];
+    let (c, h) = (k as f64 / 32.0, a - k as f64 / 32.0);
+    let c2 = c * c;
+    let p4 = (4.0 * c2 * c2 - 12.0 * c2 + 3.0) * (1.0 / 30.0);
+    let p = 1.0 + h * (-c + h * ((2.0 * c2 - 1.0) * (1.0 / 3.0) + h * (c * (3.0 - 2.0 * c2) * (1.0 / 6.0) + h * p4)));
+    ((e + d * h * p) as f32).copysign(x)
+}
+
+/// [`erf_f32`] over a slice, four lanes at a time with table gathers: the same operations in the same order, so the same bits
+/// (`false` without AVX2).
+fn erf_slice(src: &[f32], dst: &mut [f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if super::simd_x86::has_avx2_fma() {
+        // SAFETY: AVX2 was just detected
+        unsafe { erf_avx2(src, dst) };
+        return true;
+    }
+    let _ = (src, dst);
+    false
+}
+
+/// `erf(min(|x|, 4))` of four `f64` lanes: the arithmetic of [`erf_f32`] before its rounding.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn erf_abs_pd(xd: std::arch::x86_64::__m256d) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::*;
+    let table = ERF_NODES.as_ptr().cast::<f64>(); // [e0, d0, e1, d1, ...]
+    let (one, three) = (_mm256_set1_pd(1.0), _mm256_set1_pd(3.0));
+    let (two, four, twelve) = (_mm256_set1_pd(2.0), _mm256_set1_pd(4.0), _mm256_set1_pd(12.0));
+    let (third, sixth, thirtieth) = (_mm256_set1_pd(1.0 / 3.0), _mm256_set1_pd(1.0 / 6.0), _mm256_set1_pd(1.0 / 30.0));
+    let sign = _mm256_set1_pd(-0.0);
+    // min_pd takes the second operand for NaN, so a NaN lane indexes the last node (the callers restore it)
+    let a = _mm256_min_pd(_mm256_andnot_pd(sign, xd), four);
+    let k = _mm256_cvttpd_epi32(_mm256_add_pd(_mm256_mul_pd(a, _mm256_set1_pd(32.0)), _mm256_set1_pd(0.5)));
+    let k = _mm_min_epi32(k, _mm_set1_epi32(128));
+    let at = _mm_slli_epi32::<1>(k);
+    // SAFETY: every gather index is 2k or 2k + 1 with k in 0..=128, inside the 129 pairs
+    let (e, d) = unsafe { (_mm256_i32gather_pd::<8>(table, at), _mm256_i32gather_pd::<8>(table.add(1), at)) };
+    let c = _mm256_mul_pd(_mm256_cvtepi32_pd(k), _mm256_set1_pd(1.0 / 32.0));
+    let h = _mm256_sub_pd(a, c);
+    let c2 = _mm256_mul_pd(c, c);
+    let p4 = _mm256_mul_pd(_mm256_add_pd(_mm256_sub_pd(_mm256_mul_pd(_mm256_mul_pd(four, c2), c2), _mm256_mul_pd(twelve, c2)), three), thirtieth);
+    let t3 = _mm256_add_pd(_mm256_mul_pd(_mm256_mul_pd(c, _mm256_sub_pd(three, _mm256_mul_pd(two, c2))), sixth), _mm256_mul_pd(h, p4));
+    let t2 = _mm256_add_pd(_mm256_mul_pd(_mm256_sub_pd(_mm256_mul_pd(two, c2), one), third), _mm256_mul_pd(h, t3));
+    let t1 = _mm256_add_pd(_mm256_xor_pd(c, sign), _mm256_mul_pd(h, t2));
+    let p = _mm256_add_pd(one, _mm256_mul_pd(h, t1));
+    _mm256_add_pd(e, _mm256_mul_pd(_mm256_mul_pd(d, h), p))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn erf_avx2(src: &[f32], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    let mut i = 0;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n` bounds the load and the store; AVX2 is enabled for this function
+        unsafe {
+            let x = _mm_loadu_ps(src.as_ptr().add(i));
+            let r = _mm256_cvtpd_ps(erf_abs_pd(_mm256_cvtps_pd(x)));
+            // copysign(r, x), and NaN inputs come back as they are
+            let signf = _mm_set1_ps(-0.0);
+            let r = _mm_or_ps(_mm_andnot_ps(signf, r), _mm_and_ps(signf, x));
+            let r = _mm_blendv_ps(r, x, _mm_cmpunord_ps(x, x));
+            _mm_storeu_ps(dst.as_mut_ptr().add(i), r);
+        }
+        i += 4;
+    }
+    for (o, &x) in dst[i..n].iter_mut().zip(&src[i..n]) {
+        *o = erf_f32(x);
+    }
+}
+
+/// `erfc x` for `x <= 2.5` as `1 -+ erf |x|` from the table above (relative error below 1e-8 there); larger `x`, where the
+/// subtraction would cancel, and NaN go to libm. `false` without AVX2.
+fn erfc_slice(src: &[f32], dst: &mut [f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if super::simd_x86::has_avx2_fma() {
+        #[target_feature(enable = "avx2")]
+        unsafe fn wide(src: &[f32], dst: &mut [f32]) {
+            use std::arch::x86_64::*;
+            let n = src.len().min(dst.len());
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` bounds the load and the store; AVX2 is enabled for this function
+                unsafe {
+                    let xd = _mm256_cvtps_pd(_mm_loadu_ps(src.as_ptr().add(i)));
+                    let e = erf_abs_pd(xd);
+                    let one = _mm256_set1_pd(1.0);
+                    // blendv takes the sign bit of xd: negative x (and -0.0) use 1 + erf |x|
+                    let r = _mm256_blendv_pd(_mm256_sub_pd(one, e), _mm256_add_pd(one, e), xd);
+                    _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm256_cvtpd_ps(r));
+                    let slow = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NLE_UQ>(xd, _mm256_set1_pd(2.5)));
+                    if slow != 0 {
+                        for j in i..i + 4 {
+                            if slow & (1 << (j - i)) != 0 {
+                                dst[j] = libm::erfc(f64::from(src[j])) as f32;
+                            }
+                        }
+                    }
+                }
+                i += 4;
+            }
+            for (o, &x) in dst[i..n].iter_mut().zip(&src[i..n]) {
+                *o = libm::erfc(f64::from(x)) as f32;
+            }
+        }
+        // SAFETY: AVX2 was just detected
+        unsafe { wide(src, dst) };
+        return true;
+    }
+    let _ = (src, dst);
+    false
+}
+
+/// `ln(1 + e^x)`, and `x` itself above 20 (and for NaN). Computed in `f64` to about 1e-11 relative (a rounded `f32` `e^x` would
+/// put a full ulp into the logarithm), with no branches or libm calls so a loop over it vectorizes: one `exp` and one `ln_1p`
+/// call per element was 2.3x the reference.
+#[inline(always)]
+#[allow(clippy::manual_clamp)] // `max` / `min` also turn a NaN into a number for the bit arithmetic below
+fn softplus_f32(x: f32) -> f32 {
+    const ROUND: f64 = 6_755_399_441_055_744.0; // 1.5 * 2^52: adding it rounds to an integer held in the low bits
+    const TWO52: f64 = 4_503_599_627_370_496.0;
+    const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+    const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
+    let v = (x as f64).max(-110.0).min(20.0);
+    // e^v = 2^k e^r with |r| <= ln2 / 2
+    let t = v * std::f64::consts::LOG2_E + ROUND;
+    let k = t - ROUND;
+    let r = (v - k * LN2_HI) - k * LN2_LO;
+    let mut p = 1.0 / 362_880.0;
+    for c in [1.0 / 40_320.0, 1.0 / 5_040.0, 1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0] {
+        p = p * r + c;
+    }
+    let y = p * f64::from_bits(t.to_bits().wrapping_add(1023) << 52);
+    // ln(1 + y) = ln(u) + (what rounding 1 + y lost) / u, and ln(u) = e ln2 + 2 atanh((m - 1) / (m + 1))
+    let u = 1.0 + y;
+    let lost = (y - (u - 1.0)) / u;
+    let bits = u.to_bits();
+    let e = bits.wrapping_sub(0x3fe6_a09e_667f_3bcd) >> 52; // u >= 1, so never negative; m is in [sqrt(1/2), sqrt 2)
+    let m = f64::from_bits(bits.wrapping_sub(e << 52));
+    let s = (m - 1.0) / (m + 1.0);
+    let z = s * s;
+    let mut q = 1.0 / 13.0;
+    for c in [1.0 / 11.0, 1.0 / 9.0, 1.0 / 7.0, 1.0 / 5.0, 1.0 / 3.0, 1.0] {
+        q = q * z + c;
+    }
+    let ln = (f64::from_bits(e | TWO52.to_bits()) - TWO52) * std::f64::consts::LN_2 + (2.0 * s * q + lost);
+    if x <= 20.0 {
+        ln as f32
+    } else {
+        x
+    }
+}
+
+pub(crate) fn softplus_slice(src: &[f32], dst: &mut [f32]) {
+    #[inline(always)]
+    fn run(src: &[f32], dst: &mut [f32]) {
+        for (d, &x) in dst.iter_mut().zip(src) {
+            *d = softplus_f32(x);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn wide(src: &[f32], dst: &mut [f32]) {
+            run(src, dst)
+        }
+        if super::simd_x86::has_avx2_fma() {
+            // SAFETY: AVX2 was just detected
+            return unsafe { wide(src, dst) };
+        }
+    }
+    run(src, dst)
+}
+
+#[test]
+fn softplus_f32_is_rounded_from_the_libm_value() {
+    // every 997th f32 (4.3M values, all exponents) plus the edges, against ln_1p(exp(x)) in f64
+    let mut xs: Vec<f32> = (0..=u32::MAX).step_by(997).map(f32::from_bits).collect();
+    xs.extend([0.0, -0.0, 20.0, 20.000002, -87.3, -103.9, -110.0, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN]);
+    let mut got = vec![0.0; xs.len()];
+    softplus_slice(&xs, &mut got);
+    for (&x, &y) in xs.iter().zip(&got) {
+        assert_eq!(y.to_bits(), softplus_f32(x).to_bits(), "vector and scalar differ at {x:?}");
+        if x.is_nan() || x > 20.0 {
+            assert!(y == x || (x.is_nan() && y.is_nan()), "{x:?} -> {y:?}");
+            continue;
+        }
+        let want = (x as f64).exp().ln_1p();
+        let w = want as f32;
+        let ulp = (f32::from_bits(w.to_bits() + 1) - w) as f64;
+        assert!((y as f64 - want).abs() <= 0.5001 * ulp, "{x:?}: {y:?} vs {want:e}");
+    }
+}
+
+/// `ln u` for a positive finite `u`: `e ln2 + 2 atanh((m - 1) / (m + 1))` with the mantissa `m` in `[sqrt(1/2), sqrt 2)`, without
+/// branches. Relative error below 2e-12.
+#[inline(always)]
+fn ln_core(u: f64) -> f64 {
+    const TWO52: u64 = 0x4330_0000_0000_0000;
+    let bits = u.to_bits();
+    let e = (bits.wrapping_sub(0x3fe6_a09e_667f_3bcd) as i64) >> 52; // signed exponent: u may be below 1
+    let m = f64::from_bits(bits.wrapping_sub((e << 52) as u64));
+    let s = (m - 1.0) / (m + 1.0);
+    let z = s * s;
+    let mut q = 1.0 / 13.0;
+    for c in [1.0 / 11.0, 1.0 / 9.0, 1.0 / 7.0, 1.0 / 5.0, 1.0 / 3.0, 1.0] {
+        q = q * z + c;
+    }
+    let ef = f64::from_bits(((e + 1024) as u64) | TWO52) - 4_503_599_627_370_496.0 - 1024.0;
+    ef * std::f64::consts::LN_2 + 2.0 * s * q
+}
+
+/// `ln(1 + v)` for `v > -1`: the logarithm of the rounded `1 + v` plus what the rounding lost.
+#[inline(always)]
+fn log1p_core(v: f64) -> f64 {
+    let u = 1.0 + v;
+    ln_core(u) + (v - (u - 1.0)) / u
+}
+
+/// `atanh x = ln(1 + 2|x| / (1 - |x|)) / 2` with the sign of `x`; `|x| = 1` gives inf, beyond it NaN.
+#[inline(always)]
+fn atanh_f32(x: f32) -> f32 {
+    let a = (x as f64).abs();
+    let r = (0.5 * log1p_core(2.0 * a / (1.0 - a))) as f32;
+    let r = if a == 1.0 { f32::INFINITY } else { r };
+    let r = if a <= 1.0 { r } else { f32::NAN };
+    r.copysign(x)
+}
+
+/// `ln(p / (1 - p))` of `p` clamped to `[lo, hi]` (pass infinities for no clamp). Near one half it is `ln(1 + (2p - 1) / (1 - p))`,
+/// which keeps the small result accurate. Outside `[0, 1]` and NaN give NaN.
+#[inline(always)]
+#[allow(clippy::manual_clamp)]
+fn logit_f32(p: f32, lo: f64, hi: f64) -> f32 {
+    let x = (p as f64).max(lo).min(hi);
+    let d = 1.0 - x;
+    let mid = (x > 0.25) & (x < 0.75);
+    let v = (2.0 * x - 1.0) / d;
+    let u = if mid { 1.0 + v } else { x / d };
+    let lost = if mid { (v - (u - 1.0)) / u } else { 0.0 };
+    let r = (ln_core(u) + lost) as f32;
+    let r = if x == 0.0 { f32::NEG_INFINITY } else { r };
+    let r = if x == 1.0 { f32::INFINITY } else { r };
+    if (x >= 0.0) & (x <= 1.0) & !p.is_nan() {
+        r
+    } else {
+        f32::NAN
+    }
+}
+
+/// [`logit_f32`] of a slice (`false` without AVX2).
+pub(crate) fn logit_slice(src: &[f32], dst: &mut [f32], eps: Option<f64>) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if super::simd_x86::has_avx2_fma() {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn wide(src: &[f32], dst: &mut [f32], lo: f64, hi: f64) {
+            for (d, &x) in dst.iter_mut().zip(src) {
+                *d = logit_f32(x, lo, hi);
+            }
+        }
+        let (lo, hi) = eps.map_or((f64::NEG_INFINITY, f64::INFINITY), |e| (e, 1.0 - e));
+        // SAFETY: AVX2 and FMA were just detected
+        unsafe { wide(src, dst, lo, hi) };
+        return true;
+    }
+    let _ = (src, dst, eps);
+    false
+}
+
+/// `x^y` in `f64` as `exp(y ln x)`, and whether the caller has to redo it with libm: `x` not a positive finite number, `y` not
+/// finite, a result outside the normal f32 range, or one so close to the midpoint of two f32 values that the last f64 bits decide
+/// the rounding.
+#[inline(always)]
+#[allow(clippy::manual_clamp)]
+fn pow_core(x: f32, y: f32) -> (f32, bool) {
+    const ROUND: f64 = 6_755_399_441_055_744.0;
+    const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+    const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
+    let v = (y as f64 * ln_core(x as f64)).max(-708.0).min(709.0);
+    let t = v * std::f64::consts::LOG2_E + ROUND;
+    let k = t - ROUND;
+    let r = (v - k * LN2_HI) - k * LN2_LO;
+    let mut q = 1.0 / 479_001_600.0;
+    for c in [1.0 / 39_916_800.0, 1.0 / 3_628_800.0, 1.0 / 362_880.0, 1.0 / 40_320.0, 1.0 / 5_040.0, 1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0] {
+        q = q * r + c;
+    }
+    let z = f64::from_bits(t.to_bits().wrapping_add(1023) << 52) * (1.0 + r * q);
+    // the 29 bits below f32 precision, within 2^20 of the halfway pattern
+    let near_tie = (z.to_bits() & 0x1FFF_FFFF).wrapping_sub(0x1000_0000 - (1 << 20)) < (2 << 20);
+    let slow = !((x > 0.0) & (x < f32::INFINITY) & (y.abs() < f32::INFINITY) & (z >= f32::MIN_POSITIVE as f64)) | near_tie;
+    (z as f32, slow)
+}
+
+#[inline(always)]
+fn pow_blocks(x: &[f32], y: impl Fn(usize) -> f32, dst: &mut [f32]) {
+    for (b, (d, x)) in dst.chunks_mut(64).zip(x.chunks(64)).enumerate() {
+        let mut slow = [false; 64];
+        let mut any = false;
+        for (i, ((d, &x), flag)) in d.iter_mut().zip(x).zip(&mut slow).enumerate() {
+            let (r, s) = pow_core(x, y(b * 64 + i));
+            *d = r;
+            *flag = s;
+            any |= s;
+        }
+        if any {
+            for (i, ((d, &x), &s)) in d.iter_mut().zip(x).zip(&slow).enumerate() {
+                if s {
+                    *d = (x as f64).powf(y(b * 64 + i) as f64) as f32;
+                }
+            }
+        }
+    }
+}
+
+/// `x[i]^y[i]` (or `x[i]^y[0]` for a one-element `y`), correctly rounded. `false` without AVX2.
+fn pow_slice(x: &[f32], y: &[f32], dst: &mut [f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if super::simd_x86::has_avx2_fma() {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn wide(x: &[f32], y: &[f32], dst: &mut [f32]) {
+            if let [e] = *y {
+                pow_blocks(x, |_| e, dst);
+            } else {
+                let y = &y[..x.len()];
+                pow_blocks(x, |i| y[i], dst);
+            }
+        }
+        // SAFETY: AVX2 and FMA were just detected
+        unsafe { wide(x, y, dst) };
+        return true;
+    }
+    let _ = (x, y, dst);
+    false
+}
+
+/// [`pow_slice`] into a new buffer, on the warm workers for large inputs.
+fn pow_vec(x: &[f32], y: &[f32]) -> Vec<f32> {
+    let mut out = crate::pool::take::<f32>(x.len()).unwrap_or_else(|| vec![0.0; x.len()]);
+    #[cfg(feature = "rayon")]
+    if x.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
+        crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+            let n = o.len();
+            let y = if y.len() == 1 { y } else { &y[i * 8192..][..n] };
+            pow_slice(&x[i * 8192..][..n], y, o);
+        });
+        return out;
+    }
+    pow_slice(x, y, &mut out);
+    out
+}
+
+/// `ln(1 + x)` for f32 `x`, evaluated in `f64` without branches or library calls (so a loop over it vectorizes) and rounded once.
+/// `1 + x` is split into its rounded value `u` and what the rounding lost; `ln u = e ln2 + 2 atanh((m - 1) / (m + 1))` with the
+/// mantissa `m` in `[sqrt(1/2), sqrt 2)`. -1 gives -inf, below -1 and NaN give NaN, +inf stays +inf.
+#[inline(always)]
+#[allow(clippy::manual_clamp)]
+fn log1p_f32(x: f32) -> f32 {
+    let ln = log1p_core((x as f64).max(-0.999_999_99)) as f32;
+    if x.is_nan() || x < -1.0 {
+        f32::NAN
+    } else if x == -1.0 {
+        f32::NEG_INFINITY
+    } else if x == f32::INFINITY {
+        x
+    } else {
+        ln
+    }
+}
+
+/// `e^x - 1` for f32 `x`, in `f64` without branches: `x = k ln2 + r`, `e^r - 1` as `r` times a Taylor series (no cancellation for
+/// small `r`), and `2^k (e^r - 1) + (2^k - 1)`. Overflow gives +inf, large negative `x` gives -1, NaN stays NaN.
+#[inline(always)]
+#[allow(clippy::manual_clamp)]
+fn expm1_f32(x: f32) -> f32 {
+    const ROUND: f64 = 6_755_399_441_055_744.0;
+    const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+    const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
+    let v = (x as f64).max(-40.0).min(89.0);
+    let t = v * std::f64::consts::LOG2_E + ROUND;
+    let k = t - ROUND;
+    let r = (v - k * LN2_HI) - k * LN2_LO;
+    let mut q = 1.0 / 479_001_600.0;
+    for c in [1.0 / 39_916_800.0, 1.0 / 3_628_800.0, 1.0 / 362_880.0, 1.0 / 40_320.0, 1.0 / 5_040.0, 1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0] {
+        q = q * r + c;
+    }
+    let scale = f64::from_bits(t.to_bits().wrapping_add(1023) << 52);
+    let y = (scale * (r * q) + (scale - 1.0)) as f32;
+    if x.is_nan() {
+        x
+    } else {
+        y
+    }
+}
+
+/// `tan` for f32 `x` with `|x| <= 1e5`, in `f64`: Cody-Waite reduction by pi/2 in three parts (`n` below 2^16 keeps the products
+/// exact), Taylor series for the sine and cosine of the remainder (`|r| <= pi/4`), and one division, `sin / cos` for even `n`
+/// and `-cos / sin` for odd.
+#[inline(always)]
+#[allow(clippy::manual_clamp)]
+fn tan_small_f32(x: f32) -> f32 {
+    const ROUND: f64 = 6_755_399_441_055_744.0;
+    const PIO2_1: f64 = 1.570_796_326_734_125_6;
+    const PIO2_2: f64 = 6.077_100_506_303_966e-11;
+    const PIO2_3: f64 = 2.022_266_248_711_166_5e-21;
+    const PIO2_3T: f64 = 8.478_427_660_368_9e-32;
+    let xd = x as f64;
+    let t = xd * std::f64::consts::FRAC_2_PI + ROUND;
+    let n = t - ROUND;
+    let r = (((xd - n * PIO2_1) - n * PIO2_2) - n * PIO2_3) - n * PIO2_3T;
+    let z = r * r;
+    let mut sp = 1.0 / 355_687_428_096_000.0; // 1/17!
+    for c in [-1.0 / 1_307_674_368_000.0, 1.0 / 6_227_020_800.0, -1.0 / 39_916_800.0, 1.0 / 362_880.0, -1.0 / 5_040.0, 1.0 / 120.0, -1.0 / 6.0, 1.0] {
+        sp = sp * z + c;
+    }
+    let sin = r * sp;
+    let mut cp = -1.0 / 6_402_373_705_728_000.0; // -1/18!
+    for c in [1.0 / 20_922_789_888_000.0, -1.0 / 87_178_291_200.0, 1.0 / 479_001_600.0, -1.0 / 3_628_800.0, 1.0 / 40_320.0, -1.0 / 720.0, 1.0 / 24.0, -0.5, 1.0] {
+        cp = cp * z + c;
+    }
+    let odd = (t.to_bits() & 1) != 0;
+    let (num, den) = if odd { (-cp, sin) } else { (sin, cp) };
+    (num / den) as f32
+}
+
+macro_rules! wide_map {
+    ($name:ident, $f:ident) => {
+        /// `f32` slice map vectorized under AVX2 (`false` without it, which `f32_named_unary` has already ruled out).
+        #[cfg(target_arch = "x86_64")]
+        fn $name(src: &[f32], dst: &mut [f32]) -> bool {
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn wide(src: &[f32], dst: &mut [f32]) {
+                for (d, &x) in dst.iter_mut().zip(src) {
+                    *d = $f(x);
+                }
+            }
+            if super::simd_x86::has_avx2_fma() {
+                // SAFETY: AVX2 and FMA were just detected
+                unsafe { wide(src, dst) };
+                return true;
+            }
+            false
+        }
+    };
+}
+wide_map!(log1p_slice, log1p_f32);
+wide_map!(atanh_slice, atanh_f32);
+wide_map!(expm1_slice, expm1_f32);
+wide_map!(tan_small_slice, tan_small_f32);
+
+/// `tan` of an f32 slice: the vector kernel when every element is within 1e5 (NaN and infinities fail the test too), else libm per
+/// element.
+fn tan_slice(src: &[f32], dst: &mut [f32]) -> bool {
+    if src.iter().all(|x| x.abs() <= 1e5) {
+        return tan_small_slice(src, dst);
+    }
+    for (d, &x) in dst.iter_mut().zip(src) {
+        *d = if x.abs() <= 1e5 { tan_small_f32(x) } else { f64::from(x).tan() as f32 };
+    }
+    true
+}
+
+#[test]
+fn atanh_logit_erfc_pow_f32_are_rounded_from_the_libm_value() {
+    let mut xs: Vec<f32> = (0..=u32::MAX).step_by(1499).map(f32::from_bits).collect();
+    xs.extend([0.0, -0.0, 0.5, 0.50000006, 0.49999997, 1.0, -1.0, 0.99999994, 1.0000001, 2.5, 2.5000002, -10.0, 10.0, 1e-45, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+    let mut s = 0x2545_f491u32;
+    for _ in 0..200_000 {
+        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        xs.push((s >> 8) as f32 / (1 << 24) as f32); // [0, 1)
+    }
+    let check = |name: &str, got: &[f32], want: &dyn Fn(usize) -> f64| {
+        let mut off = 0usize;
+        for (i, &y) in got.iter().enumerate() {
+            let (exact, w) = (want(i), want(i) as f32);
+            if w.is_nan() {
+                assert!(y.is_nan(), "{name}({:?}) = {y:?}, want NaN", xs[i]);
+            } else if w.is_infinite() || y.is_infinite() {
+                assert_eq!(y, w, "{name}({:?})", xs[i]);
+            } else if y != w {
+                let ulp = (f32::from_bits(w.abs().to_bits() + 1) - w.abs()) as f64;
+                assert!((y as f64 - exact).abs() <= 0.5001 * ulp, "{name}({:?}) = {y:?}, want {w:?}", xs[i]);
+                off += 1;
+            }
+        }
+        assert!(off * 10_000 <= got.len(), "{name}: {off} of {} results are not the correctly rounded value", got.len());
+    };
+    let mut got = vec![0.0; xs.len()];
+    if !atanh_slice(&xs, &mut got) {
+        return;
+    }
+    check("atanh", &got, &|i| (xs[i] as f64).atanh());
+    assert!(erfc_slice(&xs, &mut got));
+    check("erfc", &got, &|i| libm::erfc(xs[i] as f64));
+    for eps in [None, Some(1e-6), Some(0.7)] {
+        assert!(logit_slice(&xs, &mut got, eps));
+        check("logit", &got, &|i| {
+            let p = xs[i] as f64;
+            let p = match eps {
+                Some(e) if !p.is_nan() => p.max(e).min(1.0 - e),
+                _ => p,
+            };
+            // written so that the reference is accurate near one half too
+            if p > 0.25 && p < 0.75 { ((2.0 * p - 1.0) / (1.0 - p)).ln_1p() } else { (p / (1.0 - p)).ln() }
+        });
+    }
+    // pow is redone by libm wherever rounding could differ, so it must match to the bit
+    let ys: Vec<f32> = xs.iter().enumerate().map(|(i, _)| match i % 5 {
+        0 => 2.0,
+        1 => 0.5,
+        2 => xs[(i * 7919) % xs.len()],
+        3 => (i % 23) as f32 - 11.0,
+        _ => (i % 1000) as f32 / 97.0 - 5.0,
+    }).collect();
+    let bases: Vec<f32> = xs.iter().enumerate().map(|(i, &x)| if i % 3 == 0 { 1.0 + x.abs().fract() / 1024.0 } else { x }).collect();
+    assert!(pow_slice(&bases, &ys, &mut got));
+    for i in 0..bases.len() {
+        let w = (bases[i] as f64).powf(ys[i] as f64) as f32;
+        assert!(got[i].to_bits() == w.to_bits() || (got[i].is_nan() && w.is_nan()), "pow({:?}, {:?}) = {:?}, want {w:?}", bases[i], ys[i], got[i]);
+    }
+}
+
+#[test]
+fn erf_vector_kernel_matches_the_scalar_one() {
+    let mut xs: Vec<f32> = (0..=u32::MAX).step_by(1499).map(f32::from_bits).collect();
+    xs.extend([0.0, -0.0, 3.99, 4.0, 4.01, -4.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MAX, 1e-45, -1e-45, 1.0]);
+    let mut got = vec![0.0; xs.len()];
+    if !erf_slice(&xs, &mut got) {
+        return;
+    }
+    for (&x, &y) in xs.iter().zip(&got) {
+        let want = erf_f32(x);
+        assert!(y.to_bits() == want.to_bits() || (y.is_nan() && want.is_nan()), "erf({x:?}) = {y:?}, scalar {want:?}");
+    }
+}
+
+#[test]
+fn log1p_expm1_tan_f32_are_rounded_from_the_libm_value() {
+    // every 1499th f32 (2.9M values, all exponents) plus the edges, against the f64 library value
+    let mut xs: Vec<f32> = (0..=u32::MAX).step_by(1499).map(f32::from_bits).collect();
+    xs.extend([0.0, -0.0, 1.0, -1.0, -0.99999994, 1e-30, -1e-30, 88.7, 88.73, 89.0, -17.5, -100.0, 1e5, -1e5, 1e5 + 1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MAX, f32::MIN]);
+    let check = |name: &str, f: fn(&[f32], &mut [f32]) -> bool, want: fn(f64) -> f64| {
+        let mut got = vec![0.0; xs.len()];
+        if !f(&xs, &mut got) {
+            return;
+        }
+        let mut off = 0usize;
+        for (&x, &y) in xs.iter().zip(&got) {
+            let w = want(x as f64) as f32;
+            if w.is_nan() {
+                assert!(y.is_nan(), "{name}({x:?}) = {y:?}, want NaN");
+            } else if w.is_infinite() || y.is_infinite() {
+                assert_eq!(y, w, "{name}({x:?})");
+            } else if y != w {
+                // a result within a hair of a rounding tie may land on the other side
+                let ulp = (f32::from_bits(w.abs().to_bits() + 1) - w.abs()) as f64;
+                assert!((y as f64 - want(x as f64)).abs() <= 0.5001 * ulp, "{name}({x:?}) = {y:?}, want {w:?}");
+                off += 1;
+            }
+        }
+        assert!(off * 10_000 <= xs.len(), "{name}: {off} of {} results are not the correctly rounded value", xs.len());
+    };
+    check("log1p", log1p_slice, f64::ln_1p);
+    check("expm1", expm1_slice, f64::exp_m1);
+    check("tan", tan_slice, f64::tan);
+}
 
 /// `out[i] = f(a[i])` with `f` monomorphized per call site, so each operation gets its own vectorized loop.
 #[inline]
@@ -43,8 +653,11 @@ fn f32_map_par(a: &[f32], f: impl Fn(f32) -> f32 + Sync, par_min: usize, chunk: 
     let mut out = ew_out(a.len());
     let kernel = |(o, a): (&mut [f32], &[f32])| o.iter_mut().zip(a).for_each(|(o, &x)| *o = f(x));
     #[cfg(feature = "rayon")]
-    if a.len() >= par_min {
-        out.par_chunks_mut(chunk).zip(a.par_chunks(chunk)).for_each(kernel);
+    if a.len() >= par_min || (par_min == CHEAP_PAR_MIN && cheap_par(a.len())) {
+        crate::hot::for_chunks_mut(&mut out[..], chunk, |i, o| {
+            let n = o.len();
+            kernel((o, &a[i * chunk..][..n]))
+        });
         return out;
     }
     #[cfg(not(feature = "rayon"))]
@@ -62,11 +675,122 @@ fn f32_zip(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32>
     let kernel = |((o, a), b): ((&mut [f32], &[f32]), &[f32])| o.iter_mut().zip(a).zip(b).for_each(|((o, &x), &y)| *o = f(x, y));
     #[cfg(feature = "rayon")]
     if n > EW_CHUNK {
-        out.par_chunks_mut(EW_CHUNK).zip(a.par_chunks(EW_CHUNK)).zip(b.par_chunks(EW_CHUNK)).for_each(kernel);
+        crate::hot::for_chunks_mut(&mut out[..], EW_CHUNK, |i, o| {
+            let n = o.len();
+            kernel(((o, &a[i * EW_CHUNK..][..n]), &b[i * EW_CHUNK..][..n]))
+        });
         return out;
     }
     kernel(((&mut out, a), b));
     out
+}
+
+/// Product of an `f32` slice with eight independent accumulators (a single running product is bound by multiply latency).
+fn prod_f32(s: &[f32]) -> f32 {
+    let mut acc = [1.0f32; 8];
+    let mut chunks = s.chunks_exact(8);
+    for c in &mut chunks {
+        for k in 0..8 {
+            acc[k] *= c[k];
+        }
+    }
+    chunks.remainder().iter().fold(acc.iter().product::<f32>(), |p, &v| p * v)
+}
+
+/// Elementwise `f32` functions with an AVX2 kernel but no [`UnaryOp`] (the callers' f64 map is several times slower): `name`
+/// is the op's name, `src` a contiguous slice. `None` when there is no kernel for `name` or the CPU lacks AVX2.
+pub(crate) fn f32_named_unary(name: &str, src: &[f32]) -> Option<Vec<f32>> {
+    if !super::simd_x86::has_avx2_fma() {
+        return None;
+    }
+    let kernel: fn(&[f32], &mut [f32]) -> bool = match name {
+        "log2" => |s, d| super::simd_x86::ln_f32_slice(s, d, 1),
+        "log10" => |s, d| super::simd_x86::ln_f32_slice(s, d, 2),
+        "log1p" => log1p_slice,
+        "atanh" => atanh_slice,
+        "erfc" => erfc_slice,
+        "expm1" => expm1_slice,
+        "tan" => tan_slice,
+        "atan" => |s, d| super::simd_x86::atan_family_f32_slice(s, d, 0),
+        "asin" => |s, d| super::simd_x86::atan_family_f32_slice(s, d, 1),
+        "acos" => |s, d| super::simd_x86::atan_family_f32_slice(s, d, 2),
+        "trunc" => |s, d| super::simd_x86::round_f32_slice(s, d, 3),
+        "frac" => |s, d| {
+            let ok = super::simd_x86::round_f32_slice(s, d, 3);
+            d.iter_mut().zip(s).for_each(|(o, &x)| *o = x - *o);
+            ok
+        },
+        _ => return None,
+    };
+    Some(f32_kernel_map(src, |s, d| {
+        kernel(s, d);
+    }))
+}
+
+/// A slice kernel over a new buffer, on the warm workers for large inputs.
+pub(crate) fn f32_kernel_map(src: &[f32], kernel: impl Fn(&[f32], &mut [f32]) + Sync) -> Vec<f32> {
+    let mut out = crate::pool::take::<f32>(src.len()).unwrap_or_else(|| vec![0.0; src.len()]);
+    #[cfg(feature = "rayon")]
+    if src.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
+        crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+            kernel(&src[i * 8192..][..o.len()], o);
+        });
+        return out;
+    }
+    kernel(src, &mut out);
+    out
+}
+
+/// `lhs op rhs` for same-shape contiguous `f32` operands, or one contiguous operand against a broadcast scalar, as 0 / 1 bytes
+/// from the AVX2 compare kernel (parallel for large inputs); `None` when the layouts or the CPU do not fit.
+fn f32_cmp_fast(a: &[f32], la: &Layout, b: &[f32], lb: &Layout, op: CmpOp) -> Option<CpuStorage> {
+    if !super::simd_x86::has_avx2_fma() {
+        return None;
+    }
+    let n: usize = la.shape().iter().product();
+    if n == 0 {
+        return None;
+    }
+    let code = |op: CmpOp| match op {
+        CmpOp::Eq => 0u8,
+        CmpOp::Ne => 1,
+        CmpOp::Lt => 2,
+        CmpOp::Le => 3,
+        CmpOp::Gt => 4,
+        CmpOp::Ge => 5,
+    };
+    let (x, y, s, code) = match (la.contiguous_range_in(a.len()), lb.contiguous_range_in(b.len())) {
+        (Some(ra), Some(rb)) => (&a[ra], Some(&b[rb]), 0.0f32, code(op)),
+        (Some(ra), None) if lb.strides().iter().all(|&st| st == 0) => (&a[ra], None, *b.get(lb.offset())?, code(op)),
+        (None, Some(rb)) if la.strides().iter().all(|&st| st == 0) => {
+            // `scalar op y` is `y swapped-op scalar`
+            let swapped = match op {
+                CmpOp::Lt => CmpOp::Gt,
+                CmpOp::Le => CmpOp::Ge,
+                CmpOp::Gt => CmpOp::Lt,
+                CmpOp::Ge => CmpOp::Le,
+                o => o,
+            };
+            (&b[rb], None, *a.get(la.offset())?, code(swapped))
+        }
+        _ => return None,
+    };
+    if x.len() != n || y.is_some_and(|y| y.len() != n) {
+        return None;
+    }
+    let mut out = crate::pool::take::<bool>(n).unwrap_or_else(|| vec![false; n]);
+    // SAFETY: `bool` is one byte and the kernel writes only 0 or 1
+    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n) };
+    #[cfg(feature = "rayon")]
+    if cheap_par(n) {
+        crate::hot::for_chunks_mut(bytes, CHEAP_CHUNK, |c, o| {
+            let (lo, hi) = (c * CHEAP_CHUNK, c * CHEAP_CHUNK + o.len());
+            super::simd_x86::cmp_f32_slice(&x[lo..hi], y.map(|y| &y[lo..hi]), s, o, code);
+        });
+        return Some(CpuStorage::Bool(out));
+    }
+    super::simd_x86::cmp_f32_slice(x, y, s, bytes, code);
+    Some(CpuStorage::Bool(out))
 }
 
 /// Contiguous `f32` unary operation. The `match` is outside the loops: every arm instantiates [`f32_map`] with a constant
@@ -83,6 +807,13 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             f32_map_par(a, |x| eval_unary_f32(x, $e), CHEAP_PAR_MIN, CHEAP_CHUNK)
         };
     }
+    // bound by the divide / square-root unit (~0.17 ns per element), not by memory: threads from the `exp` threshold (on one
+    // thread `sqrt` and `1 / x` of 256x512 were 2x and 3x the reference)
+    macro_rules! divider {
+        ($e:expr) => {
+            f32_map_par(a, |x| eval_unary_f32(x, $e), SIMD_EXP_PAR_MIN, 8192)
+        };
+    }
     match op {
         UnaryOp::Neg => cheap!(UnaryOp::Neg),
         UnaryOp::Abs => cheap!(UnaryOp::Abs),
@@ -92,7 +823,8 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 #[cfg(feature = "rayon")]
                 if a.len() >= SIMD_EXP_PAR_MIN {
-                    out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
+                    crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                        let s = &a[i * 8192..][..o.len()];
                         super::simd_x86::exp_f32_slice(s, o);
                     });
                     return out;
@@ -102,17 +834,46 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             }
             arm!(UnaryOp::Exp)
         }
-        UnaryOp::Ln => arm!(UnaryOp::Ln),
-        UnaryOp::Sqrt => cheap!(UnaryOp::Sqrt),
+        UnaryOp::Ln => {
+            if super::simd_x86::has_avx2_fma() {
+                let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
+                #[cfg(feature = "rayon")]
+                if a.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
+                    crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                        super::simd_x86::ln_f32_slice(&a[i * 8192..][..o.len()], o, 0);
+                    });
+                    return out;
+                }
+                super::simd_x86::ln_f32_slice(a, &mut out, 0);
+                return out;
+            }
+            arm!(UnaryOp::Ln)
+        }
+        UnaryOp::Sqrt => divider!(UnaryOp::Sqrt),
         UnaryOp::Rsqrt => arm!(UnaryOp::Rsqrt),
-        UnaryOp::Sin => arm!(UnaryOp::Sin),
-        UnaryOp::Cos => arm!(UnaryOp::Cos),
+        UnaryOp::Sin | UnaryOp::Cos => {
+            let cos = matches!(op, UnaryOp::Cos);
+            if super::simd_x86::has_avx2_fma() {
+                let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
+                #[cfg(feature = "rayon")]
+                if a.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
+                    crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                        super::simd_x86::sincos_f32_slice(&a[i * 8192..][..o.len()], o, cos);
+                    });
+                    return out;
+                }
+                super::simd_x86::sincos_f32_slice(a, &mut out, cos);
+                return out;
+            }
+            arm!(op)
+        }
         UnaryOp::Tanh => {
             if super::simd_x86::has_avx2_fma() {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 #[cfg(feature = "rayon")]
                 if a.len() >= SIMD_TANH_SIGMOID_PAR_MIN {
-                    out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
+                    crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                        let s = &a[i * 8192..][..o.len()];
                         super::simd_x86::tanh_f32_slice(s, o);
                     });
                     return out;
@@ -127,7 +888,8 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 #[cfg(feature = "rayon")]
                 if a.len() >= SIMD_TANH_SIGMOID_PAR_MIN {
-                    out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
+                    crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                        let s = &a[i * 8192..][..o.len()];
                         super::simd_x86::sigmoid_f32_slice(s, o);
                     });
                     return out;
@@ -141,8 +903,9 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             if super::simd_x86::has_avx2_fma() {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 #[cfg(feature = "rayon")]
-                if a.len() >= CHEAP_PAR_MIN {
-                    out.par_chunks_mut(CHEAP_CHUNK).zip(a.par_chunks(CHEAP_CHUNK)).for_each(|(o, s)| {
+                if cheap_par(a.len()) {
+                    crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |i, o| {
+                        let s = &a[i * CHEAP_CHUNK..][..o.len()];
                         super::simd_x86::relu_f32_slice(s, o);
                     });
                     return out;
@@ -160,7 +923,8 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
                 let fast = crate::gemm::precision_mode() == crate::gemm::PrecisionMode::Fastest;
                 #[cfg(feature = "rayon")]
                 if a.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
-                    out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
+                    crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                        let s = &a[i * 8192..][..o.len()];
                         super::simd_x86::gelu_f32_slice(s, o, fast);
                     });
                     return out;
@@ -175,7 +939,8 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
                 let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
                 #[cfg(feature = "rayon")]
                 if a.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
-                    out.par_chunks_mut(8192).zip(a.par_chunks(8192)).for_each(|(o, s)| {
+                    crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                        let s = &a[i * 8192..][..o.len()];
                         super::simd_x86::silu_f32_slice(s, o);
                     });
                     return out;
@@ -186,20 +951,75 @@ fn f32_unary_contiguous(a: &[f32], op: UnaryOp) -> Vec<f32> {
             arm!(UnaryOp::Silu)
         }
         UnaryOp::Elu(s) => arm!(UnaryOp::Elu(s)),
-        UnaryOp::Softplus => arm!(UnaryOp::Softplus),
+        UnaryOp::Softplus => {
+            let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
+            #[cfg(feature = "rayon")]
+            if a.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
+                crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| softplus_slice(&a[i * 8192..][..o.len()], o));
+                return out;
+            }
+            softplus_slice(a, &mut out);
+            out
+        }
         UnaryOp::Square => cheap!(UnaryOp::Square),
-        UnaryOp::Recip => cheap!(UnaryOp::Recip),
-        UnaryOp::Floor => cheap!(UnaryOp::Floor),
-        UnaryOp::Ceil => cheap!(UnaryOp::Ceil),
-        UnaryOp::Round => cheap!(UnaryOp::Round),
-        UnaryOp::Erf => arm!(UnaryOp::Erf),
+        UnaryOp::Recip => divider!(UnaryOp::Recip),
+        UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round => {
+            let mode = match op { UnaryOp::Floor => 0u8, UnaryOp::Ceil => 1, _ => 2 };
+            if super::simd_x86::has_avx2_fma() {
+                let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
+                #[cfg(feature = "rayon")]
+                if cheap_par(a.len()) {
+                    crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |i, o| {
+                        let s = &a[i * CHEAP_CHUNK..][..o.len()];
+                        super::simd_x86::round_f32_slice(s, o, mode);
+                    });
+                    return out;
+                }
+                super::simd_x86::round_f32_slice(a, &mut out, mode);
+                return out;
+            }
+            cheap!(op)
+        }
+        UnaryOp::Erf => {
+            if super::simd_x86::has_avx2_fma() {
+                let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
+                #[cfg(feature = "rayon")]
+                if a.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
+                    crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                        erf_slice(&a[i * 8192..][..o.len()], o);
+                    });
+                    return out;
+                }
+                erf_slice(a, &mut out);
+                return out;
+            }
+            arm!(UnaryOp::Erf)
+        }
         // the common integer powers as multiplications (they vectorize; `powf` is a libm call per element)
-        UnaryOp::Powf(p) if p == 2.0 => cheap!(UnaryOp::Square),
-        UnaryOp::Powf(p) if p == -1.0 => cheap!(UnaryOp::Recip),
+        UnaryOp::Powf(2.0) => cheap!(UnaryOp::Square),
+        UnaryOp::Powf(-1.0) => cheap!(UnaryOp::Recip),
+        // any other exponent: `exp(y ln x)` vectorized (2, 3 and the reciprocals keep their multiplications)
+        UnaryOp::Powf(p) if ![1.0, 2.0, 3.0, -1.0, -2.0].contains(&p) && super::simd_x86::has_avx2_fma() => pow_vec(a, &[p as f32]),
         UnaryOp::Powf(p) => arm!(UnaryOp::Powf(p)),
         UnaryOp::AddScalar(v) => cheap!(UnaryOp::AddScalar(v)),
         UnaryOp::MulScalar(v) => cheap!(UnaryOp::MulScalar(v)),
-        UnaryOp::Clamp(lo, hi) => cheap!(UnaryOp::Clamp(lo, hi)),
+        UnaryOp::Clamp(lo, hi) => {
+            if super::simd_x86::has_avx2_fma() {
+                let (l, h) = (lo as f32, hi as f32);
+                let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
+                #[cfg(feature = "rayon")]
+                if cheap_par(a.len()) {
+                    crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |i, o| {
+                        let s = &a[i * CHEAP_CHUNK..][..o.len()];
+                        super::simd_x86::clamp_f32_slice(s, o, l, h);
+                    });
+                    return out;
+                }
+                super::simd_x86::clamp_f32_slice(a, &mut out, l, h);
+                return out;
+            }
+            cheap!(UnaryOp::Clamp(lo, hi))
+        }
         UnaryOp::LogicalNot => cheap!(UnaryOp::LogicalNot),
     }
 }
@@ -233,7 +1053,7 @@ fn reduce_middle<T: Copy + Default + Send + Sync>(
         }
     };
     if pre * red * post >= 1 << 15 {
-        out.par_chunks_mut(post).enumerate().for_each(|(p, d)| body(p, d));
+        crate::hot::for_chunks_mut(&mut out, post, body);
     } else {
         for (p, d) in out.chunks_mut(post).enumerate() {
             body(p, d);
@@ -250,17 +1070,117 @@ fn leading_block(outer: usize) -> usize {
     ((outer / (2 * threads).max(1)) / 16 * 16).clamp(64, 256).min(outer).max(1)
 }
 
+/// The maximum of a non-empty slice, or `None` when an element is infinite or NaN. Eight compare-select lanes (one running
+/// max is a serial chain, and without fast-math the compiler will not reorder it into vectors).
+pub(crate) fn finite_max_f32(v: &[f32]) -> Option<f32> {
+    let mut mx = [f32::NEG_INFINITY; 8];
+    let mut bad = 0u32;
+    let c8 = v.chunks_exact(8);
+    let rem = c8.remainder();
+    for c in c8 {
+        for k in 0..8 {
+            mx[k] = if c[k] > mx[k] { c[k] } else { mx[k] };
+            bad |= u32::from(c[k].to_bits() & 0x7f80_0000 == 0x7f80_0000);
+        }
+    }
+    let mut m = mx.iter().fold(f32::NEG_INFINITY, |m, &x| if x > m { x } else { m });
+    for &x in rem {
+        m = if x > m { x } else { m };
+        bad |= u32::from(x.to_bits() & 0x7f80_0000 == 0x7f80_0000);
+    }
+    (bad == 0).then_some(m)
+}
+
 /// [`add_f32_into_f64`] over a whole matrix, in parallel when it is large.
 pub(crate) fn add_f32_into_f64_par(acc: &mut [f64], row: &[f32]) {
-    #[cfg(feature = "rayon")]
     if acc.len() >= 1 << 16 {
-        acc.par_chunks_mut(1 << 14).zip(row.par_chunks(1 << 14)).for_each(|(a, r)| add_f32_into_f64(a, r));
+        let n = acc.len().min(row.len());
+        crate::hot::for_chunks_mut(&mut acc[..n], 1 << 14, |i, a| add_f32_into_f64(a, &row[i << 14..][..a.len()]));
         return;
     }
     add_f32_into_f64(acc, row);
 }
 
-/// `acc[j] += row[j]` with the `f32` row converted to `f64`: a sum over many rows accumulates without the rounding of a long `f32` run.
+/// One output row of [`complex_gemm`]: `sr[j] + i si[j] = sum_p a_p * b_pj`, the terms of each column added in ascending `p` (the
+/// order of the dot-product loop, so the result is the same to the bit); vectorized across the columns.
+#[inline(always)]
+fn complex_row_impl(a_row: &[(f64, f64)], bre: &[f64], bim: &[f64], sr: &mut [f64], si: &mut [f64]) {
+    let n = sr.len();
+    for (p, &(ar, ai)) in a_row.iter().enumerate() {
+        let (br, bi) = (&bre[p * n..(p + 1) * n], &bim[p * n..(p + 1) * n]);
+        for (((s_r, s_i), &x), &y) in sr.iter_mut().zip(si.iter_mut()).zip(br).zip(bi) {
+            *s_r += ar * x - ai * y;
+            *s_i += ar * y + ai * x;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn complex_row_avx2(a_row: &[(f64, f64)], bre: &[f64], bim: &[f64], sr: &mut [f64], si: &mut [f64]) {
+    complex_row_impl(a_row, bre, bim, sr, si);
+}
+
+fn complex_row(a_row: &[(f64, f64)], bre: &[f64], bim: &[f64], sr: &mut [f64], si: &mut [f64]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was just detected
+        unsafe { complex_row_avx2(a_row, bre, bim, sr, si) };
+        return;
+    }
+    complex_row_impl(a_row, bre, bim, sr, si);
+}
+
+/// Batched complex matrix product in f64 (`cast` rounds each result once): the right operand is packed once per batch into split
+/// real / imaginary rows and the output rows run on the warm workers (the strided dot-product loop on one thread was 27x the
+/// reference's time).
+#[allow(clippy::too_many_arguments)]
+fn complex_gemm<T: Copy + Default + Into<f64> + Send + Sync + 'static>(
+    a: &[[T; 2]],
+    rs_a: isize,
+    cs_a: isize,
+    b: &[[T; 2]],
+    rs_b: isize,
+    cs_b: isize,
+    offsets: &[(usize, usize)],
+    m: usize,
+    k: usize,
+    n: usize,
+    cast: impl Fn(f64) -> T + Copy + Send + Sync,
+) -> Vec<[T; 2]> {
+    let total = offsets.len() * m * n;
+    let mut out: Vec<[T; 2]> = crate::pool::take::<[T; 2]>(total).unwrap_or_default();
+    if out.len() != total {
+        out = vec![[T::default(); 2]; total];
+    }
+    if total == 0 {
+        return out;
+    }
+    let (mut bre, mut bim) = (vec![0.0f64; k * n], vec![0.0f64; k * n]);
+    for (bi, &(off_a, off_b)) in offsets.iter().enumerate() {
+        for p in 0..k {
+            for j in 0..n {
+                let v = b[(off_b as isize + p as isize * rs_b + j as isize * cs_b) as usize];
+                (bre[p * n + j], bim[p * n + j]) = (v[0].into(), v[1].into());
+            }
+        }
+        let (bre, bim) = (&bre, &bim);
+        crate::hot::for_chunks_mut(&mut out[bi * m * n..(bi + 1) * m * n], n, |i, row| {
+            let a_row: Vec<(f64, f64)> = (0..k)
+                .map(|p| {
+                    let v = a[(off_a as isize + i as isize * rs_a + p as isize * cs_a) as usize];
+                    (v[0].into(), v[1].into())
+                })
+                .collect();
+            let (mut sr, mut si) = (vec![0.0f64; n], vec![0.0f64; n]);
+            complex_row(&a_row, bre, bim, &mut sr, &mut si);
+            for ((o, &x), &y) in row.iter_mut().zip(&sr).zip(&si) {
+                *o = [cast(x), cast(y)];
+            }
+        });
+    }
+    out
+}
 
 /// Slices at least this long are converted between `f32` and the half-width floats in parallel chunks.
 const HALF_CONVERT_PAR: usize = 1 << 15;
@@ -291,8 +1211,9 @@ pub(crate) fn f32_to_f16_slice(src: &[f32], dst: &mut [f16]) {
             *o = f16::from_f32(x);
         }
     }
-    if src.len() >= HALF_CONVERT_PAR {
-        dst.par_chunks_mut(HALF_CONVERT_PAR / 4).zip(src.par_chunks(HALF_CONVERT_PAR / 4)).for_each(|(d, s)| run(s, d));
+    if cheap_par(src.len()) {
+        let n = src.len();
+        crate::hot::for_chunks_mut(&mut dst[..n], CHEAP_CHUNK, |i, d| run(&src[i * CHEAP_CHUNK..][..d.len()], d));
     } else {
         run(src, dst);
     }
@@ -311,8 +1232,9 @@ pub(crate) fn f16_to_f32_slice(src: &[f16], dst: &mut [f32]) {
             *o = x.to_f32();
         }
     }
-    if src.len() >= HALF_CONVERT_PAR {
-        dst.par_chunks_mut(HALF_CONVERT_PAR / 4).zip(src.par_chunks(HALF_CONVERT_PAR / 4)).for_each(|(d, s)| run(s, d));
+    if cheap_par(src.len()) {
+        let n = src.len();
+        crate::hot::for_chunks_mut(&mut dst[..n], CHEAP_CHUNK, |i, d| run(&src[i * CHEAP_CHUNK..][..d.len()], d));
     } else {
         run(src, dst);
     }
@@ -358,9 +1280,10 @@ unsafe fn f16_to_f32_f16c(s: &[f16], d: &mut [f32]) {
 /// Elementwise conversion of a slice in parallel chunks when it is large (the half-width types' branchy scalar
 /// conversions otherwise ran on one core).
 fn par_convert<A: Copy + Send + Sync, B: Copy + Send + Sync>(src: &[A], dst: &mut [B], f: impl Fn(A) -> B + Sync + Send) {
-    if src.len() >= HALF_CONVERT_PAR {
-        dst.par_chunks_mut(HALF_CONVERT_PAR / 4).zip(src.par_chunks(HALF_CONVERT_PAR / 4)).for_each(|(d, s)| {
-            for (o, &x) in d.iter_mut().zip(s) {
+    if cheap_par(src.len()) {
+        let n = src.len();
+        crate::hot::for_chunks_mut(&mut dst[..n], CHEAP_CHUNK, |i, d| {
+            for (o, &x) in d.iter_mut().zip(&src[i * CHEAP_CHUNK..]) {
                 *o = f(x);
             }
         });
@@ -403,6 +1326,7 @@ fn half_convert_fast(storage: &CpuStorage, layout: &Layout, dst: DType) -> Optio
     }
 }
 
+/// `acc[j] += row[j]` with the `f32` row converted to `f64`: a sum over many rows accumulates without the rounding of a long `f32` run.
 #[inline]
 fn add_f32_into_f64(acc: &mut [f64], row: &[f32]) {
     #[cfg(target_arch = "x86_64")]
@@ -496,6 +1420,90 @@ unsafe fn centered_sumsq_avx2(x: &[f32], hi: f32, lo: f32) -> f32 {
     total
 }
 
+/// Causal attention weights from raw scores `[rows / l, l, s]`: row `i` of each `[l, s]` block is `softmax(scale * scores[i, ..=i])`
+/// over its first `min(i + 1, s)` entries and zero after (the top-left-aligned lower triangle). One pass in place of the scale, the
+/// mask construction, the select and the softmax; `None` when a masked-in score is not finite (the composed path handles those).
+/// The softmax of one row of finite values into `dst` (the row kernel of `softmax` over the last axis).
+pub(crate) fn softmax_row_finite_f32(src_row: &[f32], dst_row: &mut [f32]) {
+    if super::simd_x86::softmax_row_f32(src_row, dst_row) {
+        return;
+    }
+    let mut m = f32::NEG_INFINITY;
+    for &x in src_row {
+        if x > m {
+            m = x;
+        }
+    }
+    // the exponentials in their own loop (it vectorizes); the ordered sum stays a separate scalar pass
+    for (d, &x) in dst_row.iter_mut().zip(src_row.iter()) {
+        *d = fast_exp_f32(x - m);
+    }
+    let mut sum = 0.0f32;
+    for &e in dst_row.iter() {
+        sum += e;
+    }
+    let inv = 1.0f32 / sum;
+    for d in dst_row.iter_mut() {
+        *d *= inv;
+    }
+}
+
+pub(crate) fn causal_scaled_softmax_f32(scores: &[f32], l: usize, s: usize, scale: f32) -> Option<Vec<f32>> {
+    if l == 0 || s == 0 || scores.len() % (l * s) != 0 {
+        return None;
+    }
+    let total = scores.len();
+    let mut out = crate::pool::take::<f32>(total).unwrap_or_else(|| vec![0.0; total]);
+    let bad = std::sync::atomic::AtomicBool::new(false);
+    let row = |r: usize, dst: &mut [f32]| {
+        let valid = (r % l + 1).min(s);
+        let src = &scores[r * s..r * s + valid];
+        let mut tmp = [0.0f32; 1024];
+        let mut heap;
+        let tmp: &mut [f32] = if valid <= tmp.len() {
+            &mut tmp[..valid]
+        } else {
+            heap = vec![0.0f32; valid];
+            &mut heap[..]
+        };
+        let mut nonfinite = false;
+        for (t, &x) in tmp.iter_mut().zip(src) {
+            *t = x * scale;
+            nonfinite |= !t.is_finite();
+        }
+        if nonfinite {
+            bad.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let (head, tail) = dst.split_at_mut(valid);
+        if !super::simd_x86::softmax_row_f32(tmp, head) {
+            let m = tmp.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for (d, &x) in head.iter_mut().zip(tmp.iter()) {
+                *d = fast_exp_f32(x - m);
+                sum += *d;
+            }
+            let inv = 1.0 / sum;
+            head.iter_mut().for_each(|d| *d *= inv);
+        }
+        tail.fill(0.0);
+    };
+    #[cfg(feature = "rayon")]
+    if total >= 1 << 15 {
+        let rows_per = (CHEAP_CHUNK / s).max(1);
+        crate::hot::for_chunks_mut(&mut out, rows_per * s, |b, blk| {
+            for (k, dst) in blk.chunks_mut(s).enumerate() {
+                row(b * rows_per + k, dst);
+            }
+        });
+        return if bad.load(std::sync::atomic::Ordering::Relaxed) { None } else { Some(out) };
+    }
+    for (r, dst) in out.chunks_mut(s).enumerate() {
+        row(r, dst);
+    }
+    if bad.load(std::sync::atomic::Ordering::Relaxed) { None } else { Some(out) }
+}
+
 /// Sum of an `f32` slice accumulated in `f64` (vectorized with AVX2 where available).
 pub(crate) fn sum_f64_of_f32(x: &[f32]) -> f64 {
     #[cfg(target_arch = "x86_64")]
@@ -547,9 +1555,56 @@ pub(crate) fn dot_f64_of_f32(a: &[f32], b: &[f32]) -> f64 {
     let (a, b) = (&a[..n], &b[..n]);
     #[cfg(feature = "rayon")]
     if n >= 65536 {
-        return a.par_chunks(16384).zip(b.par_chunks(16384)).map(|(x, y)| dot_f64_chunk(x, y)).sum::<f64>();
+        // the chunk sums added in order (a parallel `sum` combines them in a tree shaped by the thread count)
+        let mut parts = vec![0.0f64; n.div_ceil(16384)];
+        let part = |i: usize, p: &mut f64| *p = dot_f64_chunk(&a[i * 16384..n.min((i + 1) * 16384)], &b[i * 16384..n.min((i + 1) * 16384)]);
+        // below 2^18 only on warm threads: waking them cost 3x the scan. Same chunks either way, so the same result
+        if n >= CHEAP_PAR_MIN || crate::hot::warm() {
+            crate::hot::for_each_mut(&mut parts, part);
+        } else {
+            parts.iter_mut().enumerate().for_each(|(i, p)| part(i, p));
+        }
+        return parts.iter().sum::<f64>();
     }
     dot_f64_chunk(a, b)
+}
+
+/// `sum((a[i] - b[i])^2)`: the differences in `f32` (as a subtraction would store them), their squares and the sum in `f64`,
+/// in blocks of 4096 added in order (so the result does not depend on the thread count).
+pub(crate) fn sq_diff_sum_f64_of_f32(a: &[f32], b: &[f32]) -> f64 {
+    diff_sum_f64_of_f32::<true>(a, b)
+}
+
+/// `sum(|a[i] - b[i]|)` with the differences in `f32` and the sum in `f64`, blocked as [`sq_diff_sum_f64_of_f32`].
+pub(crate) fn abs_diff_sum_f64_of_f32(a: &[f32], b: &[f32]) -> f64 {
+    diff_sum_f64_of_f32::<false>(a, b)
+}
+
+fn diff_sum_f64_of_f32<const SQ: bool>(a: &[f32], b: &[f32]) -> f64 {
+    const C: usize = 4096;
+    let n = a.len().min(b.len());
+    let block = |i: usize| -> f64 {
+        let (lo, hi) = (i * C, n.min((i + 1) * C));
+        let mut buf = [0.0f32; C];
+        let d = &mut buf[..hi - lo];
+        for ((o, &x), &y) in d.iter_mut().zip(&a[lo..hi]).zip(&b[lo..hi]) {
+            *o = x - y;
+        }
+        if SQ {
+            dot_f64_chunk(d, d)
+        } else {
+            d.iter_mut().for_each(|v| *v = v.abs());
+            sum_f64_of_f32(d)
+        }
+    };
+    let blocks = n.div_ceil(C);
+    #[cfg(feature = "rayon")]
+    if n >= 1 << 15 {
+        let mut parts = vec![0.0f64; blocks];
+        crate::hot::for_each_mut(&mut parts, |i, p| *p = block(i));
+        return parts.iter().sum();
+    }
+    (0..blocks).map(block).sum()
 }
 
 fn dot_f64_chunk(a: &[f32], b: &[f32]) -> f64 {
@@ -695,12 +1750,107 @@ fn f32_row_broadcast(a: &[f32], la: &Layout, b: &[f32], lb: &Layout, op: BinaryO
         }
     };
     #[cfg(feature = "rayon")]
-    if total >= 16384 {
-        out.par_chunks_mut(cols).zip(full.par_chunks(cols)).with_min_len((16384 / cols).max(1)).for_each(kernel);
+    if cheap_par(total) {
+        // row blocks of ~32K elements on the warm workers (rayon's wake-up and per-row splitting cost more than the rows)
+        let rows_per = (CHEAP_CHUNK / cols).max(1);
+        crate::hot::for_chunks_mut(&mut out[..], rows_per * cols, |ci, blk| {
+            let f = &full[ci * rows_per * cols..][..blk.len()];
+            blk.chunks_mut(cols).zip(f.chunks(cols)).for_each(kernel);
+        });
         return (!declined.load(std::sync::atomic::Ordering::Relaxed)).then_some(out);
     }
     out.chunks_mut(cols).zip(full.chunks(cols)).for_each(kernel);
     (!declined.load(std::sync::atomic::Ordering::Relaxed)).then_some(out)
+}
+
+/// `(sum of e[i] over t[i] < 0 in f64, count of the other positions)`, eight lanes at a time with AVX2 where available.
+fn sum_below_zero(t: &[f32], e: &[f32]) -> (f64, usize) {
+    #[cfg(target_arch = "x86_64")]
+    if super::simd_x86::has_avx2_fma() {
+        // SAFETY: AVX2 was detected; both slices have the same length.
+        return unsafe { sum_below_zero_avx2(t, e) };
+    }
+    let (mut sum, mut other) = (0.0f64, 0usize);
+    for (&t, &e) in t.iter().zip(e) {
+        if t < 0.0 {
+            sum += e as f64;
+        } else {
+            other += 1;
+        }
+    }
+    (sum, other)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sum_below_zero_avx2(t: &[f32], e: &[f32]) -> (f64, usize) {
+    use std::arch::x86_64::*;
+    let n = t.len().min(e.len());
+    let (tp, ep) = (t.as_ptr(), e.as_ptr());
+    let zero = _mm256_setzero_ps();
+    let (mut a0, mut a1) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+    let mut below = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: i + 8 <= n for both slices.
+        let (tv, ev) = unsafe { (_mm256_loadu_ps(tp.add(i)), _mm256_loadu_ps(ep.add(i))) };
+        let m = _mm256_cmp_ps(tv, zero, _CMP_LT_OQ);
+        let em = _mm256_and_ps(ev, m);
+        a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm256_castps256_ps128(em)));
+        a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(em)));
+        below += _mm256_movemask_ps(m).count_ones() as usize;
+        i += 8;
+    }
+    let mut lanes = [0.0f64; 4];
+    // SAFETY: `lanes` holds four f64.
+    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), _mm256_add_pd(a0, a1)) };
+    let mut sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    while i < n {
+        // SAFETY: i < n.
+        let (tv, ev) = unsafe { (*tp.add(i), *ep.add(i)) };
+        if tv < 0.0 {
+            sum += ev as f64;
+            below += 1;
+        }
+        i += 1;
+    }
+    (sum, n - below)
+}
+
+/// `dst[i] = ((src[i] as f64 - m as f64) - ln_sum) as f32`: four lanes at a time with AVX2 where available.
+fn sub_shift_f64_f32(src: &[f32], dst: &mut [f32], m: f32, ln_sum: f64) {
+    #[cfg(target_arch = "x86_64")]
+    if super::simd_x86::has_avx2_fma() {
+        // SAFETY: AVX2 was detected.
+        unsafe { sub_shift_f64_f32_avx2(src, dst, m, ln_sum) };
+        return;
+    }
+    for (d, &x) in dst.iter_mut().zip(src) {
+        *d = ((x as f64 - m as f64) - ln_sum) as f32;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sub_shift_f64_f32_avx2(src: &[f32], dst: &mut [f32], m: f32, ln_sum: f64) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
+    let (mv, lv) = (_mm256_set1_pd(m as f64), _mm256_set1_pd(ln_sum));
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: i + 4 <= n for both slices.
+        unsafe {
+            let x = _mm256_cvtps_pd(_mm_loadu_ps(sp.add(i)));
+            _mm_storeu_ps(dp.add(i), _mm256_cvtpd_ps(_mm256_sub_pd(_mm256_sub_pd(x, mv), lv)));
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: i < n.
+        unsafe { *dp.add(i) = ((*sp.add(i) as f64 - m as f64) - ln_sum) as f32 };
+        i += 1;
+    }
 }
 
 /// Contiguous `f32` binary operation, one vectorized loop per operation (see [`f32_unary_contiguous`]).
@@ -714,13 +1864,10 @@ fn f32_binary_contiguous(a: &[f32], b: &[f32], op: BinaryOp) -> Vec<f32> {
         ($simd_fn:path) => {{
             let mut out = crate::pool::take::<f32>(a.len()).unwrap_or_else(|| vec![0.0; a.len()]);
             #[cfg(feature = "rayon")]
-            if a.len() >= CHEAP_PAR_MIN {
-                out.par_chunks_mut(CHEAP_CHUNK)
-                    .zip(a.par_chunks(CHEAP_CHUNK))
-                    .zip(b.par_chunks(CHEAP_CHUNK))
-                    .for_each(|((o, sa), sb)| {
-                        $simd_fn(sa, sb, o);
-                    });
+            if cheap_par(a.len()) {
+                crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |i, o| {
+                    $simd_fn(&a[i * CHEAP_CHUNK..][..o.len()], &b[i * CHEAP_CHUNK..][..o.len()], o);
+                });
                 return out;
             }
             $simd_fn(a, b, &mut out);
@@ -766,7 +1913,12 @@ fn f32_binary_contiguous(a: &[f32], b: &[f32], op: BinaryOp) -> Vec<f32> {
         }
         BinaryOp::Maximum => arm!(BinaryOp::Maximum),
         BinaryOp::Minimum => arm!(BinaryOp::Minimum),
-        BinaryOp::Pow => arm!(BinaryOp::Pow),
+        BinaryOp::Pow => {
+            if super::simd_x86::has_avx2_fma() {
+                return pow_vec(a, b);
+            }
+            arm!(BinaryOp::Pow)
+        }
         BinaryOp::Fmod => arm!(BinaryOp::Fmod),
         BinaryOp::Remainder => arm!(BinaryOp::Remainder),
         BinaryOp::FloorDiv => arm!(BinaryOp::FloorDiv),
@@ -819,13 +1971,19 @@ fn tiled_transpose_copy<T: Copy + Send + Sync + 'static>(v: &[T], la: &Layout) -
             rem /= lead[d];
         }
         let h = out.len() / cols;
+        // each tile staged on the stack: writing its columns straight into `out` put 32 rows a power of two apart into the
+        // same few cache sets
+        let mut tile = [v[lo as usize]; TILE * TILE];
         for j0 in (0..cols).step_by(TILE) {
-            let j1 = (j0 + TILE).min(cols);
-            for j in j0..j1 {
-                let col = (base + j as isize * sc) as usize + i0;
+            let w = TILE.min(cols - j0);
+            for k in 0..w {
+                let col = (base + (j0 + k) as isize * sc) as usize + i0;
                 for (ii, &x) in v[col..col + h].iter().enumerate() {
-                    out[ii * cols + j] = x;
+                    tile[ii * TILE + k] = x;
                 }
+            }
+            for ii in 0..h {
+                out[ii * cols + j0..ii * cols + j0 + w].copy_from_slice(&tile[ii * TILE..ii * TILE + w]);
             }
         }
     };
@@ -840,6 +1998,11 @@ fn tiled_transpose_copy<T: Copy + Send + Sync + 'static>(v: &[T], la: &Layout) -
     let units = |o: &mut [T], f: &(dyn Fn(usize, &mut [T]) + Sync)| {
         #[cfg(feature = "rayon")]
         if total >= 16384 {
+            if total == plane {
+                // one matrix: on the warm threads (waking the cold pool cost more than a 256 x 512 copy)
+                crate::hot::for_chunks_mut(o, TILE * cols, f);
+                return;
+            }
             o.par_chunks_mut(plane).enumerate().for_each(|(p, pl)| {
                 pl.par_chunks_mut(TILE * cols).enumerate().for_each(|(s, st)| f(p * strips + s, st));
             });
@@ -864,11 +2027,34 @@ where
     U: Copy + Default + Send + Sync + 'static,
     F: Fn(T) -> U + Sync,
 {
-    let shape = la.shape();
-    let nd = shape.len();
-    if nd == 0 {
+    strided_map_core(a, la, f, None)
+}
+
+/// `f` of every element of the view `la`, written straight into `dst` (exactly the view's element count; the returned vector is
+/// then empty), or into a new pooled buffer without one. `None` for a view this does not handle.
+pub(crate) fn strided_map_into<T, U, F>(a: &[T], la: &Layout, f: F, dst: &mut [U]) -> bool
+where
+    T: Copy + Send + Sync,
+    U: Copy + Default + Send + Sync + 'static,
+    F: Fn(T) -> U + Sync,
+{
+    strided_map_core(a, la, f, Some(dst)).is_some()
+}
+
+fn strided_map_core<T, U, F>(a: &[T], la: &Layout, f: F, dst: Option<&mut [U]>) -> Option<Vec<U>>
+where
+    T: Copy + Send + Sync,
+    U: Copy + Default + Send + Sync + 'static,
+    F: Fn(T) -> U + Sync,
+{
+    if la.shape().is_empty() {
         return None;
     }
+    // trailing size-1 dimensions do not move the address: without them the rows are the last real dimension (a
+    // `narrow(-1, i, 1)` of `[..., n, 2]` pairs was gathered one element per row, 7x a contiguous copy's time)
+    let keep = la.shape().iter().rposition(|&d| d != 1).map_or(1, |i| i + 1);
+    let (shape, strides) = (&la.shape()[..keep], &la.strides()[..keep]);
+    let nd = shape.len();
     let total: usize = shape.iter().product();
     let cols = shape[nd - 1];
     if total == 0 || cols == 0 {
@@ -878,17 +2064,12 @@ where
     if lo < 0 || hi as usize >= a.len() {
         return None;
     }
-    let s = la.strides()[nd - 1];
+    let s = strides[nd - 1];
     let lead = &shape[..nd - 1];
-    let ls = &la.strides()[..nd - 1];
+    let ls = &strides[..nd - 1];
     let o = la.offset() as isize;
-    let row = |r: usize, out: &mut [U]| {
-        let (mut p, mut rem) = (o, r);
-        for d in (0..lead.len()).rev() {
-            let c = (rem % lead[d]) as isize;
-            rem /= lead[d];
-            p += c * ls[d];
-        }
+    // the row starting at storage position `p`
+    let row = |p: isize, out: &mut [U]| {
         let p = p as usize;
         match s {
             1 => out.iter_mut().zip(&a[p..p + cols]).for_each(|(dst, &x)| *dst = f(x)),
@@ -896,9 +2077,37 @@ where
                 let y = f(a[p]);
                 out.iter_mut().for_each(|dst| *dst = y);
             }
+            // every other element (`x[..., ::2]`): eight outputs from sixteen contiguous inputs, a fixed pattern the compiler
+            // turns into shuffles (`step_by` loaded one element at a time)
+            2 => {
+                let full = cols / 8;
+                let mut done = 0;
+                for (blk, d) in out.chunks_exact_mut(8).enumerate().take(full) {
+                    let Some(sv) = a.get(p + blk * 16..p + blk * 16 + 16) else { break };
+                    for k in 0..8 {
+                        d[k] = f(sv[2 * k]);
+                    }
+                    done = blk + 1;
+                }
+                for j in done * 8..cols {
+                    out[j] = f(a[p + 2 * j]);
+                }
+            }
             s if s > 1 => out.iter_mut().zip(a[p..].iter().step_by(s as usize)).for_each(|(dst, &x)| *dst = f(x)),
             // a reversed row (flip): read the row's span backwards as a slice
-            -1 => out.iter_mut().zip(a[p + 1 - cols..=p].iter().rev()).for_each(|(dst, &x)| *dst = f(x)),
+            // (eight at a time from the end, a fixed-size reversal the compiler turns into shuffles)
+            -1 => {
+                let mut oc = out.chunks_exact_mut(8);
+                let mut sc = a[p + 1 - cols..=p].rchunks_exact(8);
+                for (d, sv) in (&mut oc).zip(&mut sc) {
+                    for k in 0..8 {
+                        d[k] = f(sv[7 - k]);
+                    }
+                }
+                for (dst, &x) in oc.into_remainder().iter_mut().zip(sc.remainder().iter().rev()) {
+                    *dst = f(x);
+                }
+            }
             _ => {
                 for (j, dst) in out.iter_mut().enumerate() {
                     *dst = f(a[(p as isize + j as isize * s) as usize]);
@@ -907,23 +2116,280 @@ where
         }
     };
     // every element is written below, so a pooled buffer's old contents never show
-    let mut out = crate::pool::take::<U>(total).unwrap_or_else(|| vec![U::default(); total]);
+    let mut owned = Vec::new();
+    let out: &mut [U] = match dst {
+        Some(d) => {
+            if d.len() != total {
+                return None;
+            }
+            d
+        }
+        None => {
+            owned = crate::pool::take::<U>(total).unwrap_or_else(|| vec![U::default(); total]);
+            &mut owned[..]
+        }
+    };
+    // short rows go to the threads in blocks (one task per row of a few elements cost more than the copy)
+    // (32K-element blocks once the copy is big enough for several of them: smaller tasks were slower across the E-cores)
+    let rows_per = if total >= 4 * CHEAP_CHUNK { (CHEAP_CHUNK / cols).max(1) } else { (4096 / cols).max(1) };
+    // a block's first row position from its index, the rest by stepping the leading coordinates (a division per leading
+    // dimension and row made a permuted copy with 2-element rows, `pixel_shuffle`, 2x the reference's time)
+    let block = |b: usize, chunk: &mut [U]| {
+        let mut coord = [0usize; 16];
+        let nl = lead.len();
+        let (mut p, mut rem) = (o, b * rows_per);
+        if nl > coord.len() {
+            // deeper than any real tensor: per-row positions
+            for (i, r) in chunk.chunks_mut(cols).enumerate() {
+                let (mut q, mut rem) = (o, b * rows_per + i);
+                for d in (0..nl).rev() {
+                    q += (rem % lead[d]) as isize * ls[d];
+                    rem /= lead[d];
+                }
+                row(q, r);
+            }
+            return;
+        }
+        for d in (0..nl).rev() {
+            coord[d] = rem % lead[d];
+            rem /= lead[d];
+            p += coord[d] as isize * ls[d];
+        }
+        for r in chunk.chunks_mut(cols) {
+            row(p, r);
+            for d in (0..nl).rev() {
+                coord[d] += 1;
+                p += ls[d];
+                if coord[d] < lead[d] {
+                    break;
+                }
+                p -= lead[d] as isize * ls[d];
+                coord[d] = 0;
+            }
+        }
+    };
     #[cfg(feature = "rayon")]
     if total >= 16384 {
-        out.par_chunks_mut(cols).enumerate().for_each(|(r, chunk)| row(r, chunk));
-        return Some(out);
+        crate::hot::for_chunks_mut(out, cols * rows_per, block);
+        return Some(owned);
     }
-    out.chunks_mut(cols).enumerate().for_each(|(r, chunk)| row(r, chunk));
+    out.chunks_mut(cols * rows_per).enumerate().for_each(|(b, chunk)| block(b, chunk));
+    Some(owned)
+}
+
+/// Writes (or accumulates, per `f`) `src` into the contiguous `dst` of shape `shp` at the indices `idx` (already range
+/// checked, negative ones wrap) along `ax`, in the index's row-major order.
+///
+/// Only entries that differ along `ax` alone can meet in one element, so the blocks before `ax` are independent tasks, and
+/// with few of them (a scatter along the first axis) the columns after it are.
+/// `false` when an index lies outside `[-dim, dim)`: that element is skipped (the caller discards `dst` and reports the error),
+/// so the index is read once instead of a validation pass before the walk.
+#[must_use]
+fn scatter_walk<T: Copy + Send + Sync, F: Fn(&mut T, T) + Sync + Send>(dst: &mut [T], src: &[T], idx: &[i64], shp: &[usize], idx_shape: &[usize], ax: usize, f: F) -> bool {
+    const BLOCK: usize = 8192;
+    if idx.is_empty() {
+        return true;
+    }
+    let (nd, dim, k) = (shp.len(), shp[ax], idx_shape[ax]);
+    let prod = |s: &[usize]| s.iter().product::<usize>();
+    assert!(idx_shape.len() == nd && (0..nd).all(|d| d == ax || idx_shape[d] <= shp[d]));
+    assert!(dst.len() == prod(shp) && idx.len() == prod(idx_shape) && src.len() == idx.len());
+    let (outer, inner, step) = (prod(&idx_shape[..ax]), prod(&idx_shape[ax + 1..]), prod(&shp[ax + 1..]));
+    // where the `n`-th position of the index's dims `from..to` lies among the destination's
+    let place = |mut n: usize, from: usize, to: usize| {
+        let (mut at, mut stride) = (0, 1);
+        for d in (from..to).rev() {
+            at += n % idx_shape[d] * stride;
+            n /= idx_shape[d];
+            stride *= shp[d];
+        }
+        at
+    };
+    let same_outer = idx_shape[..ax] == shp[..ax];
+    let cols: Option<Vec<usize>> = (idx_shape[ax + 1..] != shp[ax + 1..]).then(|| (0..inner).map(|j| place(j, ax + 1, nd)).collect());
+    let base = dst.as_mut_ptr() as usize;
+    let bad = std::sync::atomic::AtomicBool::new(false);
+    let walk = |os: std::ops::Range<usize>, js: std::ops::Range<usize>| {
+        for o in os {
+            let at = (if same_outer { o } else { place(o, 0, ax) }) * dim * step;
+            // SAFETY: `at` is the start of a block of `dim * step` elements of `dst`, `r < dim` is checked and `c < step`, so
+            // the element is in bounds; no two tasks share an (outer block, column) pair, so none writes another's element.
+            let put = |r: i64, c: usize, v: T| unsafe {
+                let r = if r < 0 { r.wrapping_add(dim as i64) } else { r };
+                if (r as u64) < dim as u64 {
+                    f(&mut *(base as *mut T).add(at + r as usize * step + c), v);
+                } else {
+                    bad.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
+            if inner == 1 {
+                let at = o * k..(o + 1) * k;
+                idx[at.clone()].iter().zip(&src[at]).for_each(|(&r, &v)| put(r, 0, v));
+                continue;
+            }
+            for p in o * k..(o + 1) * k {
+                let at = p * inner + js.start..p * inner + js.end;
+                let row = idx[at.clone()].iter().zip(&src[at]).zip(js.clone());
+                match &cols {
+                    None => row.for_each(|((&r, &v), j)| put(r, j, v)),
+                    Some(cols) => row.for_each(|((&r, &v), j)| put(r, cols[j], v)),
+                }
+            }
+        }
+    };
+    // column strips at least 16 wide (a 64-byte line of f32, so no two tasks write one line): a 64 floor left one outer
+    // block of 256 columns on 4 tasks
+    let (blocks, width) = ((BLOCK / (k * inner)).max(1), (BLOCK / (k * outer)).max(16));
+    if idx.len() >= 2 * BLOCK && outer >= 8 {
+        crate::hot::for_each(outer.div_ceil(blocks), |t| walk(t * blocks..outer.min((t + 1) * blocks), 0..inner));
+    } else if idx.len() >= 2 * BLOCK && inner > width {
+        crate::hot::for_each(inner.div_ceil(width), |t| walk(0..outer, t * width..inner.min((t + 1) * width)));
+    } else {
+        walk(0..outer, 0..inner);
+    }
+    !bad.into_inner()
+}
+
+/// Whether the view `lv` lies inside a buffer of `n_out` elements and reaches none of them twice: taken by increasing
+/// |stride|, each dimension steps past everything the smaller ones reach.
+fn reaches_once(lv: &Layout, n_out: usize) -> bool {
+    let mut dims: Vec<(usize, usize)> =
+        lv.shape().iter().zip(lv.strides()).filter(|(n, _)| **n > 1).map(|(&n, &s)| (s.unsigned_abs(), n)).collect();
+    dims.sort_unstable();
+    let mut reach = 0usize;
+    for &(s, n) in &dims {
+        if s <= reach {
+            return false;
+        }
+        match s.checked_mul(n - 1).and_then(|span| reach.checked_add(span)) {
+            Some(r) => reach = r,
+            None => return false,
+        }
+    }
+    stays_inside(lv, n_out)
+}
+
+/// Whether the non-empty layout only touches elements of a buffer of `len`.
+fn stays_inside(l: &Layout, len: usize) -> bool {
+    layout_extent(l).is_some_and(|(lo, hi)| lo >= 0 && (hi as usize) < len)
+}
+
+/// `f(p, q)` for every row (last dimension) of two layouts of one shape, `p` and `q` the offsets of its first element in
+/// each; blocks of rows in parallel when large.
+fn for_rows(lv: &Layout, la: &Layout, f: impl Fn(isize, isize) + Sync + Send) {
+    const BLOCK: usize = 8192;
+    let shape = lv.shape();
+    let k = shape.len().saturating_sub(1);
+    let cols = shape.last().map_or(1, |&c| c.max(1));
+    let rows: usize = shape[..k].iter().product();
+    let run = |from: usize, to: usize| {
+        for r in from..to {
+            let (mut p, mut q, mut rem) = (lv.offset() as isize, la.offset() as isize, r);
+            for d in (0..k).rev() {
+                let c = (rem % shape[d]) as isize;
+                rem /= shape[d];
+                p += c * lv.strides()[d];
+                q += c * la.strides()[d];
+            }
+            f(p, q);
+        }
+    };
+    let per = (BLOCK / cols).max(1);
+    if rows * cols >= 2 * BLOCK && rows > per {
+        crate::hot::for_each(rows.div_ceil(per), |b| run(b * per, rows.min((b + 1) * per)));
+    } else {
+        run(0, rows);
+    }
+}
+
+/// The view `lv` of `dst` `+= a` (layout `la`), in place. `false` (nothing done) when the shapes differ or an element would
+/// be reached twice.
+fn add_rows<T: Copy + std::ops::AddAssign + Send + Sync>(dst: &mut [T], lv: &Layout, a: &[T], la: &Layout) -> bool {
+    if la.shape() != lv.shape() || !reaches_once(lv, dst.len()) || !stays_inside(la, a.len()) {
+        return false;
+    }
+    let cols = lv.shape().last().copied().unwrap_or(1);
+    let (s, t) = (lv.strides().last().copied().unwrap_or(1), la.strides().last().copied().unwrap_or(1));
+    let base = dst.as_mut_ptr() as usize;
+    for_rows(lv, la, |p, q| {
+        // SAFETY: both layouts stay inside their buffers and no two positions of `lv` coincide (checked above), so the rows
+        // added to in parallel are disjoint.
+        unsafe {
+            let d = (base as *mut T).offset(p);
+            if s == 1 && t == 1 {
+                let row = std::slice::from_raw_parts_mut(d, cols);
+                row.iter_mut().zip(&a[q as usize..q as usize + cols]).for_each(|(o, &x)| *o += x);
+            } else if s == 1 && t == 0 {
+                let x = a[q as usize];
+                std::slice::from_raw_parts_mut(d, cols).iter_mut().for_each(|o| *o += x);
+            } else {
+                for j in 0..cols as isize {
+                    *d.offset(j * s) += *a.get_unchecked((q + j * t) as usize);
+                }
+            }
+        }
+    });
+    true
+}
+
+/// `view_scatter`'s fast path: the rows (last dimension) of `a` written into the view `lv` of a zeroed contiguous output of
+/// `n_out` elements, one slice copy per row where the view's rows are unit-stride, rows in parallel when large. The generic
+/// walk it replaces cost about 10 ns per element, which made the backward of `h[:, :64]` on a 1M-element `h` 20x the
+/// reference's. Only for views that reach no output element twice (slices, narrows, selects, flips), where writing equals
+/// the generic walk's adding into zeros; `None` declines any other view.
+fn scatter_rows<T: Copy + Default + Send + Sync + 'static>(a: &[T], la: &Layout, lv: &Layout, n_out: usize) -> Option<Vec<T>> {
+    let shape = lv.shape();
+    let total: usize = shape.iter().product();
+    // (the source is read through its own layout: a broadcast gradient, of a `sum`, was written out in full first)
+    if shape.is_empty() || la.shape() != shape || total == 0 || total > n_out || !reaches_once(lv, n_out) || !stays_inside(la, a.len()) {
+        return None;
+    }
+    // a view with as many elements as the output covers all of it, so a pooled buffer needs no clearing
+    let mut out = match crate::pool::take::<T>(n_out) {
+        Some(mut b) => {
+            if total < n_out {
+                par_fill(&mut b, T::default());
+            }
+            b
+        }
+        None => vec![T::default(); n_out],
+    };
+    let last = shape.len() - 1;
+    let (cols, s, t) = (shape[last], lv.strides()[last], la.strides()[last]);
+    let base = out.as_mut_ptr() as usize;
+    for_rows(lv, la, |p, q| {
+        // SAFETY: both layouts stay inside their buffers and no two positions of `lv` coincide (checked above), so the rows
+        // written in parallel are disjoint.
+        unsafe {
+            let d = (base as *mut T).offset(p);
+            match (s, t) {
+                (1, 1) => std::ptr::copy_nonoverlapping(a.as_ptr().offset(q), d, cols),
+                (1, 0) => std::slice::from_raw_parts_mut(d, cols).fill(a[q as usize]),
+                // a reversed row (`flip`), taken from its lowest address up
+                (-1, 0) => std::slice::from_raw_parts_mut(d.offset(1 - cols as isize), cols).fill(a[q as usize]),
+                (-1, 1) => {
+                    let row = std::slice::from_raw_parts_mut(d.offset(1 - cols as isize), cols);
+                    row.iter_mut().rev().zip(&a[q as usize..q as usize + cols]).for_each(|(o, &x)| *o = x);
+                }
+                _ => {
+                    for j in 0..cols as isize {
+                        *d.offset(j * s) = *a.get_unchecked((q + j * t) as usize);
+                    }
+                }
+            }
+        }
+    });
     Some(out)
 }
 
 /// Binary kernel for two arbitrary layouts of one shape (broadcast dims have stride 0, views any stride): the leading
 /// dimensions are walked row by row (in parallel for large outputs) and the last dimension runs as a tight loop, with
 /// slice-based fast paths for the stride pairs that occur in practice. `None` if a layout does not fit its storage.
-fn strided_binary<T, F>(a: &[T], la: &Layout, b: &[T], lb: &Layout, f: F) -> Option<Vec<T>>
+fn strided_binary<T, U, F>(a: &[T], la: &Layout, b: &[T], lb: &Layout, f: F) -> Option<Vec<U>>
 where
-    T: Copy + Default + Send + Sync + 'static,
-    F: Fn(T, T) -> T + Sync,
+    T: Copy + Send + Sync + 'static,
+    U: Copy + Default + Send + Sync + 'static,
+    F: Fn(T, T) -> U + Sync,
 {
     let shape = la.shape();
     let nd = shape.len();
@@ -940,17 +2406,15 @@ where
     if let (Some(ra), Some(rb)) = (la.contiguous_range_in(a.len()), lb.contiguous_range_in(b.len())) {
         let sa = &a[ra];
         let sb = &b[rb];
-        let mut out = crate::pool::take::<T>(total).unwrap_or_else(|| vec![T::default(); total]);
+        let mut out = crate::pool::take::<U>(total).unwrap_or_else(|| vec![U::default(); total]);
         #[cfg(feature = "rayon")]
         if total >= 16384 {
-            out.par_chunks_mut(8192)
-                .zip(sa.par_chunks(8192))
-                .zip(sb.par_chunks(8192))
-                .for_each(|((o, x), y)| {
-                    for ((dst, &lhs), &rhs) in o.iter_mut().zip(x).zip(y) {
-                        *dst = f(lhs, rhs);
-                    }
-                });
+            crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                let (x, y) = (&sa[i * 8192..][..o.len()], &sb[i * 8192..][..o.len()]);
+                for ((dst, &lhs), &rhs) in o.iter_mut().zip(x).zip(y) {
+                    *dst = f(lhs, rhs);
+                }
+            });
             return Some(out);
         }
         for ((dst, &lhs), &rhs) in out.iter_mut().zip(sa).zip(sb) {
@@ -962,7 +2426,8 @@ where
     let lead = &shape[..nd - 1];
     let (lsa, lsb) = (&la.strides()[..nd - 1], &lb.strides()[..nd - 1]);
     let (oa, ob) = (la.offset() as isize, lb.offset() as isize);
-    let row = |r: usize, out: &mut [T]| {
+    // `out` is the piece of row `r` that starts at column `col`
+    let row = |r: usize, col: usize, out: &mut [U]| {
         // storage offsets of the first element of row `r`
         let (mut pa, mut pb, mut rem) = (oa, ob, r);
         for d in (0..lead.len()).rev() {
@@ -971,7 +2436,8 @@ where
             pa += c * lsa[d];
             pb += c * lsb[d];
         }
-        let (pa, pb) = (pa as usize, pb as usize);
+        let (pa, pb) = ((pa + col as isize * sa) as usize, (pb + col as isize * sb) as usize);
+        let cols = out.len();
         match (sa, sb) {
             (1, 1) => out.iter_mut().zip(&a[pa..pa + cols]).zip(&b[pb..pb + cols]).for_each(|((o, &x), &y)| *o = f(x, y)),
             (1, 0) => {
@@ -992,14 +2458,89 @@ where
             }
         }
     };
-    let mut out = crate::pool::take::<T>(total).unwrap_or_else(|| vec![T::default(); total]);
+    let mut out = crate::pool::take::<U>(total).unwrap_or_else(|| vec![U::default(); total]);
     #[cfg(feature = "rayon")]
-    if total >= 16384 {
-        let group = (EW_CHUNK / cols).max(1);
-        out.par_chunks_mut(cols * group).enumerate().for_each(|(gi, block)| block.chunks_mut(cols).enumerate().for_each(|(k, o)| row(gi * group + k, o)));
+    if cheap_par(total) {
+        // 32K-element blocks (cache-sized tasks: more, smaller ones were slower across the E-cores), by element range so
+        // that one long row (a 1-D strided operand) is shared out too
+        crate::hot::for_chunks_mut(&mut out, CHEAP_CHUNK, |i, mut block| {
+            let mut at = i * CHEAP_CHUNK;
+            while !block.is_empty() {
+                let len = (cols - at % cols).min(block.len());
+                let (piece, rest) = block.split_at_mut(len);
+                row(at / cols, at % cols, piece);
+                block = rest;
+                at += len;
+            }
+        });
         return Some(out);
     }
-    out.chunks_mut(cols).enumerate().for_each(|(r, o)| row(r, o));
+    out.chunks_mut(cols).enumerate().for_each(|(r, o)| row(r, 0, o));
+    Some(out)
+}
+
+/// `where` over three arbitrary layouts of one shape, row by row: a row of stride 1 is used in place, any other is
+/// splatted or gathered into a reused row buffer, so the selection loop stays branch-free. `None` if a layout does not
+/// fit its storage (or is 0-d).
+fn strided_select<T>(c: &[bool], lc: &Layout, t: &[T], lt: &Layout, f: &[T], lf: &Layout) -> Option<Vec<T>>
+where
+    T: Copy + Default + Send + Sync + 'static,
+{
+    let shape = lc.shape();
+    let cols = *shape.last()?;
+    let total: usize = shape.iter().product();
+    if total == 0 {
+        return Some(Vec::new());
+    }
+    for (l, len) in [(lc, c.len()), (lt, t.len()), (lf, f.len())] {
+        let (lo, hi) = layout_extent(l)?;
+        if lo < 0 || hi as usize >= len {
+            return None;
+        }
+    }
+    // `len` elements of row `r` from column `col`
+    fn row<'a, U: Copy>(v: &'a [U], l: &Layout, mut r: usize, col: usize, len: usize, buf: &'a mut Vec<U>) -> &'a [U] {
+        let (shape, strides) = (l.shape(), l.strides());
+        let last = shape.len() - 1;
+        let step = strides[last];
+        let mut start = l.offset() as isize;
+        for d in (0..last).rev() {
+            start += (r % shape[d]) as isize * strides[d];
+            r /= shape[d];
+        }
+        start += col as isize * step;
+        if step == 1 {
+            return &v[start as usize..][..len];
+        }
+        buf.clear();
+        if step == 0 {
+            buf.resize(len, v[start as usize]);
+        } else {
+            buf.extend((0..len as isize).map(|j| v[(start + j * step) as usize]));
+        }
+        buf
+    }
+    let run = |mut at: usize, mut block: &mut [T]| {
+        let (mut bc, mut bt, mut bf) = (Vec::new(), Vec::new(), Vec::new());
+        while !block.is_empty() {
+            let (r, col) = (at / cols, at % cols);
+            let len = (cols - col).min(block.len());
+            let (out, rest) = block.split_at_mut(len);
+            let (cr, tr, fr) = (row(c, lc, r, col, len, &mut bc), row(t, lt, r, col, len, &mut bt), row(f, lf, r, col, len, &mut bf));
+            for (((o, &m), &x), &y) in out.iter_mut().zip(cr).zip(tr).zip(fr) {
+                *o = if m { x } else { y };
+            }
+            block = rest;
+            at += len;
+        }
+    };
+    let mut out = crate::pool::take::<T>(total).unwrap_or_else(|| vec![T::default(); total]);
+    #[cfg(feature = "rayon")]
+    if cheap_par(total) {
+        crate::hot::for_chunks_mut(&mut out, CHEAP_CHUNK, |i, block| run(i * CHEAP_CHUNK, block));
+        return Some(out);
+    }
+    run(0, &mut out);
     Some(out)
 }
 
@@ -1087,7 +2628,21 @@ pub(crate) enum UnaryBwd {
     SigmoidFromOutput,
     ExpFromOutput,
     ReluFromInput,
+    /// `x > 0 ? 1 : slope` (the reference's leaky_relu derivative, `slope` at 0)
+    LeakyReluFromInput(f32),
     SquareFromInput,
+    /// 1 where `lo < x < hi`, else 0 (also for NaN)
+    ClampFromInput(f32, f32),
+    /// 0 up to -3, 1 from 3, `x / 3 + 0.5` between
+    HardswishFromInput,
+    /// 1/6 strictly inside (-3, 3), else 0 (also for NaN)
+    HardsigmoidFromInput,
+    /// the derivative of `0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3)))`, the tanh from the vectorized kernel
+    GeluTanhFromInput,
+    /// `s * (1 + x * (1 - s))` with `s = sigmoid(x)`, the sigmoid from the vectorized kernel a chunk at a time
+    SiluFromInput,
+    /// `sigmoid(-x)` (log_sigmoid's derivative), the sigmoid from the vectorized kernel a chunk at a time
+    LogSigmoidFromInput,
 }
 
 /// A contiguous copy of `$storage`'s view as `Vec<$t>`, written into a pooled buffer when the view is contiguous and one of
@@ -1113,12 +2668,20 @@ fn f32_scalar_binary(x: &[f32], s: f32, op: BinaryOp, scalar_left: bool) -> Opti
     }
     let mut out = crate::pool::take::<f32>(x.len()).unwrap_or_else(|| vec![0.0; x.len()]);
     #[cfg(feature = "rayon")]
-    if x.len() >= CHEAP_PAR_MIN {
-        out.par_chunks_mut(CHEAP_CHUNK).zip(x.par_chunks(CHEAP_CHUNK)).for_each(|(d, c)| apply(d, c, s, op, scalar_left));
+    if cheap_par(x.len()) {
+        crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |i, d| apply(d, &x[i * CHEAP_CHUNK..][..d.len()], s, op, scalar_left));
         return Some(out);
     }
     apply(&mut out, x, s, op, scalar_left);
     Some(out)
+}
+
+/// A scratch buffer that goes back to the buffer pool when dropped (so repeated temporaries reuse already-mapped pages).
+struct PoolGuard<T: 'static + Send>(Vec<T>);
+impl<T: 'static + Send> Drop for PoolGuard<T> {
+    fn drop(&mut self) {
+        crate::pool::give_typed(std::mem::take(&mut self.0));
+    }
 }
 
 macro_rules! pooled_copy {
@@ -1176,9 +2739,8 @@ const PAR_MEM_MIN: usize = 1 << 18;
 /// `dst.fill(value)`, across threads for large buffers (one thread does not saturate memory bandwidth: a 4 MB fill was
 /// most of a max-pool backward step).
 pub(crate) fn par_fill<T: Clone + Send + Sync>(dst: &mut [T], value: T) {
-    #[cfg(feature = "rayon")]
     if dst.len() >= PAR_MEM_MIN {
-        dst.par_chunks_mut(PAR_MEM_CHUNK).for_each(|c| c.fill(value.clone()));
+        crate::hot::for_chunks_mut(dst, PAR_MEM_CHUNK, |_, c| c.fill(value.clone()));
         return;
     }
     dst.fill(value);
@@ -1187,9 +2749,9 @@ pub(crate) fn par_fill<T: Clone + Send + Sync>(dst: &mut [T], value: T) {
 /// `dst.copy_from_slice(src)`, across threads for large buffers (public for the Python bindings' host transfers).
 #[doc(hidden)]
 pub fn par_copy<T: Copy + Send + Sync>(dst: &mut [T], src: &[T]) {
-    #[cfg(feature = "rayon")]
     if dst.len() >= PAR_MEM_MIN {
-        dst.par_chunks_mut(PAR_MEM_CHUNK).zip(src.par_chunks(PAR_MEM_CHUNK)).for_each(|(d, s)| d.copy_from_slice(s));
+        assert_eq!(dst.len(), src.len(), "par_copy: length mismatch");
+        crate::hot::for_chunks_mut(dst, PAR_MEM_CHUNK, |i, d| d.copy_from_slice(&src[i * PAR_MEM_CHUNK..][..d.len()]));
         return;
     }
     dst.copy_from_slice(src);
@@ -1204,6 +2766,10 @@ macro_rules! int_unary_exact {
             UnaryOp::Abs => Some($x.wrapping_abs()),
             UnaryOp::Square => Some($x.wrapping_mul($x)),
             UnaryOp::Sign => Some($x.signum()),
+            // whole scalars and clamp stay in the integer type (through f64, int64 lost the bits past 2^53)
+            UnaryOp::AddScalar(s) if s.fract() == 0.0 && s.abs() < 9.2e18 => Some($x.wrapping_add(s as i64 as _)),
+            UnaryOp::MulScalar(s) if s.fract() == 0.0 && s.abs() < 9.2e18 => Some($x.wrapping_mul(s as i64 as _)),
+            UnaryOp::Clamp(lo, hi) if !lo.is_nan() && !hi.is_nan() => Some($x.max(lo as _).min(hi as _)),
             _ => None,
         }
     };
@@ -1213,6 +2779,10 @@ macro_rules! int_unary_exact {
             UnaryOp::Abs => Some($x),
             UnaryOp::Square => Some($x.wrapping_mul($x)),
             UnaryOp::Sign => Some(($x != 0) as _),
+            // whole scalars and clamp stay in the integer type (through f64, int64 lost the bits past 2^53)
+            UnaryOp::AddScalar(s) if s.fract() == 0.0 && s.abs() < 9.2e18 => Some($x.wrapping_add(s as i64 as _)),
+            UnaryOp::MulScalar(s) if s.fract() == 0.0 && s.abs() < 9.2e18 => Some($x.wrapping_mul(s as i64 as _)),
+            UnaryOp::Clamp(lo, hi) if !lo.is_nan() && !hi.is_nan() => Some($x.max(lo as _).min(hi as _)),
             _ => None,
         }
     };
@@ -1300,26 +2870,70 @@ impl CpuStorage {
     /// Copies elements from `src` into `self` in-place without reallocating if variant and length match.
     pub fn copy_in_place_from(&mut self, src: &Self) -> bool {
         match (self, src) {
-            (Self::Bool(d), Self::Bool(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::U8(d), Self::U8(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::I8(d), Self::I8(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::I16(d), Self::I16(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::U16(d), Self::U16(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::U32(d), Self::U32(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::U64(d), Self::U64(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::I32(d), Self::I32(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::I64(d), Self::I64(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::F16(d), Self::F16(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::BF16(d), Self::BF16(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::F8E4M3(d), Self::F8E4M3(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::F8E5M2(d), Self::F8E5M2(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::F32(d), Self::F32(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::F64(d), Self::F64(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::C64(d), Self::C64(s)) if d.len() == s.len() => d.copy_from_slice(s),
-            (Self::C128(d), Self::C128(s)) if d.len() == s.len() => d.copy_from_slice(s),
+            (Self::Bool(d), Self::Bool(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::U8(d), Self::U8(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::I8(d), Self::I8(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::I16(d), Self::I16(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::U16(d), Self::U16(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::U32(d), Self::U32(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::U64(d), Self::U64(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::I32(d), Self::I32(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::I64(d), Self::I64(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::F16(d), Self::F16(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::BF16(d), Self::BF16(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::F8E4M3(d), Self::F8E4M3(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::F8E5M2(d), Self::F8E5M2(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::F32(d), Self::F32(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::F64(d), Self::F64(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::C64(d), Self::C64(s)) if d.len() == s.len() => par_copy(d, s),
+            (Self::C128(d), Self::C128(s)) if d.len() == s.len() => par_copy(d, s),
             _ => return false,
         }
         true
+    }
+
+    /// Writes the contiguous, logical-order `src` into the positions of `layout` (a view of this buffer): whole runs at
+    /// once where the view is contiguous (`x[:n]`) or its rows are (`x[:, 1:65]`), else element by element. `false` for
+    /// a dtype mismatch or a length / position out of range.
+    pub fn write_view(&mut self, layout: &Layout, src: &Self) -> bool {
+        fn runs<T: Copy + Send + Sync>(d: &mut [T], layout: &Layout, s: &[T]) -> bool {
+            let shape = layout.shape();
+            if s.len() != layout.numel() {
+                return false;
+            }
+            if let Some(r) = layout.contiguous_range_in(d.len()) {
+                par_copy(&mut d[r], s);
+                return true;
+            }
+            let Some(last) = shape.len().checked_sub(1) else { return false };
+            let cols = shape[last];
+            if layout.strides()[last] != 1 || cols < 8 {
+                return false;
+            }
+            for (r, row) in s.chunks_exact(cols).enumerate() {
+                let (mut start, mut rem) = (layout.offset() as isize, r);
+                for dim in (0..last).rev() {
+                    start += (rem % shape[dim]) as isize * layout.strides()[dim];
+                    rem /= shape[dim];
+                }
+                let Some(to) = usize::try_from(start).ok().and_then(|p| d.get_mut(p..p + cols)) else { return false };
+                to.copy_from_slice(row);
+            }
+            true
+        }
+        macro_rules! by_dtype {
+            ($($v:ident),*) => {
+                match (&mut *self, src) {
+                    $((Self::$v(d), Self::$v(s)) => runs(d, layout, s),)*
+                    _ => false,
+                }
+            };
+        }
+        if by_dtype!(Bool, U8, I8, I16, U16, U32, U64, I32, I64, F16, BF16, F8E4M3, F8E5M2, F32, F64, C64, C128) {
+            return true;
+        }
+        let offsets: Vec<usize> = layout.storage_offsets().collect();
+        self.write_at_offsets(&offsets, src)
     }
 
     /// Writes the contiguous `src` element by element to the storage positions `offsets` (a view's layout), leaving the
@@ -1565,6 +3179,8 @@ impl CpuStorage {
                             .map(|i| ($conv)(&$vec[i]))
                             .collect()
                     }
+                } else if let Some(out) = same_type_transpose(&$vec[..], layout) {
+                    out
                 } else if let Some(out) = strided_map(&$vec[..], layout, |x| ($conv)(&x)) {
                     out
                 } else {
@@ -1574,6 +3190,15 @@ impl CpuStorage {
                         .collect()
                 }
             }};
+        }
+        /// A transposed view read without a conversion goes through the tiled kernel `to_contiguous` uses (row by row through
+        /// `strided_map` it took 3x as long: `numpy()` of a 1024x1024 `x.t()`).
+        fn same_type_transpose<S: Copy + Send + Sync + 'static, T: 'static>(v: &[S], layout: &Layout) -> Option<Vec<T>> {
+            if std::any::TypeId::of::<S>() != std::any::TypeId::of::<T>() {
+                return None;
+            }
+            let out: Box<dyn std::any::Any> = Box::new(tiled_transpose_copy(v, layout)?);
+            out.downcast::<Vec<T>>().ok().map(|b| *b)
         }
         match self {
             Self::Bool(v) => extract!(v, |&x: &bool| T::from_f64(if x { 1.0 } else { 0.0 })),
@@ -1606,8 +3231,8 @@ impl CpuStorage {
                     let x = $v[layout.offset()];
                     let mut buf = crate::pool::take(n_out).unwrap_or_else(|| vec![x; n_out]);
                     #[cfg(feature = "rayon")]
-                    if n_out >= CHEAP_PAR_MIN {
-                        buf.par_chunks_mut(CHEAP_CHUNK).for_each(|c| c.fill(x));
+                    if cheap_par(n_out) {
+                        crate::hot::for_chunks_mut(&mut buf, CHEAP_CHUNK, |_, c| c.fill(x));
                     } else {
                         buf.fill(x);
                     }
@@ -1650,7 +3275,7 @@ impl CpuStorage {
                         let mut out = vec![Default::default(); n];
                         #[cfg(feature = "rayon")]
                         if n >= 16384 {
-                            out.par_chunks_mut(cols).enumerate().for_each(|(r, row_out)| {
+                            crate::hot::for_chunks_mut(&mut out, cols, |r, row_out| {
                                 let mut idx = offset as isize + r as isize * s0;
                                 for dst in row_out.iter_mut() {
                                     *dst = $v[idx as usize];
@@ -1762,6 +3387,15 @@ impl CpuStorage {
         }
     }
 
+    /// See [`crate::backend::Storage::add_into_view`].
+    pub(crate) fn add_into_view(&mut self, view: &Layout, src: &Self, src_layout: &Layout) -> bool {
+        match (self, src) {
+            (Self::F32(d), Self::F32(s)) => add_rows(d, view, s, src_layout),
+            (Self::F64(d), Self::F64(s)) => add_rows(d, view, s, src_layout),
+            _ => false,
+        }
+    }
+
     /// Scatters elements from a `src_layout` tensor into a zero tensor of `spec.src_shape`.
     pub fn view_scatter(&self, src_layout: &Layout, spec: &ViewSpec) -> Result<Self> {
         if src_layout.shape() != spec.dst_shape.as_slice() {
@@ -1776,6 +3410,25 @@ impl CpuStorage {
         // `ViewSpec` fields are pub: a hand-built spec can carry strides that
         // scatter past the fresh output below (index panic) instead of erroring.
         scattered_view.check_storage_bounds(dst_layout.numel(), "view_scatter")?;
+
+        macro_rules! rows_fast {
+            ($variant:ident, $v:expr) => {
+                if let Some(out) = scatter_rows(&$v[..], src_layout, &scattered_view, dst_layout.numel()) {
+                    return Ok(Self::$variant(out));
+                }
+            };
+        }
+        match self {
+            Self::F32(v) => rows_fast!(F32, v),
+            Self::F64(v) => rows_fast!(F64, v),
+            Self::F16(v) => rows_fast!(F16, v),
+            Self::BF16(v) => rows_fast!(BF16, v),
+            Self::C64(v) => rows_fast!(C64, v),
+            Self::C128(v) => rows_fast!(C128, v),
+            Self::I64(v) => rows_fast!(I64, v),
+            Self::I32(v) => rows_fast!(I32, v),
+            _ => {}
+        }
 
         macro_rules! scatter_typed {
             ($variant:ident, $v:expr, $zero:expr, $add:expr) => {{
@@ -1846,58 +3499,51 @@ impl CpuStorage {
         }
         let total: usize = layout.shape().iter().product();
         let src = &v[layout.contiguous_range_in(v.len())?];
-        let non_finite = |c: &[f32]| c.iter().fold(false, |bad, x| bad | (x.to_bits() & 0x7f80_0000 == 0x7f80_0000));
-        #[cfg(feature = "rayon")]
-        let bad = if total >= 16384 { src.par_chunks(EW_CHUNK).any(non_finite) } else { non_finite(src) };
-        #[cfg(not(feature = "rayon"))]
-        let bad = non_finite(src);
-        if bad {
-            return None;
-        }
         let mut out = crate::pool::take::<f32>(total).unwrap_or_else(|| vec![0.0; total]);
-        let row_fn = |(src_row, dst_row): (&[f32], &mut [f32])| {
-            // (the row is finite, so a compare-select max vectorizes)
-            let m = src_row.iter().fold(f32::NEG_INFINITY, |m, &x| if x > m { x } else { m });
+        // `false` for a row with a non-finite element (the caller then takes the composed path). The test rides on the max
+        // pass instead of a pass of its own over the whole input, a full extra read once the input outgrows the cache.
+        let row_fn = |(src_row, dst_row): (&[f32], &mut [f32])| -> bool {
+            let Some(m) = finite_max_f32(src_row) else { return false };
             // ln(sum exp(x - m)) with the elements equal to the maximum counted separately: their terms are exactly 1, so the
             // rest (`tail`) is summed on its own in f64 and a dominant element gives ln(1 + tail) = ln_1p(tail) instead of the
             // ln of a rounded 1.00001, which has lost most of its digits. The exponentials go through the SIMD kernel a block
-            // at a time (a branch per element kept the scalar loop from vectorizing).
+            // at a time; the tail is summed in f64 lanes (one chain was latency-bound) folded in a fixed order, so the
+            // result depends only on the row.
             let (mut tail, mut at_max) = (0.0f64, 0usize);
-            let mut shifted = [0.0f32; 64];
-            let mut e = [0.0f32; 64];
-            for (s_blk, d_blk) in src_row.chunks(64).zip(dst_row.chunks_mut(64)) {
+            let mut shifted = [0.0f32; 256];
+            let mut e = [0.0f32; 256];
+            for s_blk in src_row.chunks(256) {
                 let n = s_blk.len();
-                for ((t, d), &x) in shifted[..n].iter_mut().zip(d_blk.iter_mut()).zip(s_blk) {
+                for (t, &x) in shifted[..n].iter_mut().zip(s_blk) {
                     *t = x - m;
-                    *d = x;
                 }
                 if !super::simd_x86::exp_f32_slice(&shifted[..n], &mut e[..n]) {
                     e[..n].iter_mut().zip(&shifted[..n]).for_each(|(e, &t)| *e = fast_exp_f32(t));
                 }
-                for (&t, &ev) in shifted[..n].iter().zip(&e[..n]) {
-                    if t < 0.0 {
-                        tail += ev as f64;
-                    } else {
-                        at_max += 1;
-                    }
-                }
+                let (sum, maxed) = sum_below_zero(&shifted[..n], &e[..n]);
+                tail += sum;
+                at_max += maxed;
             }
             let ln_sum = if at_max == 1 { tail.ln_1p() } else { (at_max as f64 + tail).ln() };
             // (x - m) is exact in f64, so the output is rounded once
-            for d in dst_row.iter_mut() {
-                *d = ((*d as f64 - m as f64) - ln_sum) as f32;
-            }
+            sub_shift_f64_f32(src_row, dst_row, m, ln_sum);
+            true
         };
         #[cfg(feature = "rayon")]
-        if total >= 16384 {
-            let block = cols * (EW_CHUNK / cols).max(1);
-            src.par_chunks(block)
-                .zip(out.par_chunks_mut(block))
-                .for_each(|(s, d)| s.chunks(cols).zip(d.chunks_mut(cols)).for_each(row_fn));
-            return Some(Self::F32(out));
+        if total >= WARM_PAR_MIN {
+            // row blocks of ~16K elements; compute-bound (exp), so the pool pays off from 64K elements even when cold
+            let block = cols * ((CHEAP_CHUNK / 2) / cols).max(1);
+            let bad = std::sync::atomic::AtomicBool::new(false);
+            crate::hot::for_chunks_mut(&mut out, block, |i, d| {
+                let s = &src[i * block..][..d.len()];
+                if !s.chunks(cols).zip(d.chunks_mut(cols)).all(&row_fn) {
+                    bad.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            return (!bad.load(std::sync::atomic::Ordering::Relaxed)).then_some(Self::F32(out));
         }
-        src.chunks(cols).zip(out.chunks_mut(cols)).for_each(row_fn);
-        Some(Self::F32(out))
+        let ok = src.chunks(cols).zip(out.chunks_mut(cols)).all(&row_fn);
+        ok.then_some(Self::F32(out))
     }
 
     pub fn softmax_last_axis(&self, layout: &Layout) -> Option<Self> {
@@ -1915,43 +3561,29 @@ impl CpuStorage {
                 // (an OR over the exponent bits: unlike a short-circuiting `any` it vectorizes, and it runs in parallel)
                 let non_finite = |c: &[f32]| c.iter().fold(false, |bad, x| bad | (x.to_bits() & 0x7f80_0000 == 0x7f80_0000));
                 #[cfg(feature = "rayon")]
-                let bad = src.par_chunks(EW_CHUNK).any(non_finite);
+                let bad = if cheap_par(src.len()) {
+                    let flag = std::sync::atomic::AtomicBool::new(false);
+                    crate::hot::for_each(src.len().div_ceil(CHEAP_CHUNK), |i| {
+                        if non_finite(&src[i * CHEAP_CHUNK..src.len().min((i + 1) * CHEAP_CHUNK)]) {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                    flag.load(std::sync::atomic::Ordering::Relaxed)
+                } else {
+                    non_finite(src)
+                };
                 #[cfg(not(feature = "rayon"))]
                 let bad = non_finite(src);
                 if bad {
                     return None;
                 }
                 let mut out = crate::pool::take::<f32>(total).unwrap_or_else(|| vec![0.0; total]);
-                let row_fn = |(src_row, dst_row): (&[f32], &mut [f32])| {
-                    if super::simd_x86::softmax_row_f32(src_row, dst_row) {
-                        return;
-                    }
-                    let mut m = f32::NEG_INFINITY;
-                    for &x in src_row {
-                        if x > m {
-                            m = x;
-                        }
-                    }
-                    // the exponentials in their own loop (it vectorizes); the ordered sum stays a separate scalar pass
-                    for (d, &x) in dst_row.iter_mut().zip(src_row.iter()) {
-                        *d = fast_exp_f32(x - m);
-                    }
-                    let mut sum = 0.0f32;
-                    for &e in dst_row.iter() {
-                        sum += e;
-                    }
-                    let inv = 1.0f32 / sum;
-                    for d in dst_row.iter_mut() {
-                        *d *= inv;
-                    }
-                };
+                let row_fn = |(src_row, dst_row): (&[f32], &mut [f32])| softmax_row_finite_f32(src_row, dst_row);
                 #[cfg(feature = "rayon")]
-                if total >= 16384 {
-                    // several rows per task (about EW_CHUNK elements), not one task per row
-                    let block = cols * (EW_CHUNK / cols).max(1);
-                    src.par_chunks(block)
-                        .zip(out.par_chunks_mut(block))
-                        .for_each(|(s, d)| s.chunks(cols).zip(d.chunks_mut(cols)).for_each(row_fn));
+                if total >= WARM_PAR_MIN {
+                    // several rows per task, not one task per row; compute-bound (exp), so parallel from 64K elements even when cold
+                    let block = cols * ((CHEAP_CHUNK / 2) / cols).max(1);
+                    crate::hot::for_chunks_mut(&mut out, block, |i, d| src[i * block..][..d.len()].chunks(cols).zip(d.chunks_mut(cols)).for_each(row_fn));
                     return Some(Self::F32(out));
                 }
                 src.chunks(cols).zip(out.chunks_mut(cols)).for_each(row_fn);
@@ -1960,10 +3592,23 @@ impl CpuStorage {
             Self::F64(v) => {
                 let range = layout.contiguous_range_in(v.len())?;
                 let src = &v[range];
-                if src.iter().any(|&x| !x.is_finite()) {
+                // an OR over the exponent bits (it vectorizes, unlike a short-circuiting `any`), in parallel chunks when large
+                let non_finite = |c: &[f64]| c.iter().fold(false, |bad, x| bad | (x.to_bits() & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000));
+                let bad = if cheap_par(src.len()) {
+                    let flag = std::sync::atomic::AtomicBool::new(false);
+                    crate::hot::for_each(src.len().div_ceil(CHEAP_CHUNK), |i| {
+                        if non_finite(&src[i * CHEAP_CHUNK..src.len().min((i + 1) * CHEAP_CHUNK)]) {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                    flag.load(std::sync::atomic::Ordering::Relaxed)
+                } else {
+                    non_finite(src)
+                };
+                if bad {
                     return None;
                 }
-                let mut out = vec![0.0f64; total];
+                let mut out = crate::pool::take::<f64>(total).unwrap_or_else(|| vec![0.0f64; total]);
                 let row_fn = |(src_row, dst_row): (&[f64], &mut [f64])| {
                     let mut m = f64::NEG_INFINITY;
                     for &x in src_row {
@@ -1982,11 +3627,10 @@ impl CpuStorage {
                         *d *= inv;
                     }
                 };
-                #[cfg(feature = "rayon")]
-                if total >= 16384 {
-                    src.par_chunks(cols)
-                        .zip(out.par_chunks_mut(cols))
-                        .for_each(row_fn);
+                if total >= WARM_PAR_MIN {
+                    // several rows per task, not one task per row; compute-bound (exp), so parallel from 64K elements even when cold
+                    let block = cols * ((CHEAP_CHUNK / 2) / cols).max(1);
+                    crate::hot::for_chunks_mut(&mut out, block, |i, d| src[i * block..][..d.len()].chunks(cols).zip(d.chunks_mut(cols)).for_each(row_fn));
                     return Some(Self::F64(out));
                 }
                 src.chunks(cols).zip(out.chunks_mut(cols)).for_each(row_fn);
@@ -2045,7 +3689,7 @@ impl CpuStorage {
                 if total >= 16384 {
                     // blocks of rows (about 16K elements): a task per row is mostly scheduling for the usual 256-4096 wide rows
                     let block = d * (16384 / d).max(1);
-                    src.par_chunks(block).zip(out.par_chunks_mut(block)).for_each(|(s, o)| s.chunks(d).zip(o.chunks_mut(d)).for_each(row_fn));
+                    crate::hot::for_chunks_mut(&mut out, block, |i, o| src[i * block..][..o.len()].chunks(d).zip(o.chunks_mut(d)).for_each(row_fn));
                     return Some(Self::F32(out));
                 }
                 src.chunks(d).zip(out.chunks_mut(d)).for_each(row_fn);
@@ -2064,31 +3708,37 @@ impl CpuStorage {
         }
         match (self, x) {
             (Self::F32(gv), Self::F32(xv)) => {
-                let gr = g_layout.contiguous_range_in(gv.len())?;
                 let xr = x_layout.contiguous_range_in(xv.len())?;
-                let gs = &gv[gr];
                 let xs = &xv[xr];
+                // `g` may be a broadcast scalar (all strides 0), the gradient of a `.sum()` loss: a chunk of copies stands in for
+                // it (it used to send the backward to the composed form, eleven full-size passes)
+                let scalar_g = g_layout.strides().iter().all(|&s| s == 0).then(|| gv.get(g_layout.offset()).copied()).flatten();
+                let gs: &[f32] = match scalar_g {
+                    Some(_) => &[],
+                    None => &gv[g_layout.contiguous_range_in(gv.len())?],
+                };
+                const CHUNK: usize = 8192;
+                let g_fill = scalar_g.map_or_else(Vec::new, |g| vec![g; total.min(CHUNK)]);
                 let mut out = crate::pool::take::<f32>(total).unwrap_or_else(|| vec![0.0; total]);
                 const INV_SQRT2PI: f32 = 0.398_942_3;
-                let chunk_fn = |((dst, g_c), x_c): ((&mut [f32], &[f32]), &[f32])| {
+                let chunk_fn = |(i, dst): (usize, &mut [f32])| {
+                    let x_c = &xs[i * CHUNK..i * CHUNK + dst.len()];
+                    let g_c = if scalar_g.is_some() { &g_fill[..dst.len()] } else { &gs[i * CHUNK..i * CHUNK + dst.len()] };
                     if super::simd_x86::gelu_backward_f32_slice(g_c, x_c, dst) {
                         return;
                     }
                     for ((o, &g), &xv) in dst.iter_mut().zip(g_c).zip(x_c) {
                         let cdf = fast_norm_cdf_f32(xv);
-                        let pdf = fast_exp_f32(-0.5 * xv * xv) * INV_SQRT2PI;
+                        let pdf = exp_nonpos_ftz_f32(-0.5 * xv * xv) * INV_SQRT2PI;
                         *o = g * (cdf + xv * pdf);
                     }
                 };
                 #[cfg(feature = "rayon")]
                 if total >= 16384 {
-                    out.par_chunks_mut(8192)
-                        .zip(gs.par_chunks(8192))
-                        .zip(xs.par_chunks(8192))
-                        .for_each(chunk_fn);
+                    crate::hot::for_chunks_mut(&mut out[..], CHUNK, |i, o| chunk_fn((i, o)));
                     return Some(Self::F32(out));
                 }
-                chunk_fn(((&mut out, gs), xs));
+                out.chunks_mut(CHUNK).enumerate().for_each(chunk_fn);
                 Some(Self::F32(out))
             }
             _ => None,
@@ -2122,8 +3772,8 @@ impl CpuStorage {
                 }
             };
             #[cfg(feature = "rayon")]
-            if out.len() >= CHEAP_PAR_MIN {
-                out.par_chunks_mut(CHUNK).enumerate().for_each(body);
+            if cheap_par(out.len()) {
+                crate::hot::for_chunks_mut(&mut out[..], CHUNK, |i, o| body((i, o)));
                 return;
             }
             out.chunks_mut(CHUNK).enumerate().for_each(body);
@@ -2133,12 +3783,211 @@ impl CpuStorage {
             UnaryBwd::SigmoidFromOutput => pass(&mut out, g_s, scalar_g, a_s, |y| y * (1.0 - y)),
             UnaryBwd::ExpFromOutput => pass(&mut out, g_s, scalar_g, a_s, |y| y),
             UnaryBwd::ReluFromInput => pass(&mut out, g_s, scalar_g, a_s, |x| if x > 0.0 { 1.0 } else { 0.0 }),
+            UnaryBwd::LeakyReluFromInput(slope) => pass(&mut out, g_s, scalar_g, a_s, move |x| if x > 0.0 { 1.0 } else { slope }),
             UnaryBwd::SquareFromInput => pass(&mut out, g_s, scalar_g, a_s, |x| 2.0 * x),
+            UnaryBwd::ClampFromInput(lo, hi) => {
+                pass(&mut out, g_s, scalar_g, a_s, move |x| if x > lo && x < hi { 1.0 } else { 0.0 })
+            }
+            UnaryBwd::HardswishFromInput => {
+                pass(&mut out, g_s, scalar_g, a_s, |x| if x <= -3.0 { 0.0 } else if x >= 3.0 { 1.0 } else { x / 3.0 + 0.5 })
+            }
+            UnaryBwd::HardsigmoidFromInput => {
+                pass(&mut out, g_s, scalar_g, a_s, |x| if x > -3.0 && x < 3.0 { 1.0 / 6.0 } else { 0.0 })
+            }
+            UnaryBwd::GeluTanhFromInput => {
+                const CHUNK: usize = 4096;
+                let c = std::f32::consts::FRAC_2_PI.sqrt();
+                let body = |(i, dst): (usize, &mut [f32])| {
+                    let a_c = &a_s[i * CHUNK..i * CHUNK + dst.len()];
+                    let mut u = [0.0f32; CHUNK];
+                    u.iter_mut().zip(a_c).for_each(|(u, &x)| *u = c * (x + 0.044715 * (x * x * x)));
+                    if !super::simd_x86::tanh_f32_slice(&u[..a_c.len()], dst) {
+                        dst.iter_mut().zip(&u).for_each(|(t, &u)| *t = u.tanh());
+                    }
+                    let d = |t: f32, x: f32| 0.5 * ((1.0 + t) + x * (1.0 - t * t) * (c * (1.0 + 3.0 * 0.044715 * (x * x))));
+                    match scalar_g {
+                        Some(g) => dst.iter_mut().zip(a_c).for_each(|(t, &x)| *t = g * d(*t, x)),
+                        None => dst.iter_mut().zip(&g_s[i * CHUNK..i * CHUNK + a_c.len()]).zip(a_c).for_each(|((t, &g), &x)| *t = g * d(*t, x)),
+                    }
+                };
+                #[cfg(feature = "rayon")]
+                if out.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
+                    crate::hot::for_chunks_mut(&mut out[..], CHUNK, |i, o| body((i, o)));
+                    return Some(Self::F32(out));
+                }
+                out.chunks_mut(CHUNK).enumerate().for_each(body);
+            }
+            UnaryBwd::SiluFromInput => {
+                // the sigmoid is written into the output chunk by the vectorized kernel and the derivative formed in place: the
+                // operations of the composed backward (seven full-size passes) in their order, so the same bits
+                const CHUNK: usize = 8192;
+                let body = |(i, dst): (usize, &mut [f32])| {
+                    let a_c = &a_s[i * CHUNK..i * CHUNK + dst.len()];
+                    if !super::simd_x86::sigmoid_f32_slice(a_c, dst) {
+                        dst.iter_mut().zip(a_c).for_each(|(s, &x)| *s = fast_sigmoid_f32(x));
+                    }
+                    let d = |s: f32, x: f32| s * (1.0 + x * (1.0 - s));
+                    match scalar_g {
+                        Some(g) => dst.iter_mut().zip(a_c).for_each(|(s, &x)| *s = g * d(*s, x)),
+                        None => dst.iter_mut().zip(&g_s[i * CHUNK..i * CHUNK + a_c.len()]).zip(a_c).for_each(|((s, &g), &x)| *s = g * d(*s, x)),
+                    }
+                };
+                #[cfg(feature = "rayon")]
+                if out.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
+                    crate::hot::for_chunks_mut(&mut out[..], CHUNK, |i, o| body((i, o)));
+                    return Some(Self::F32(out));
+                }
+                out.chunks_mut(CHUNK).enumerate().for_each(body);
+            }
+            UnaryBwd::LogSigmoidFromInput => {
+                // the composed backward's negation, sigmoid and product in one pass (three full-size passes before)
+                const CHUNK: usize = 8192;
+                let body = |(i, dst): (usize, &mut [f32])| {
+                    let a_c = &a_s[i * CHUNK..i * CHUNK + dst.len()];
+                    let mut neg = [0.0f32; CHUNK];
+                    neg.iter_mut().zip(a_c).for_each(|(n, &x)| *n = -x);
+                    let neg = &neg[..a_c.len()];
+                    if !super::simd_x86::sigmoid_f32_slice(neg, dst) {
+                        dst.iter_mut().zip(neg).for_each(|(s, &x)| *s = fast_sigmoid_f32(x));
+                    }
+                    match scalar_g {
+                        Some(g) => dst.iter_mut().for_each(|s| *s *= g),
+                        None => dst.iter_mut().zip(&g_s[i * CHUNK..i * CHUNK + a_c.len()]).for_each(|(s, &g)| *s *= g),
+                    }
+                };
+                #[cfg(feature = "rayon")]
+                if out.len() >= SIMD_TRANSCENDENTAL_PAR_MIN {
+                    crate::hot::for_chunks_mut(&mut out[..], CHUNK, |i, o| body((i, o)));
+                    return Some(Self::F32(out));
+                }
+                out.chunks_mut(CHUNK).enumerate().for_each(body);
+            }
         }
         Some(Self::F32(out))
     }
 
+    /// A half-width float tensor as `f32` storage (exact; F16C eight lanes at a time for `f16`) together with the layout to read it
+    /// by: the whole storage converted once and the caller's layout kept, so a broadcast scalar or a strided view stays as it is
+    /// (materializing the logical elements of a broadcast operand cost more than the arithmetic); a view reading a small part of
+    /// a much larger storage is materialized instead. `None` for any other dtype.
+    fn half_to_f32(&self, layout: &Layout) -> Option<(Self, Layout)> {
+        let n_view: usize = layout.shape().iter().product();
+        let len = self.len();
+        if !matches!(self, Self::F16(_) | Self::BF16(_)) {
+            return None;
+        }
+        if len > 4 * n_view + 4096 {
+            return Some((Self::F32(self.to_vec::<f32>(layout)), Layout::contiguous(layout.shape().to_vec())));
+        }
+        let out = match self {
+            Self::F16(v) => {
+                let mut out = crate::pool::take_f32(len).unwrap_or_default();
+                if out.len() != len {
+                    out = vec![0.0f32; len];
+                }
+                f16_to_f32_slice(v, &mut out);
+                out
+            }
+            Self::BF16(v) => {
+                let mut out = crate::pool::take_f32(len).unwrap_or_default();
+                if out.len() != len {
+                    out = vec![0.0f32; len];
+                }
+                par_convert(v, &mut out, |x: bf16| x.to_f32());
+                out
+            }
+            _ => return None,
+        };
+        Some((Self::F32(out), layout.clone()))
+    }
+
+    /// The `f32` result `y` of an operation on [`Self::half_to_f32`] data rounded back to the half-width dtype of `like` (round to
+    /// nearest even, as the per-element path did); any other result (a mask, positions) passes through.
+    fn f32_into_half_like(y: Self, like: &Self) -> Self {
+        match (y, like) {
+            (Self::F32(v), Self::F16(_)) => {
+                let mut out = crate::pool::take::<f16>(v.len()).unwrap_or_default();
+                if out.len() != v.len() {
+                    out = vec![f16::ZERO; v.len()];
+                }
+                f32_to_f16_slice(&v, &mut out);
+                crate::pool::give(v);
+                Self::F16(out)
+            }
+            (Self::F32(v), Self::BF16(_)) => {
+                let mut out = crate::pool::take::<bf16>(v.len()).unwrap_or_default();
+                if out.len() != v.len() {
+                    out = vec![bf16::ZERO; v.len()];
+                }
+                par_convert(&v, &mut out, bf16::from_f32);
+                crate::pool::give(v);
+                Self::BF16(out)
+            }
+            (y, _) => y,
+        }
+    }
+
+    /// A contiguous copy of a large transposed (or permuted) f32 / f64 / i32 / i64 view, for the element-wise kernels: read in
+    /// place such a view touches a new cache line per element (`a.t() + b` took 10-16x a contiguous pass), while the tiled
+    /// copy costs about as much as the operation. `None` for other views; give the copy back with [`Self::recycle`].
+    fn untransposed(&self, layout: &Layout) -> Option<(Self, Layout)> {
+        let n: usize = layout.shape().iter().product();
+        if n < 1 << 14 {
+            return None;
+        }
+        let copy = match self {
+            Self::F32(v) => Self::F32(tiled_transpose_copy(v, layout)?),
+            Self::F64(v) => Self::F64(tiled_transpose_copy(v, layout)?),
+            Self::I32(v) => Self::I32(tiled_transpose_copy(v, layout)?),
+            Self::I64(v) => Self::I64(tiled_transpose_copy(v, layout)?),
+            _ => return None,
+        };
+        Some((copy, Layout::contiguous(layout.shape().to_vec())))
+    }
+
+    /// Hands a temporary buffer back to the pool.
+    fn recycle(self) {
+        match self {
+            Self::F32(v) => crate::pool::give(v),
+            Self::F64(v) => crate::pool::give_typed(v),
+            Self::I32(v) => crate::pool::give_typed(v),
+            Self::I64(v) => crate::pool::give_typed(v),
+            _ => {}
+        }
+    }
+
     pub fn unary_op(&self, layout: &Layout, op: UnaryOp) -> Result<Self> {
+        if let Some((x, xl)) = self.untransposed(layout) {
+            let y = x.unary_op(&xl, op);
+            x.recycle();
+            return y;
+        }
+        // any other strided f32 view (a `chunk` or `narrow` of the last dimension): the vector kernels need contiguous input,
+        // and compacting costs a fraction of the per-element path (`sigmoid` of a half was 5x its contiguous time)
+        if let Self::F32(v) = self {
+            let n: usize = layout.shape().iter().product();
+            if n >= 64 && layout.contiguous_range_in(v.len()).is_none() {
+                let mut buf = crate::pool::take::<f32>(n).unwrap_or_else(|| vec![0.0; n]);
+                if strided_map_into(v, layout, |x| x, &mut buf) {
+                    let x = Self::F32(buf);
+                    let y = x.unary_op(&Layout::contiguous(layout.shape().to_vec()), op);
+                    x.recycle();
+                    return y;
+                }
+                crate::pool::give(buf);
+            }
+        }
+        // half-width floats: the operation runs on an `f32` copy through the vectorized kernels and is rounded back once (the
+        // per-element path converted with software `f16` arithmetic: 5-17x the reference's time)
+        if matches!(self, Self::F16(_) | Self::BF16(_)) && op != UnaryOp::LogicalNot && layout.shape().iter().product::<usize>() >= 4096 {
+            if let Some((x32, xl)) = self.half_to_f32(layout) {
+                let y = x32.unary_op(&xl, op)?;
+                if let Self::F32(v) = x32 {
+                    crate::pool::give(v);
+                }
+                return Ok(Self::f32_into_half_like(y, self));
+            }
+        }
         if op == UnaryOp::LogicalNot {
             let b = self.to_vec::<bool>(layout);
             return Ok(Self::Bool(b.into_iter().map(|x| !x).collect()));
@@ -2150,7 +3999,8 @@ impl CpuStorage {
                     if let Some(mut out) = crate::pool::take(src.len()) {
                         #[cfg(feature = "rayon")]
                         if src.len() >= 16384 {
-                            out.par_chunks_mut(8192).zip(src.par_chunks(8192)).for_each(|(o, s)| {
+                            crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                                let s = &src[i * 8192..][..o.len()];
                                 for (dst, &x) in o.iter_mut().zip(s) {
                                     *dst = ($map_fn)(x);
                                 }
@@ -2165,7 +4015,8 @@ impl CpuStorage {
                     #[cfg(feature = "rayon")]
                     if src.len() >= 16384 {
                         let mut out = vec![Default::default(); src.len()];
-                        out.par_chunks_mut(8192).zip(src.par_chunks(8192)).for_each(|(o, s)| {
+                        crate::hot::for_chunks_mut(&mut out[..], 8192, |i, o| {
+                            let s = &src[i * 8192..][..o.len()];
                             for (dst, &x) in o.iter_mut().zip(s) {
                                 *dst = ($map_fn)(x);
                             }
@@ -2191,7 +4042,7 @@ impl CpuStorage {
                         let mut out = vec![Default::default(); n];
                         #[cfg(feature = "rayon")]
                         if n >= 16384 {
-                            out.par_chunks_mut(cols).enumerate().for_each(|(r, row_out)| {
+                            crate::hot::for_chunks_mut(&mut out, cols, |r, row_out| {
                                 let mut idx = offset as isize + r as isize * s0;
                                 for dst in row_out.iter_mut() {
                                     *dst = ($map_fn)($v[idx as usize]);
@@ -2237,7 +4088,18 @@ impl CpuStorage {
                 }
                 run_unary!(F32, v, |x: f32| eval_unary_f32(x, op))
             }
-            Self::F64(v) => run_unary!(F64, v, |x: f64| eval_unary_f64(x, op)),
+            // the operation fixed outside the element loop for the common ones (the generic closure re-matched it per element)
+            Self::F64(v) => match op {
+                UnaryOp::Relu => run_unary!(F64, v, |x: f64| if x < 0.0 { 0.0 } else { x }),
+                UnaryOp::Neg => run_unary!(F64, v, |x: f64| -x),
+                UnaryOp::Abs => run_unary!(F64, v, |x: f64| x.abs()),
+                UnaryOp::Square => run_unary!(F64, v, |x: f64| x * x),
+                UnaryOp::Sqrt => run_unary!(F64, v, |x: f64| x.sqrt()),
+                UnaryOp::Exp => run_unary!(F64, v, |x: f64| x.exp()),
+                UnaryOp::AddScalar(sc) => run_unary!(F64, v, |x: f64| x + sc),
+                UnaryOp::MulScalar(sc) => run_unary!(F64, v, |x: f64| x * sc),
+                _ => run_unary!(F64, v, |x: f64| eval_unary_f64(x, op)),
+            },
             Self::C64(_) | Self::C128(_) if !complex_unary_supported(op) => Err(Error::UnsupportedDType {
                 op: "unary_op (no complex definition)",
                 dtype: self.dtype(),
@@ -2268,8 +4130,38 @@ impl CpuStorage {
             Self::BF16(v) => run_unary!(BF16, v, |x: bf16| bf16::from_f32(eval_unary_f32(x.to_f32(), op))),
             Self::F8E4M3(v) => run_unary!(F8E4M3, v, |x: f8e4m3| f8e4m3::from_f32(eval_unary_f32(x.to_f32(), op))),
             Self::F8E5M2(v) => run_unary!(F8E5M2, v, |x: f8e5m2| f8e5m2::from_f32(eval_unary_f32(x.to_f32(), op))),
-            Self::I32(v) => run_unary!(I32, v, |x: i32| int_unary_exact!(x, op, signed).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as i32)),
-            Self::I64(v) => run_unary!(I64, v, |x: i64| int_unary_exact!(x, op, signed).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64)),
+            Self::I32(v) => match op {
+                // a whole scalar picks its loop once (matching the op per element made `ints * 3` 11x `ints + ints`)
+                UnaryOp::MulScalar(k) if k.fract() == 0.0 && k.abs() < 9.2e18 => {
+                    let k = k as i64 as i32;
+                    run_unary!(I32, v, |x: i32| x.wrapping_mul(k))
+                }
+                UnaryOp::AddScalar(k) if k.fract() == 0.0 && k.abs() < 9.2e18 => {
+                    let k = k as i64 as i32;
+                    run_unary!(I32, v, |x: i32| x.wrapping_add(k))
+                }
+                UnaryOp::Clamp(lo, hi) if !lo.is_nan() && !hi.is_nan() => {
+                    let (lo, hi) = (lo as i32, hi as i32);
+                    run_unary!(I32, v, |x: i32| x.max(lo).min(hi))
+                }
+                _ => run_unary!(I32, v, |x: i32| int_unary_exact!(x, op, signed).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as i32)),
+            },
+            Self::I64(v) => match op {
+                // a whole scalar picks its loop once (matching the op per element made `ints * 3` 11x `ints + ints`)
+                UnaryOp::MulScalar(k) if k.fract() == 0.0 && k.abs() < 9.2e18 => {
+                    let k = k as i64 as i64;
+                    run_unary!(I64, v, |x: i64| x.wrapping_mul(k))
+                }
+                UnaryOp::AddScalar(k) if k.fract() == 0.0 && k.abs() < 9.2e18 => {
+                    let k = k as i64 as i64;
+                    run_unary!(I64, v, |x: i64| x.wrapping_add(k))
+                }
+                UnaryOp::Clamp(lo, hi) if !lo.is_nan() && !hi.is_nan() => {
+                    let (lo, hi) = (lo as i64, hi as i64);
+                    run_unary!(I64, v, |x: i64| x.max(lo).min(hi))
+                }
+                _ => run_unary!(I64, v, |x: i64| int_unary_exact!(x, op, signed).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64)),
+            },
             Self::U8(v) => run_unary!(U8, v, |x: u8| int_unary_exact!(x, op, unsigned).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as u8)),
             Self::I8(v) => run_unary!(I8, v, |x: i8| int_unary_exact!(x, op, signed).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as i8)),
             Self::I16(v) => run_unary!(I16, v, |x: i16| int_unary_exact!(x, op, signed).unwrap_or_else(|| eval_unary_f64(x as f64, op) as i64 as i16)),
@@ -2344,6 +4236,28 @@ impl CpuStorage {
                 got: rhs_l.shape().to_vec(),
             });
         }
+        if let Some((a, al)) = self.untransposed(lhs_l) {
+            let y = a.binary_op(&al, rhs, rhs_l, op);
+            a.recycle();
+            return y;
+        }
+        if let Some((b, bl)) = rhs.untransposed(rhs_l) {
+            let y = self.binary_op(lhs_l, &b, &bl, op);
+            b.recycle();
+            return y;
+        }
+        // half-width floats: both operands as `f32`, the vectorized kernels, one rounding back (see `unary_op`)
+        if matches!(self, Self::F16(_) | Self::BF16(_)) && lhs_l.shape().iter().product::<usize>() >= 4096 {
+            if let (Some((a32, al)), Some((b32, bl))) = (self.half_to_f32(lhs_l), rhs.half_to_f32(rhs_l)) {
+                let y = a32.binary_op(&al, &b32, &bl, op)?;
+                for t in [a32, b32] {
+                    if let Self::F32(v) = t {
+                        crate::pool::give(v);
+                    }
+                }
+                return Ok(Self::f32_into_half_like(y, self));
+            }
+        }
         // Boolean div/pow have no meaning; returning lhs silently hid type errors.
         if matches!(self, Self::Bool(_)) && matches!(op, BinaryOp::Div | BinaryOp::Pow | BinaryOp::Fmod | BinaryOp::Remainder | BinaryOp::FloorDiv) {
             return Err(Error::Msg("boolean div, pow and remainders are not supported".into()));
@@ -2361,8 +4275,6 @@ impl CpuStorage {
         // silently saturated/wrapped huge powers hid bugs, so both are errors.
         if matches!(op, BinaryOp::Pow) && matches!(self, Self::I32(_) | Self::I64(_) | Self::U8(_) | Self::I8(_) | Self::I16(_) | Self::U16(_) | Self::U32(_) | Self::U64(_))
         {
-            let bases = self.to_vec::<i64>(lhs_l);
-            let exps = rhs.to_vec::<i64>(rhs_l);
             let (lo, hi) = match self {
                 Self::I32(_) => (i32::MIN as i128, i32::MAX as i128),
                 Self::I64(_) => (i64::MIN as i128, i64::MAX as i128),
@@ -2374,6 +4286,17 @@ impl CpuStorage {
                 Self::U64(_) => (0, u64::MAX as i128),
                 _ => unreachable!("guarded by the outer matches"),
             };
+            let fits = move |b: i64, e: i64| {
+                e >= 0
+                    && u32::try_from(e).ok().and_then(|k| b.checked_pow(k)).map(i128::from).or_else(|| int_pow_exact(b, e)).is_some_and(|v| v >= lo && v <= hi)
+            };
+            let all = |v: Vec<bool>| v.iter().fold(true, |a, &b| a & b);
+            let checked = match (self, rhs) {
+                (Self::I64(a), Self::I64(b)) => strided_binary(a, lhs_l, b, rhs_l, fits).map(all),
+                (Self::I32(a), Self::I32(b)) => strided_binary(a, lhs_l, b, rhs_l, move |b: i32, e: i32| fits(b.into(), e.into())).map(all),
+                _ => None,
+            };
+            let (bases, exps) = if checked == Some(true) { (Vec::new(), Vec::new()) } else { (self.to_vec::<i64>(lhs_l), rhs.to_vec::<i64>(rhs_l)) };
             for (&b, &e) in bases.iter().zip(exps.iter()) {
                 if e < 0 {
                     return Err(Error::Msg(format!(
@@ -2401,10 +4324,18 @@ impl CpuStorage {
                         let sa = &$a[ra];
                         let sb = &$b[rb];
                         if let Some(mut out) = crate::pool::take(sa.len().min(sb.len())) {
-                            #[cfg(feature = "rayon")]
-                            out.par_iter_mut().zip(sa.par_iter().zip(sb.par_iter())).for_each(|(o, (&x, &y))| *o = ($f)(x, y));
-                            #[cfg(not(feature = "rayon"))]
-                            out.iter_mut().zip(sa.iter().zip(sb.iter())).for_each(|(o, (&x, &y))| *o = ($f)(x, y));
+                            if cheap_par(out.len()) {
+                                crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |ci, o| {
+                                    let st = ci * CHEAP_CHUNK;
+                                    for ((d, &x), &y) in o.iter_mut().zip(&sa[st..]).zip(&sb[st..]) {
+                                        *d = ($f)(x, y);
+                                    }
+                                });
+                            } else {
+                                for ((d, &x), &y) in out.iter_mut().zip(sa).zip(sb) {
+                                    *d = ($f)(x, y);
+                                }
+                            }
                             return Ok(Self::$variant(out));
                         }
                         #[cfg(feature = "rayon")]
@@ -2434,10 +4365,17 @@ impl CpuStorage {
                             let b_val = $b[rhs_l.offset()];
                             let sa = &$a[ra];
                             if let Some(mut out) = crate::pool::take(sa.len()) {
-                                #[cfg(feature = "rayon")]
-                                out.par_iter_mut().zip(sa.par_iter()).for_each(|(o, &x)| *o = ($f)(x, b_val));
-                                #[cfg(not(feature = "rayon"))]
-                                out.iter_mut().zip(sa.iter()).for_each(|(o, &x)| *o = ($f)(x, b_val));
+                                if cheap_par(out.len()) {
+                                    crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |ci, o| {
+                                        for (d, &x) in o.iter_mut().zip(&sa[ci * CHEAP_CHUNK..]) {
+                                            *d = ($f)(x, b_val);
+                                        }
+                                    });
+                                } else {
+                                    for (d, &x) in out.iter_mut().zip(sa) {
+                                        *d = ($f)(x, b_val);
+                                    }
+                                }
                                 return Ok(Self::$variant(out));
                             }
                             #[cfg(feature = "rayon")]
@@ -2458,10 +4396,17 @@ impl CpuStorage {
                             let a_val = $a[lhs_l.offset()];
                             let sb = &$b[rb];
                             if let Some(mut out) = crate::pool::take(sb.len()) {
-                                #[cfg(feature = "rayon")]
-                                out.par_iter_mut().zip(sb.par_iter()).for_each(|(o, &y)| *o = ($f)(a_val, y));
-                                #[cfg(not(feature = "rayon"))]
-                                out.iter_mut().zip(sb.iter()).for_each(|(o, &y)| *o = ($f)(a_val, y));
+                                if cheap_par(out.len()) {
+                                    crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |ci, o| {
+                                        for (d, &y) in o.iter_mut().zip(&sb[ci * CHEAP_CHUNK..]) {
+                                            *d = ($f)(a_val, y);
+                                        }
+                                    });
+                                } else {
+                                    for (d, &y) in out.iter_mut().zip(sb) {
+                                        *d = ($f)(a_val, y);
+                                    }
+                                }
                                 return Ok(Self::$variant(out));
                             }
                             #[cfg(feature = "rayon")]
@@ -2496,7 +4441,7 @@ impl CpuStorage {
                                 let mut out = vec![Default::default(); total_n];
                                 #[cfg(feature = "rayon")]
                                 if total_n >= 16384 {
-                                    out.par_chunks_mut(cols).enumerate().for_each(|(r, out_row)| {
+                                    crate::hot::for_chunks_mut(&mut out, cols, |r, out_row| {
                                         let a_row = &$a[ra.start + r * cols..ra.start + (r + 1) * cols];
                                         let b_row = &$b[rhs_l.offset()..rhs_l.offset() + cols];
                                         for ((o, &x), &y) in out_row.iter_mut().zip(a_row).zip(b_row) {
@@ -2527,7 +4472,7 @@ impl CpuStorage {
                                 let mut out = vec![Default::default(); total_n];
                                 #[cfg(feature = "rayon")]
                                 if total_n >= 16384 {
-                                    out.par_chunks_mut(cols).enumerate().for_each(|(r, out_row)| {
+                                    crate::hot::for_chunks_mut(&mut out, cols, |r, out_row| {
                                         let a_row = &$a[lhs_l.offset()..lhs_l.offset() + cols];
                                         let b_row = &$b[rb.start + r * cols..rb.start + (r + 1) * cols];
                                         for ((o, &x), &y) in out_row.iter_mut().zip(a_row).zip(b_row) {
@@ -2561,7 +4506,7 @@ impl CpuStorage {
                                 let mut out = vec![Default::default(); total_n];
                                 #[cfg(feature = "rayon")]
                                 if total_n >= 16384 {
-                                    out.par_chunks_mut(cols).enumerate().for_each(|(r, out_row)| {
+                                    crate::hot::for_chunks_mut(&mut out, cols, |r, out_row| {
                                         let b_idx = (rhs_l.offset() as isize + r as isize * s0) as usize;
                                         let b_val = $b[b_idx];
                                         let a_row = &$a[ra.start + r * cols..ra.start + (r + 1) * cols];
@@ -2597,7 +4542,7 @@ impl CpuStorage {
                                 let mut out = vec![Default::default(); total_n];
                                 #[cfg(feature = "rayon")]
                                 if total_n >= 16384 {
-                                    out.par_chunks_mut(cols).enumerate().for_each(|(r, out_row)| {
+                                    crate::hot::for_chunks_mut(&mut out, cols, |r, out_row| {
                                         let a_idx = (lhs_l.offset() as isize + r as isize * s0) as usize;
                                         let a_val = $a[a_idx];
                                         let b_row = &$b[rb.start + r * cols..rb.start + (r + 1) * cols];
@@ -2675,17 +4620,51 @@ impl CpuStorage {
                 if let Some(out) = f32_row_broadcast(a, lhs_l, b, rhs_l, op) {
                     return Ok(Self::F32(out));
                 }
+                // any other strided pair (`diff`, a slice against a slice): the operation constant in each closure, so each row is one
+                // vectorized loop instead of a call of the generic `eval_bin_f32` per element
+                macro_rules! strided {
+                    ($op:expr) => {
+                        strided_binary(&a[..], lhs_l, &b[..], rhs_l, |x: f32, y: f32| eval_bin_f32(x, y, $op))
+                    };
+                }
+                let strided_out = match op {
+                    BinaryOp::Add => strided!(BinaryOp::Add),
+                    BinaryOp::Sub => strided!(BinaryOp::Sub),
+                    BinaryOp::Mul => strided!(BinaryOp::Mul),
+                    BinaryOp::Div => strided!(BinaryOp::Div),
+                    BinaryOp::Maximum => strided!(BinaryOp::Maximum),
+                    BinaryOp::Minimum => strided!(BinaryOp::Minimum),
+                    _ => None,
+                };
+                if let Some(out) = strided_out {
+                    return Ok(Self::F32(out));
+                }
                 run_bin!(F32, a, b, |x: f32, y: f32| eval_bin_f32(x, y, op))
             }
-            (Self::F64(a), Self::F64(b)) => {
-                run_bin!(F64, a, b, |x: f64, y: f64| eval_bin_f64(x, y, op))
-            }
-            (Self::C64(a), Self::C64(b)) => {
-                run_bin!(C64, a, b, |x: [f32; 2], y: [f32; 2]| eval_bin_c64(x, y, op))
-            }
-            (Self::C128(a), Self::C128(b)) => {
-                run_bin!(C128, a, b, |x: [f64; 2], y: [f64; 2]| eval_bin_c128(x, y, op))
-            }
+            // the operation fixed outside the element loop for the arithmetic ones (the generic closure re-matched it per element)
+            (Self::F64(a), Self::F64(b)) => match op {
+                BinaryOp::Add => run_bin!(F64, a, b, |x: f64, y: f64| x + y),
+                BinaryOp::Sub => run_bin!(F64, a, b, |x: f64, y: f64| x - y),
+                BinaryOp::Mul => run_bin!(F64, a, b, |x: f64, y: f64| x * y),
+                BinaryOp::Div => run_bin!(F64, a, b, |x: f64, y: f64| x / y),
+                _ => run_bin!(F64, a, b, |x: f64, y: f64| eval_bin_f64(x, y, op)),
+            },
+            // complex: the arithmetic of `eval_bin_c128` (done in f64 for `c64`, rounded once), the operation fixed per loop
+            (Self::C64(a), Self::C64(b)) => match op {
+                BinaryOp::Add => run_bin!(C64, a, b, |x: [f32; 2], y: [f32; 2]| [x[0] + y[0], x[1] + y[1]]),
+                BinaryOp::Sub => run_bin!(C64, a, b, |x: [f32; 2], y: [f32; 2]| [x[0] - y[0], x[1] - y[1]]),
+                BinaryOp::Mul => run_bin!(C64, a, b, |x: [f32; 2], y: [f32; 2]| {
+                    let (a0, a1, b0, b1) = (x[0] as f64, x[1] as f64, y[0] as f64, y[1] as f64);
+                    [(a0 * b0 - a1 * b1) as f32, (a0 * b1 + a1 * b0) as f32]
+                }),
+                _ => run_bin!(C64, a, b, |x: [f32; 2], y: [f32; 2]| eval_bin_c64(x, y, op)),
+            },
+            (Self::C128(a), Self::C128(b)) => match op {
+                BinaryOp::Add => run_bin!(C128, a, b, |x: [f64; 2], y: [f64; 2]| [x[0] + y[0], x[1] + y[1]]),
+                BinaryOp::Sub => run_bin!(C128, a, b, |x: [f64; 2], y: [f64; 2]| [x[0] - y[0], x[1] - y[1]]),
+                BinaryOp::Mul => run_bin!(C128, a, b, |x: [f64; 2], y: [f64; 2]| [x[0] * y[0] - x[1] * y[1], x[0] * y[1] + x[1] * y[0]]),
+                _ => run_bin!(C128, a, b, |x: [f64; 2], y: [f64; 2]| eval_bin_c128(x, y, op)),
+            },
             (Self::F16(a), Self::F16(b)) => run_bin!(F16, a, b, |x: f16, y: f16| {
                 f16::from_f32(eval_bin_f32(x.to_f32(), y.to_f32(), op))
             }),
@@ -2830,23 +4809,12 @@ impl CpuStorage {
                     rhs_l.contiguous_range_in($b.len()),
                 ) {
                     (Some(ra), Some(rb)) => {
-                        let sa = &$a[ra];
-                        let sb = &$b[rb];
-                        #[cfg(feature = "rayon")]
-                        if sa.len() >= 16384 {
-                            return Ok(Self::Bool(
-                                sa.par_iter()
-                                    .zip(sb.par_iter())
-                                    .map(|(&x, &y)| ($cmp_fn)(x, y))
-                                    .collect(),
-                            ));
-                        }
-                        Ok(Self::Bool(
-                            sa.iter()
-                                .zip(sb.iter())
-                                .map(|(&x, &y)| ($cmp_fn)(x, y))
-                                .collect(),
-                        ))
+                        let (sa, sb) = (&$a[ra], &$b[rb]);
+                        Ok(Self::Bool(cmp_fill(sa.len(), |i, o: &mut [bool]| {
+                            for ((d, &x), &y) in o.iter_mut().zip(&sa[i..]).zip(&sb[i..]) {
+                                *d = ($cmp_fn)(x, y);
+                            }
+                        })))
                     }
                     _ => {
                         let shape = lhs_l.shape();
@@ -2858,15 +4826,11 @@ impl CpuStorage {
                             let ra = lhs_l.contiguous_range_in($a.len()).unwrap();
                             let b_val = $b[rhs_l.offset()];
                             let sa = &$a[ra];
-                            #[cfg(feature = "rayon")]
-                            if sa.len() >= 16384 {
-                                return Ok(Self::Bool(
-                                    sa.par_iter().map(|&x| ($cmp_fn)(x, b_val)).collect(),
-                                ));
-                            }
-                            return Ok(Self::Bool(
-                                sa.iter().map(|&x| ($cmp_fn)(x, b_val)).collect(),
-                            ));
+                            return Ok(Self::Bool(cmp_fill(sa.len(), |i, o: &mut [bool]| {
+                                for (d, &x) in o.iter_mut().zip(&sa[i..]) {
+                                    *d = ($cmp_fn)(x, b_val);
+                                }
+                            })));
                         }
                         // 2. Scalar broadcast LHS
                         if lhs_l.strides().iter().all(|&s| s == 0)
@@ -2875,15 +4839,11 @@ impl CpuStorage {
                             let rb = rhs_l.contiguous_range_in($b.len()).unwrap();
                             let a_val = $a[lhs_l.offset()];
                             let sb = &$b[rb];
-                            #[cfg(feature = "rayon")]
-                            if sb.len() >= 16384 {
-                                return Ok(Self::Bool(
-                                    sb.par_iter().map(|&y| ($cmp_fn)(a_val, y)).collect(),
-                                ));
-                            }
-                            return Ok(Self::Bool(
-                                sb.iter().map(|&y| ($cmp_fn)(a_val, y)).collect(),
-                            ));
+                            return Ok(Self::Bool(cmp_fill(sb.len(), |i, o: &mut [bool]| {
+                                for (d, &y) in o.iter_mut().zip(&sb[i..]) {
+                                    *d = ($cmp_fn)(a_val, y);
+                                }
+                            })));
                         }
                         // 3. Trailing row broadcast RHS
                         if !shape.is_empty()
@@ -2897,7 +4857,7 @@ impl CpuStorage {
                                 let mut out = vec![false; total_n];
                                 #[cfg(feature = "rayon")]
                                 if total_n >= 16384 {
-                                    out.par_chunks_mut(cols).enumerate().for_each(|(r, out_row)| {
+                                    crate::hot::for_chunks_mut(&mut out, cols, |r, out_row| {
                                         let a_row = &$a[ra.start + r * cols..ra.start + (r + 1) * cols];
                                         let b_row = &$b[rhs_l.offset()..rhs_l.offset() + cols];
                                         for ((o, &x), &y) in out_row.iter_mut().zip(a_row).zip(b_row) {
@@ -2928,7 +4888,7 @@ impl CpuStorage {
                                 let mut out = vec![false; total_n];
                                 #[cfg(feature = "rayon")]
                                 if total_n >= 16384 {
-                                    out.par_chunks_mut(cols).enumerate().for_each(|(r, out_row)| {
+                                    crate::hot::for_chunks_mut(&mut out, cols, |r, out_row| {
                                         let a_row = &$a[lhs_l.offset()..lhs_l.offset() + cols];
                                         let b_row = &$b[rb.start + r * cols..rb.start + (r + 1) * cols];
                                         for ((o, &x), &y) in out_row.iter_mut().zip(a_row).zip(b_row) {
@@ -2962,7 +4922,7 @@ impl CpuStorage {
                                 let mut out = vec![false; total_n];
                                 #[cfg(feature = "rayon")]
                                 if total_n >= 16384 {
-                                    out.par_chunks_mut(cols).enumerate().for_each(|(r, out_row)| {
+                                    crate::hot::for_chunks_mut(&mut out, cols, |r, out_row| {
                                         let b_idx = (rhs_l.offset() as isize + r as isize * s0) as usize;
                                         let b_val = $b[b_idx];
                                         let a_row = &$a[ra.start + r * cols..ra.start + (r + 1) * cols];
@@ -2998,7 +4958,7 @@ impl CpuStorage {
                                 let mut out = vec![false; total_n];
                                 #[cfg(feature = "rayon")]
                                 if total_n >= 16384 {
-                                    out.par_chunks_mut(cols).enumerate().for_each(|(r, out_row)| {
+                                    crate::hot::for_chunks_mut(&mut out, cols, |r, out_row| {
                                         let a_idx = (lhs_l.offset() as isize + r as isize * s0) as usize;
                                         let a_val = $a[a_idx];
                                         let b_row = &$b[rb.start + r * cols..rb.start + (r + 1) * cols];
@@ -3019,14 +4979,10 @@ impl CpuStorage {
                                 return Ok(Self::Bool(out));
                             }
                         }
-                        // General fallback
-                        Ok(Self::Bool(
-                            lhs_l
-                                .storage_offsets()
-                                .zip(rhs_l.storage_offsets())
-                                .map(|(ia, ib)| ($cmp_fn)($a[ia], $b[ib]))
-                                .collect(),
-                        ))
+                        // General fallback (e.g. `row < column` masks): row by row; a 0-d pair takes the offset walk
+                        Ok(Self::Bool(strided_binary(&$a[..], lhs_l, &$b[..], rhs_l, $cmp_fn).unwrap_or_else(|| {
+                            lhs_l.storage_offsets().zip(rhs_l.storage_offsets()).map(|(ia, ib)| ($cmp_fn)($a[ia], $b[ib])).collect()
+                        })))
                     }
                 }
             }};
@@ -3034,6 +4990,9 @@ impl CpuStorage {
 
         match (self, rhs) {
             (Self::F32(a), Self::F32(b)) => {
+                if let Some(r) = f32_cmp_fast(a, lhs_l, b, rhs_l, op) {
+                    return Ok(r);
+                }
                 run_cmp!(a, b, |x: f32, y: f32| eval_cmp(x, y, op))
             }
             (Self::F64(a), Self::F64(b)) => {
@@ -3123,30 +5082,25 @@ impl CpuStorage {
                         BitOp::Or => x | y,
                         BitOp::Xor => x ^ y,
                     };
-                    let mut out = vec![Default::default(); sa.len()];
+                    let mut out = crate::pool::take(sa.len()).unwrap_or_else(|| vec![Default::default(); sa.len()]);
                     #[cfg(feature = "rayon")]
-                    if sa.len() >= CHEAP_PAR_MIN {
-                        out.par_chunks_mut(CHEAP_CHUNK).zip(sa.par_chunks(CHEAP_CHUNK).zip(sb.par_chunks(CHEAP_CHUNK))).for_each(
-                            |(o, (a, b))| o.iter_mut().zip(a.iter().zip(b)).for_each(|(o, (&x, &y))| *o = f(x, y)),
-                        );
+                    if cheap_par(sa.len()) {
+                        crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |i, o| {
+                            let (a, b) = (&sa[i * CHEAP_CHUNK..][..o.len()], &sb[i * CHEAP_CHUNK..][..o.len()]);
+                            o.iter_mut().zip(a.iter().zip(b)).for_each(|(o, (&x, &y))| *o = f(x, y))
+                        });
                         return Ok(Self::$variant(out));
                     }
                     out.iter_mut().zip(sa.iter().zip(sb)).for_each(|(o, (&x, &y))| *o = f(x, y));
                     return Ok(Self::$variant(out));
                 }
-                let out = lhs_l
-                    .storage_offsets()
-                    .zip(rhs_l.storage_offsets())
-                    .map(|(i, j)| {
-                        let x = $av[i];
-                        let y = $bv[j];
-                        match op {
-                            BitOp::And => x & y,
-                            BitOp::Or => x | y,
-                            BitOp::Xor => x ^ y,
-                        }
-                    })
-                    .collect();
+                let f = |x, y| match op {
+                    BitOp::And => x & y,
+                    BitOp::Or => x | y,
+                    BitOp::Xor => x ^ y,
+                };
+                let out = strided_binary(&$av[..], lhs_l, &$bv[..], rhs_l, f)
+                    .unwrap_or_else(|| lhs_l.storage_offsets().zip(rhs_l.storage_offsets()).map(|(i, j)| f($av[i], $bv[j])).collect());
                 Ok(Self::$variant(out))
             }};
         }
@@ -3189,15 +5143,23 @@ impl CpuStorage {
         // Truthiness is `!= 0` on every dtype (NaN is truthy).
         let a = self.to_vec::<bool>(lhs_l);
         let b = rhs.to_vec::<bool>(rhs_l);
-        let out: Vec<bool> = a
-            .into_iter()
-            .zip(b)
-            .map(|(x, y)| match op {
-                LogicOp::And => x && y,
-                LogicOp::Or => x || y,
-                LogicOp::Xor => x ^ y,
-            })
-            .collect();
+        let mut out: Vec<bool> = crate::pool::take::<bool>(a.len()).unwrap_or_default();
+        if out.len() != a.len() {
+            out = vec![false; a.len()];
+        }
+        let run = |start: usize, o: &mut [bool]| {
+            let it = o.iter_mut().zip(&a[start..]).zip(&b[start..]);
+            match op {
+                LogicOp::And => it.for_each(|((d, &x), &y)| *d = x & y),
+                LogicOp::Or => it.for_each(|((d, &x), &y)| *d = x | y),
+                LogicOp::Xor => it.for_each(|((d, &x), &y)| *d = x ^ y),
+            }
+        };
+        if cheap_par(out.len()) {
+            crate::hot::for_chunks_mut(&mut out, CHEAP_CHUNK, |i, o| run(i * CHEAP_CHUNK, o));
+        } else {
+            run(0, &mut out);
+        }
         Ok(Self::Bool(out))
     }
 
@@ -3226,15 +5188,15 @@ impl CpuStorage {
                 }
             };
             #[cfg(feature = "rayon")]
-            if n >= CHEAP_PAR_MIN {
-                out.par_chunks_mut(CHEAP_CHUNK).enumerate().for_each(|(i, o)| run(i * CHEAP_CHUNK, o));
+            if cheap_par(n) {
+                crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |i, o| run(i * CHEAP_CHUNK, o));
                 return out;
             }
             run(0, &mut out);
             out
         }
         macro_rules! typed_flags {
-            ($v:expr, $conv:expr) => {
+            ($v:expr, $conv:expr) => {{
                 if let Some(r) = layout.contiguous_range_in($v.len()) {
                     let conv = $conv;
                     return Ok(Self::Bool(match op {
@@ -3243,7 +5205,20 @@ impl CpuStorage {
                         PredOp::IsFinite => flags(&$v[r], |x| conv(x).is_finite()),
                     }));
                 }
-            };
+                // strided views walk their rows in place (they were widened into an f64 buffer on one thread, 14x the
+                // reference's time)
+                let conv = $conv;
+                let n: usize = layout.shape().iter().product();
+                let mut out = vec![false; n];
+                let done = match op {
+                    PredOp::IsNan => strided_map_into($v, layout, |x| conv(x).is_nan(), &mut out),
+                    PredOp::IsInf => strided_map_into($v, layout, |x| conv(x).is_infinite(), &mut out),
+                    PredOp::IsFinite => strided_map_into($v, layout, |x| conv(x).is_finite(), &mut out),
+                };
+                if done {
+                    return Ok(Self::Bool(out));
+                }
+            }};
         }
         match self {
             Self::F32(v) => typed_flags!(v, |x: f32| x),
@@ -3252,7 +5227,7 @@ impl CpuStorage {
             Self::BF16(v) => typed_flags!(v, |x: bf16| x.to_f32()),
             _ => {}
         }
-        // strided views: f16/f32 widen to f64 losslessly, preserving NaN/inf exactly.
+        // any layout left: f16/f32 widen to f64 losslessly, preserving NaN/inf exactly.
         let out: Vec<bool> = self
             .to_vec::<f64>(layout)
             .into_iter()
@@ -3268,9 +5243,11 @@ impl CpuStorage {
     pub fn bitwise_not(&self, layout: &Layout) -> Result<Self> {
         macro_rules! not_typed {
             ($variant:ident, $v:expr) => {{
-                Ok(Self::$variant(
-                    layout.storage_offsets().map(|i| !$v[i]).collect(),
-                ))
+                // the pooled, parallel row map (`~mask` walked storage offsets one element at a time: 40x the reference)
+                Ok(Self::$variant(match strided_map(&$v[..], layout, |x| !x) {
+                    Some(out) => out,
+                    None => layout.storage_offsets().map(|i| !$v[i]).collect(),
+                }))
             }};
         }
         match self {
@@ -3304,6 +5281,37 @@ impl CpuStorage {
             });
         }
         Ok(norm as usize)
+    }
+
+    /// [`check_index`](Self::check_index) of every entry, the error naming the first bad one. The pass is branch-free (the
+    /// sign bit of `v | (2 dim - 1 - v)`, `v = r + dim`, is set exactly outside `[-dim, dim)`), so it vectorizes: checking
+    /// element by element was half of a `scatter`.
+    fn check_indices(op: &'static str, idx: &[i64], dim: usize) -> Result<()> {
+        let (d, top) = (dim as i64, (dim as i64).wrapping_mul(2).wrapping_sub(1));
+        let bad = |idx: &[i64]| {
+            idx.iter().fold(0i64, |acc, &r| {
+                let v = r.wrapping_add(d);
+                acc | v | top.wrapping_sub(v)
+            }) < 0
+        };
+        const BLOCK: usize = 16384;
+        let any_bad = if idx.len() > 2 * BLOCK {
+            let found = std::sync::atomic::AtomicBool::new(false);
+            crate::hot::for_each(idx.len().div_ceil(BLOCK), |b| {
+                if bad(&idx[b * BLOCK..idx.len().min((b + 1) * BLOCK)]) {
+                    found.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            found.into_inner()
+        } else {
+            bad(idx)
+        };
+        if any_bad {
+            for &r in idx {
+                Self::check_index(op, r, dim)?;
+            }
+        }
+        Ok(())
     }
 
     /// Typed (exact-width, no f64 roundtrip) `index_select` gather core.
@@ -3387,8 +5395,9 @@ impl CpuStorage {
                     };
                     #[cfg(feature = "rayon")]
                     if n >= 65536 {
-                        let group = (8 * EW_CHUNK / inner).max(1);
-                        out.par_chunks_mut(inner * group).enumerate().for_each(|(gi, block)| block.chunks_mut(inner).enumerate().for_each(|(j, d)| copy((gi * group + j, d))));
+                        // about 8 chunks of work per task, but never fewer than 16 tasks (512 rows of 1024 floats was 4 tasks)
+                        let group = (8 * EW_CHUNK / inner).min((n / inner).div_ceil(16)).max(1);
+                        crate::hot::for_chunks_mut(&mut out, inner * group, |gi, block| block.chunks_mut(inner).enumerate().for_each(|(j, d)| copy((gi * group + j, d))));
                     } else {
                         out.chunks_mut(inner).enumerate().for_each(copy);
                     }
@@ -3451,7 +5460,20 @@ impl CpuStorage {
         ax: usize,
         idx: &[i64],
     ) -> Result<Self> {
-        self.index_add_impl(layout, other, other_layout, ax, idx, false)
+        self.index_add_impl(layout, other, other_layout, ax, idx, false, false)
+    }
+
+    /// `index_copy`: a copy of `self` whose slice `idx[k]` along `ax` is slice `k` of `other` (the last one wins when an
+    /// index repeats), by the `index_add` walk with a copy instead of the add.
+    pub fn index_copy_vals(
+        &self,
+        layout: &Layout,
+        other: &Self,
+        other_layout: &Layout,
+        ax: usize,
+        idx: &[i64],
+    ) -> Result<Self> {
+        self.index_add_impl(layout, other, other_layout, ax, idx, false, true)
     }
 
     /// `index_add` into a zero tensor of `dst_layout`'s (contiguous) shape without building and copying that zero
@@ -3461,7 +5483,7 @@ impl CpuStorage {
         if matches!(src, Self::C64(_) | Self::C128(_)) {
             return Err(Error::Msg("index_add_into_zeros: complex dtypes are not supported".into()));
         }
-        src.index_add_impl(dst_layout, src, src_layout, ax, idx, true)
+        src.index_add_impl(dst_layout, src, src_layout, ax, idx, true, false)
     }
 
     fn index_add_impl(
@@ -3472,6 +5494,7 @@ impl CpuStorage {
         ax: usize,
         idx: &[i64],
         zero_base: bool,
+        copy: bool,
     ) -> Result<Self> {
         const OP: &str = "index_add";
         if self.dtype() != other.dtype() {
@@ -3484,10 +5507,14 @@ impl CpuStorage {
         let dim = layout.shape()[ax];
         let outer: usize = layout.shape()[..ax].iter().product();
         let inner: usize = layout.shape()[ax + 1..].iter().product();
-        let norm: Vec<usize> = idx
-            .iter()
-            .map(|&r| Self::check_index(OP, r, dim))
-            .collect::<Result<_>>()?;
+        // 1-D walks `idx` itself (checked here), without a second index buffer (the complex arms below still read `norm`)
+        let plain_1d = inner == 1 && outer == 1 && !matches!(self, Self::C64(_) | Self::C128(_));
+        let norm: Vec<usize> = if plain_1d {
+            Self::check_indices(OP, idx, dim)?;
+            Vec::new()
+        } else {
+            idx.iter().map(|&r| Self::check_index(OP, r, dim)).collect::<Result<_>>()?
+        };
         macro_rules! add_typed {
             ($variant:ident, $t:ty, $add:expr) => {{
                 let mut dst: Vec<$t> = if zero_base {
@@ -3511,33 +5538,74 @@ impl CpuStorage {
                 };
                 // the source borrowed in place when contiguous (a copy was a fresh full-size buffer)
                 let owned: Vec<$t>;
+                let guard: PoolGuard<$t>;
                 let src: &[$t] = match other {
                     Self::$variant(sv) if other_layout.contiguous_range_in(sv.len()).is_some() => {
                         &sv[other_layout.contiguous_range_in(sv.len()).unwrap_or(0..0)]
+                    }
+                    // a strided (e.g. broadcast `sum` gradient) source: the pooled parallel row copy (`to_vec` was serial)
+                    Self::$variant(sv) => {
+                        let total: usize = other_layout.shape().iter().product();
+                        let mut buf = crate::pool::take::<$t>(total).unwrap_or_default();
+                        if buf.len() != total {
+                            buf = vec![<$t>::default(); total];
+                        }
+                        if strided_map_into(sv, other_layout, |x| x, &mut buf) {
+                            // handed back to the pool afterwards: a fresh 4 MB temporary faulted in page by page each call
+                            guard = PoolGuard(buf);
+                            &guard.0
+                        } else {
+                            owned = other.to_vec::<$t>(other_layout);
+                            &owned
+                        }
                     }
                     _ => {
                         owned = other.to_vec::<$t>(other_layout);
                         &owned
                     }
                 };
-                let add: fn(&mut $t, $t) = $add;
+                let add = $add; // the closure itself: behind a `fn` pointer it was a call per element
                 let k_len = norm.len();
+                if plain_1d {
+                    // 1-D (`x[idx] = values`, adding scalars at indices): a plain loop, not a slice pair per index
+                    for (&i, &v) in idx.iter().zip(src) {
+                        let i = if i < 0 { i + dim as i64 } else { i } as usize;
+                        if copy {
+                            dst[i] = v;
+                        } else {
+                            add(&mut dst[i], v);
+                        }
+                    }
+                    return Ok(Self::$variant(dst));
+                }
                 // columns [j0, j1) of every slice of one outer block: disjoint for different column ranges and for
                 // different outer blocks, so repeated indices never race (one thread walked everything: 26x the reference)
                 let block = |o: usize, d: &mut [$t], j0: usize, j1: usize| {
                     for (k, &i) in norm.iter().enumerate() {
                         let src_start = (o * k_len + k) * inner;
                         let (dr, sr) = (&mut d[i * inner + j0..i * inner + j1], &src[src_start + j0..src_start + j1]);
-                        for (a, &b) in dr.iter_mut().zip(sr) {
-                            add(a, b);
+                        if copy {
+                            dr.copy_from_slice(sr);
+                        } else {
+                            for (a, &b) in dr.iter_mut().zip(sr) {
+                                add(a, b);
+                            }
                         }
                     }
                 };
+                #[cfg(feature = "rayon")]
                 let work = outer * k_len * inner;
                 #[cfg(feature = "rayon")]
                 if work >= 1 << 15 && dim * inner > 0 {
                     if outer >= 8 {
-                        dst.par_chunks_mut(dim * inner).enumerate().for_each(|(o, d)| block(o, d, 0, inner));
+                        // outer blocks grouped into tasks of about 32K elements (a task per block of a few dozen elements, the
+                        // last-axis `index_select` gradient of a padded image, cost more than the adds)
+                        let per = (32768 / (dim * inner)).max(1);
+                        crate::hot::for_chunks_mut(&mut dst, per * dim * inner, |ci, big| {
+                            for (r, d) in big.chunks_mut(dim * inner).enumerate() {
+                                block(ci * per + r, d, 0, inner);
+                            }
+                        });
                         return Ok(Self::$variant(dst));
                     }
                     if inner >= 64 {
@@ -3558,11 +5626,15 @@ impl CpuStorage {
                         }
                         for o in 0..outer {
                             let d = &mut dst[o * dim * inner..(o + 1) * dim * inner];
-                            d.par_chunks_mut(inner).enumerate().for_each(|(i, row)| {
+                            crate::hot::for_chunks_mut(d, inner, |i, row| {
                                 for &k in &by_row[start[i]..start[i + 1]] {
                                     let s0 = (o * k_len + k) * inner;
-                                    for (a, &b) in row.iter_mut().zip(&src[s0..s0 + inner]) {
-                                        add(a, b);
+                                    if copy {
+                                        row.copy_from_slice(&src[s0..s0 + inner]);
+                                    } else {
+                                        for (a, &b) in row.iter_mut().zip(&src[s0..s0 + inner]) {
+                                            add(a, b);
+                                        }
                                     }
                                 }
                             });
@@ -3636,8 +5708,12 @@ impl CpuStorage {
                         let dst_start = (o * dim + i) * inner;
                         let src_start = (o * norm.len() + k) * inner;
                         for j in 0..inner {
-                            dst[dst_start + j][0] += src[src_start + j][0];
-                            dst[dst_start + j][1] += src[src_start + j][1];
+                            if copy {
+                                dst[dst_start + j] = src[src_start + j];
+                            } else {
+                                dst[dst_start + j][0] += src[src_start + j][0];
+                                dst[dst_start + j][1] += src[src_start + j][1];
+                            }
                         }
                     }
                 }
@@ -3651,8 +5727,12 @@ impl CpuStorage {
                         let dst_start = (o * dim + i) * inner;
                         let src_start = (o * norm.len() + k) * inner;
                         for j in 0..inner {
-                            dst[dst_start + j][0] += src[src_start + j][0];
-                            dst[dst_start + j][1] += src[src_start + j][1];
+                            if copy {
+                                dst[dst_start + j] = src[src_start + j];
+                            } else {
+                                dst[dst_start + j][0] += src[src_start + j][0];
+                                dst[dst_start + j][1] += src[src_start + j][1];
+                            }
                         }
                     }
                 }
@@ -3681,9 +5761,16 @@ impl CpuStorage {
         // name the offending entry.
         #[cfg(feature = "rayon")]
         let all_ok = idx.len() >= 1 << 16 && {
-            use rayon::prelude::*;
             let d = dim as i64;
-            idx.par_chunks(1 << 14).all(|c| c.iter().all(|&r| r >= -d && r < d))
+            // an OR over the chunks (no early exit, so it vectorizes) on the warm workers
+            let bad = std::sync::atomic::AtomicBool::new(false);
+            crate::hot::for_each(idx.len().div_ceil(1 << 14), |i| {
+                let c = &idx[i * (1 << 14)..idx.len().min((i + 1) * (1 << 14))];
+                if c.iter().fold(false, |b, &r| b | (r < -d || r >= d)) {
+                    bad.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            !bad.load(std::sync::atomic::Ordering::Relaxed)
         };
         #[cfg(not(feature = "rayon"))]
         let all_ok = false;
@@ -3719,23 +5806,29 @@ impl CpuStorage {
                         return Ok(Self::$variant(Vec::new()));
                     }
                     let mut out: Vec<$t> = crate::pool::take(idx.len()).unwrap_or_else(|| vec![src[0]; idx.len()]);
-                    #[cfg(feature = "rayon")]
-                    if idx.len() >= 16384 && inner == 1 && k > 0 {
+                    if inner == 1 && k > 0 {
                         // gathering along the last axis (top-k / sampling / cross-entropy rows): one source row per output
-                        // row, no per-element division
-                        use rayon::prelude::*;
-                        out.par_chunks_mut(k).zip(idx.par_chunks(k)).enumerate().with_min_len((4096 / k).max(1)).for_each(|(o, (orow, irow))| {
-                            let srow = &src[o * dim..(o + 1) * dim];
-                            for (v, &r) in orow.iter_mut().zip(irow) {
-                                *v = srow[wrap(r)];
+                        // row, no per-element division (small gathers too: 8192 picks took 25 us, 2.6x the reference)
+                        let rows_per = (8192 / k).max(1);
+                        let body = |b: usize, oblk: &mut [$t]| {
+                            for (r, orow) in oblk.chunks_mut(k).enumerate() {
+                                let o = b * rows_per + r;
+                                let srow = &src[o * dim..(o + 1) * dim];
+                                for (v, &i) in orow.iter_mut().zip(&idx[o * k..(o + 1) * k]) {
+                                    *v = srow[wrap(i)];
+                                }
                             }
-                        });
+                        };
+                        if idx.len() >= 16384 {
+                            crate::hot::for_chunks_mut(&mut out, rows_per * k, body);
+                        } else {
+                            out.chunks_mut(rows_per * k).enumerate().for_each(|(b, o)| body(b, o));
+                        }
                         return Ok(Self::$variant(out));
                     }
                     #[cfg(feature = "rayon")]
                     if idx.len() >= 16384 {
-                        use rayon::prelude::*;
-                        out.par_chunks_mut(4096).enumerate().for_each(|(c, o)| {
+                        crate::hot::for_chunks_mut(&mut out, 4096, |c, o| {
                             o.iter_mut().enumerate().for_each(|(m, v)| *v = at(c * 4096 + m));
                         });
                         return Ok(Self::$variant(out));
@@ -3829,7 +5922,6 @@ impl CpuStorage {
         }
     }
 
-    /// Typed same-rank `scatter_add` core (same add rules as `index_add_vals`).
     pub fn scatter_add_vals(
         &self,
         layout: &Layout,
@@ -3839,82 +5931,98 @@ impl CpuStorage {
         ax: usize,
         idx: &[i64],
     ) -> Result<Self> {
-        const OP: &str = "scatter_add";
+        self.scatter_impl(layout, other, other_layout, idx_shape, ax, idx, true)
+    }
+
+    /// Plain writes in the index's row-major order, so duplicate indices resolve last-write-wins deterministically.
+    pub fn scatter_vals(
+        &self,
+        layout: &Layout,
+        other: &Self,
+        other_layout: &Layout,
+        idx_shape: &[usize],
+        ax: usize,
+        idx: &[i64],
+    ) -> Result<Self> {
+        self.scatter_impl(layout, other, other_layout, idx_shape, ax, idx, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scatter_impl(
+        &self,
+        layout: &Layout,
+        other: &Self,
+        other_layout: &Layout,
+        idx_shape: &[usize],
+        ax: usize,
+        idx: &[i64],
+        accumulate: bool,
+    ) -> Result<Self> {
+        let op: &'static str = if accumulate { "scatter_add" } else { "scatter" };
         if self.dtype() != other.dtype() {
             return Err(Error::DTypeMismatch {
-                op: OP,
+                op,
                 expected: self.dtype(),
                 got: other.dtype(),
             });
         }
-        let dim = layout.shape()[ax];
-        // validated first, then normalized on the fly (no normalized copy of the index)
-        for &r in idx {
-            Self::check_index(OP, r, dim)?;
-        }
-        let wrap = |r: i64| (if r < 0 { r + dim as i64 } else { r }) as usize;
         let shp = layout.shape();
-        // the index has the destination's shape except along `ax` (the backward pass of a gather: max-pool, cross-entropy):
-        // element (o, p, j) of the source lands in destination row o, so rows are independent and run in parallel, and each
-        // offset is computed directly instead of by a per-element coordinate walk
-        let row_aligned = idx_shape.len() == shp.len() && (0..shp.len()).all(|d| d == ax || idx_shape[d] == shp[d]);
+        let dim = shp[ax];
+        // normalized and range-checked during the walk (no normalized copy, no separate validation pass); on a bad index the
+        // validation reports the same error as before
+        let invalid = || Self::check_indices(op, idx, dim).err().unwrap_or_else(|| Error::Msg(format!("{op}: index out of range")));
         macro_rules! scatter_typed {
             ($variant:ident, $t:ty, $add:expr) => {{
                 let mut dst: Vec<$t> = pooled_copy!(self, $variant, $t, layout);
                 let owned: Vec<$t>;
+                let guard: PoolGuard<$t>;
                 let src: &[$t] = match other {
                     Self::$variant(sv) if other_layout.contiguous_range_in(sv.len()).is_some() => {
                         &sv[other_layout.contiguous_range_in(sv.len()).unwrap_or(0..0)]
+                    }
+                    // a strided (e.g. broadcast `sum` gradient) source: the pooled parallel row copy (`to_vec` was serial)
+                    Self::$variant(sv) => {
+                        let total: usize = other_layout.shape().iter().product();
+                        let mut buf = crate::pool::take::<$t>(total).unwrap_or_default();
+                        if buf.len() != total {
+                            buf = vec![<$t>::default(); total];
+                        }
+                        if strided_map_into(sv, other_layout, |x| x, &mut buf) {
+                            // handed back to the pool afterwards: a fresh 4 MB temporary faulted in page by page each call
+                            guard = PoolGuard(buf);
+                            &guard.0
+                        } else {
+                            owned = other.to_vec::<$t>(other_layout);
+                            &owned
+                        }
                     }
                     _ => {
                         owned = other.to_vec::<$t>(other_layout);
                         &owned
                     }
                 };
-                let add: fn(&mut $t, $t) = $add;
-                if row_aligned {
-                    let inner: usize = shp[ax + 1..].iter().product();
-                    let k = idx_shape[ax];
-                    let row_out = dim * inner;
-                    if row_out > 0 && k * inner > 0 {
-                        let body = |o: usize, drow: &mut [$t]| {
-                            let base = o * k * inner;
-                            for p in 0..k {
-                                for jj in 0..inner {
-                                    let n = base + p * inner + jj;
-                                    add(&mut drow[wrap(idx[n]) * inner + jj], src[n]);
-                                }
-                            }
-                        };
-                        #[cfg(feature = "rayon")]
-                        if dst.len() >= 16384 {
-                            dst.par_chunks_mut(row_out).enumerate().for_each(|(o, d)| body(o, d));
-                            return Ok(Self::$variant(dst));
-                        }
-                        dst.chunks_mut(row_out).enumerate().for_each(|(o, d)| body(o, d));
-                    }
-                    return Ok(Self::$variant(dst));
-                }
-                let strides = Layout::contiguous(layout.shape().to_vec())
-                    .strides()
-                    .to_vec();
-                let mut coord = vec![0usize; layout.shape().len()];
-                for (i, &v) in idx.iter().map(|&r| wrap(r)).zip(src.iter()) {
-                    let mut off = 0isize;
-                    for d in 0..layout.shape().len() {
-                        let c = if d == ax { i } else { coord[d] };
-                        off += (c as isize) * strides[d];
-                    }
-                    add(&mut dst[off as usize], v);
-                    for d in (0..idx_shape.len()).rev() {
-                        coord[d] += 1;
-                        if coord[d] < idx_shape[d] {
-                            break;
-                        }
-                        coord[d] = 0;
-                    }
-                }
-                Ok(Self::$variant(dst))
+                // two closures, so each combine is inlined into its loop (a function pointer was called per element)
+                let ok = if accumulate {
+                    scatter_walk(&mut dst, src, idx, shp, idx_shape, ax, $add)
+                } else {
+                    scatter_walk(&mut dst, src, idx, shp, idx_shape, ax, |a: &mut $t, b: $t| *a = b)
+                };
+                if ok { Ok(Self::$variant(dst)) } else { Err(invalid()) }
+            }};
+        }
+        macro_rules! scatter_complex {
+            ($variant:ident, $t:ty) => {{
+                let Ok(Self::$variant(mut dst)) = self.to_contiguous(layout) else { unreachable!() };
+                let Ok(Self::$variant(src)) = other.to_contiguous(other_layout) else { unreachable!() };
+                let ok = if accumulate {
+                    scatter_walk(&mut dst, &src, idx, shp, idx_shape, ax, |a: &mut [$t; 2], b: [$t; 2]| {
+                        a[0] += b[0];
+                        a[1] += b[1];
+                    })
+                } else {
+                    scatter_walk(&mut dst, &src, idx, shp, idx_shape, ax, |a: &mut [$t; 2], b: [$t; 2]| *a = b)
+                };
+                if ok { Ok(Self::$variant(dst)) } else { Err(invalid()) }
             }};
         }
         match (self, other) {
@@ -3971,172 +6079,10 @@ impl CpuStorage {
             (Self::F64(_), Self::F64(_)) => {
                 scatter_typed!(F64, f64, |a: &mut f64, b: f64| *a += b)
             }
-            (Self::C64(_), Self::C64(_)) => {
-                let Ok(Self::C64(mut dst)) = self.to_contiguous(layout) else { unreachable!() };
-                let Ok(Self::C64(src)) = other.to_contiguous(other_layout) else { unreachable!() };
-                let strides = Layout::contiguous(layout.shape().to_vec()).strides().to_vec();
-                let mut coord = vec![0usize; layout.shape().len()];
-                for (i, &v) in idx.iter().map(|&r| wrap(r)).zip(src.iter()) {
-                    let mut off = 0isize;
-                    for d in 0..layout.shape().len() {
-                        let c = if d == ax { i } else { coord[d] };
-                        off += (c as isize) * strides[d];
-                    }
-                    dst[off as usize][0] += v[0];
-                    dst[off as usize][1] += v[1];
-                    for d in (0..idx_shape.len()).rev() {
-                        coord[d] += 1;
-                        if coord[d] < idx_shape[d] {
-                            break;
-                        }
-                        coord[d] = 0;
-                    }
-                }
-                Ok(Self::C64(dst))
-            }
-            (Self::C128(_), Self::C128(_)) => {
-                let Ok(Self::C128(mut dst)) = self.to_contiguous(layout) else { unreachable!() };
-                let Ok(Self::C128(src)) = other.to_contiguous(other_layout) else { unreachable!() };
-                let strides = Layout::contiguous(layout.shape().to_vec()).strides().to_vec();
-                let mut coord = vec![0usize; layout.shape().len()];
-                for (i, &v) in idx.iter().map(|&r| wrap(r)).zip(src.iter()) {
-                    let mut off = 0isize;
-                    for d in 0..layout.shape().len() {
-                        let c = if d == ax { i } else { coord[d] };
-                        off += (c as isize) * strides[d];
-                    }
-                    dst[off as usize][0] += v[0];
-                    dst[off as usize][1] += v[1];
-                    for d in (0..idx_shape.len()).rev() {
-                        coord[d] += 1;
-                        if coord[d] < idx_shape[d] {
-                            break;
-                        }
-                        coord[d] = 0;
-                    }
-                }
-                Ok(Self::C128(dst))
-            }
+            (Self::C64(_), Self::C64(_)) => scatter_complex!(C64, f32),
+            (Self::C128(_), Self::C128(_)) => scatter_complex!(C128, f64),
             _ => Err(Error::DTypeMismatch {
-                op: OP,
-                expected: self.dtype(),
-                got: other.dtype(),
-            }),
-        }
-    }
-
-    /// Typed same-rank `scatter` core: plain writes, sequential order, so
-    /// duplicate indices resolve last-write-wins deterministically.
-    pub fn scatter_vals(
-        &self,
-        layout: &Layout,
-        other: &Self,
-        other_layout: &Layout,
-        idx_shape: &[usize],
-        ax: usize,
-        idx: &[i64],
-    ) -> Result<Self> {
-        const OP: &str = "scatter";
-        if self.dtype() != other.dtype() {
-            return Err(Error::DTypeMismatch {
-                op: OP,
-                expected: self.dtype(),
-                got: other.dtype(),
-            });
-        }
-        let dim = layout.shape()[ax];
-        let norm: Vec<usize> = idx
-            .iter()
-            .map(|&r| Self::check_index(OP, r, dim))
-            .collect::<Result<_>>()?;
-        macro_rules! scatter_write {
-            ($variant:ident, $t:ty) => {{
-                let mut dst: Vec<$t> = pooled_copy!(self, $variant, $t, layout);
-                let src = other.to_vec::<$t>(other_layout);
-                let strides = Layout::contiguous(layout.shape().to_vec())
-                    .strides()
-                    .to_vec();
-                let mut coord = vec![0usize; layout.shape().len()];
-                for (&i, &v) in norm.iter().zip(src.iter()) {
-                    let mut off = 0isize;
-                    for d in 0..layout.shape().len() {
-                        let c = if d == ax { i } else { coord[d] };
-                        off += (c as isize) * strides[d];
-                    }
-                    dst[off as usize] = v;
-                    for d in (0..idx_shape.len()).rev() {
-                        coord[d] += 1;
-                        if coord[d] < idx_shape[d] {
-                            break;
-                        }
-                        coord[d] = 0;
-                    }
-                }
-                Ok(Self::$variant(dst))
-            }};
-        }
-        match (self, other) {
-            (Self::Bool(_), Self::Bool(_)) => scatter_write!(Bool, bool),
-            (Self::U8(_), Self::U8(_)) => scatter_write!(U8, u8),
-            (Self::I8(_), Self::I8(_)) => scatter_write!(I8, i8),
-            (Self::I16(_), Self::I16(_)) => scatter_write!(I16, i16),
-            (Self::U16(_), Self::U16(_)) => scatter_write!(U16, u16),
-            (Self::U32(_), Self::U32(_)) => scatter_write!(U32, u32),
-            (Self::U64(_), Self::U64(_)) => scatter_write!(U64, u64),
-            (Self::I32(_), Self::I32(_)) => scatter_write!(I32, i32),
-            (Self::I64(_), Self::I64(_)) => scatter_write!(I64, i64),
-            (Self::F16(_), Self::F16(_)) => scatter_write!(F16, f16),
-            (Self::BF16(_), Self::BF16(_)) => scatter_write!(BF16, bf16),
-            (Self::F8E4M3(_), Self::F8E4M3(_)) => scatter_write!(F8E4M3, f8e4m3),
-            (Self::F8E5M2(_), Self::F8E5M2(_)) => scatter_write!(F8E5M2, f8e5m2),
-            (Self::F32(_), Self::F32(_)) => scatter_write!(F32, f32),
-            (Self::F64(_), Self::F64(_)) => scatter_write!(F64, f64),
-            (Self::C64(_), Self::C64(_)) => {
-                let Ok(Self::C64(mut dst)) = self.to_contiguous(layout) else { unreachable!() };
-                let Ok(Self::C64(src)) = other.to_contiguous(other_layout) else { unreachable!() };
-                let strides = Layout::contiguous(layout.shape().to_vec()).strides().to_vec();
-                let mut coord = vec![0usize; layout.shape().len()];
-                for (&i, &v) in norm.iter().zip(src.iter()) {
-                    let mut off = 0isize;
-                    for d in 0..layout.shape().len() {
-                        let c = if d == ax { i } else { coord[d] };
-                        off += (c as isize) * strides[d];
-                    }
-                    dst[off as usize] = v;
-                    for d in (0..idx_shape.len()).rev() {
-                        coord[d] += 1;
-                        if coord[d] < idx_shape[d] {
-                            break;
-                        }
-                        coord[d] = 0;
-                    }
-                }
-                Ok(Self::C64(dst))
-            }
-            (Self::C128(_), Self::C128(_)) => {
-                let Ok(Self::C128(mut dst)) = self.to_contiguous(layout) else { unreachable!() };
-                let Ok(Self::C128(src)) = other.to_contiguous(other_layout) else { unreachable!() };
-                let strides = Layout::contiguous(layout.shape().to_vec()).strides().to_vec();
-                let mut coord = vec![0usize; layout.shape().len()];
-                for (&i, &v) in norm.iter().zip(src.iter()) {
-                    let mut off = 0isize;
-                    for d in 0..layout.shape().len() {
-                        let c = if d == ax { i } else { coord[d] };
-                        off += (c as isize) * strides[d];
-                    }
-                    dst[off as usize] = v;
-                    for d in (0..idx_shape.len()).rev() {
-                        coord[d] += 1;
-                        if coord[d] < idx_shape[d] {
-                            break;
-                        }
-                        coord[d] = 0;
-                    }
-                }
-                Ok(Self::C128(dst))
-            }
-            _ => Err(Error::DTypeMismatch {
-                op: OP,
+                op,
                 expected: self.dtype(),
                 got: other.dtype(),
             }),
@@ -4167,14 +6113,11 @@ impl CpuStorage {
             });
         }
         // fast path: a contiguous boolean condition with contiguous or scalar-broadcast branches (the common
-        // `where(mask, x, y)` / `where(mask, x, 0.0)`), a straight slice loop instead of per-element offset walking
-        let cond_slice: Option<&[bool]> = match cond {
-            Self::Bool(cv) => cond_l.contiguous_range_in(cv.len()).map(|r| &cv[r]),
-            _ => None,
-        };
+        // `where(mask, x, y)` / `where(mask, x, 0.0)`), a straight slice loop; any broadcast or strided operand (the
+        // `[L, L]` mask of a `[B, H, L, L]` score tensor, `row < column` masks) is selected row by row instead
         macro_rules! select_fast {
             ($variant:ident, $tv:expr, $fv:expr) => {{
-                if let Some(cs) = cond_slice {
+                if let Self::Bool(cv) = cond {
                     let src = |v: &[_], l: &Layout| {
                         if let Some(r) = l.contiguous_range_in(v.len()) {
                             Some((Some(r), None))
@@ -4184,11 +6127,14 @@ impl CpuStorage {
                             None
                         }
                     };
-                    if let (Some((tr, ti)), Some((fr, fi))) = (src(&$tv[..], t_l), src(&$fv[..], f_l)) {
+                    if let (Some(cr), Some((tr, ti)), Some((fr, fi))) = (cond_l.contiguous_range_in(cv.len()), src(&$tv[..], t_l), src(&$fv[..], f_l)) {
                         // one branch-free loop per slice / scalar combination into a pooled buffer, chunked across
                         // threads only for large tensors (the per-element closure match and the fresh collected Vec were 8x
                         // the reference)
-                        return Ok(Self::$variant(select_into(cs, sel_src(&$tv[..], &tr, ti), sel_src(&$fv[..], &fr, fi))));
+                        return Ok(Self::$variant(select_into(&cv[cr], sel_src(&$tv[..], &tr, ti), sel_src(&$fv[..], &fr, fi))));
+                    }
+                    if let Some(out) = strided_select(&cv[..], cond_l, &$tv[..], t_l, &$fv[..], f_l) {
+                        return Ok(Self::$variant(out));
                     }
                 }
             }};
@@ -4250,6 +6196,48 @@ impl CpuStorage {
                 )));
             }
             is_red[a] = true;
+        }
+        // half-width floats: reduced as `f32` (the vectorized kernels accumulate in f64) and rounded back once
+        if matches!(self, Self::F16(_) | Self::BF16(_)) && shape.iter().product::<usize>() >= 4096 {
+            if let Some((x32, xl)) = self.half_to_f32(layout) {
+                let y = x32.reduce_op(&xl, axes, op)?;
+                if let Self::F32(v) = x32 {
+                    crate::pool::give(v);
+                }
+                return Ok(Self::f32_into_half_like(y, self));
+            }
+        }
+        // a strided or broadcast layout (a transposed / permuted tensor, a step slice, the expanded gradient of a `sum`): the generic
+        // gather below walked it element by element (55x the reference for the sum of a transposed matrix). A permutation of a
+        // contiguous layout is reduced in storage order (the reduced axes map onto the trailing / middle / leading fast paths), and
+        // any other view is copied out once first.
+        if ndim > 0 && layout.contiguous_range_in(self.len()).is_none() && shape.iter().product::<usize>() > 0 {
+            let mut perm: Vec<usize> = (0..ndim).collect();
+            perm.sort_by_key(|&d| (shape[d] == 1, std::cmp::Reverse(layout.strides()[d])));
+            if let Ok(pl) = layout.permute(&perm)
+                && pl.contiguous_range_in(self.len()).is_some()
+            {
+                let axes_p: Vec<usize> = perm.iter().enumerate().filter(|&(_, &d)| is_red[d]).map(|(i, _)| i).collect();
+                let res = self.reduce_op(&pl, &axes_p, op)?;
+                let kept_p: Vec<usize> = perm.iter().copied().filter(|&d| !is_red[d]).collect();
+                let kept_o: Vec<usize> = (0..ndim).filter(|&d| !is_red[d]).collect();
+                if kept_p == kept_o {
+                    return Ok(res);
+                }
+                let res_shape: Vec<usize> = kept_p.iter().map(|&d| shape[d]).collect();
+                let q: Vec<usize> = kept_o.iter().map(|d| kept_p.iter().position(|x| x == d).unwrap_or(0)).collect();
+                let rl = Layout::contiguous(res_shape).permute(&q)?;
+                return res.to_contiguous(&rl);
+            }
+            let dense = self.to_contiguous(layout)?;
+            let out = dense.reduce_op(&Layout::contiguous(shape.to_vec()), axes, op);
+            // the scratch copy goes back to the buffer pool (a fresh multi-MB buffer page-faulted on every call)
+            match dense {
+                Self::F32(v) => crate::pool::give(v),
+                Self::F64(v) => crate::pool::give_typed(v),
+                _ => {}
+            }
+            return out;
         }
         let mut kept_dims = Vec::new();
         let mut red_dims = Vec::new();
@@ -4324,26 +6312,16 @@ impl CpuStorage {
                     Self::F32(v) => {
                         if matches!(op, ReduceOp::ArgMax | ReduceOp::ArgMin) {
                             let mut out = vec![0i64; outer];
-                            let run_o = |o: usize| {
-                                let slice = &v[range.start + o * inner..range.start + (o + 1) * inner];
-                                let mut best_idx = 0usize;
-                                let mut best_val = slice[0];
-                                for (k, &val) in slice.iter().enumerate().skip(1) {
-                                    let better = match op {
-                                        ReduceOp::ArgMax => val > best_val || (val.is_nan() && !best_val.is_nan()),
-                                        ReduceOp::ArgMin => val < best_val || (val.is_nan() && !best_val.is_nan()),
-                                        _ => false,
-                                    };
-                                    if better {
-                                        best_val = val;
-                                        best_idx = k;
-                                    }
-                                }
-                                best_idx as i64
-                            };
+                            let max = op == ReduceOp::ArgMax;
+                            let run_o = |o: usize| arg_extremum_f32(&v[range.start + o * inner..range.start + (o + 1) * inner], max) as i64;
                             #[cfg(feature = "rayon")]
-                            if outer >= 64 {
-                                out.par_iter_mut().enumerate().for_each(|(o, dst)| *dst = run_o(o));
+                            if outer >= 2 && outer * inner >= 1 << 16 {
+                                let rows_per = (16384 / inner.max(1)).max(1);
+                                crate::hot::for_chunks_mut(&mut out, rows_per, |ci, os| {
+                                    for (j, dst) in os.iter_mut().enumerate() {
+                                        *dst = run_o(ci * rows_per + j);
+                                    }
+                                });
                                 return Ok(Self::I64(out));
                             }
                             for (o, dst) in out.iter_mut().enumerate() {
@@ -4357,8 +6335,14 @@ impl CpuStorage {
                             reduce_slice_f32(slice, op)
                         };
                         #[cfg(feature = "rayon")]
-                        if outer >= 64 {
-                            out.par_iter_mut().enumerate().for_each(|(o, dst)| *dst = run_o(o));
+                        if outer >= 2 && outer * inner >= 1 << 16 {
+                            // blocks of ~16K elements on the warm workers (rayon's wake-up + per-row splitting cost more than the rows)
+                            let rows_per = (16384 / inner.max(1)).max(1);
+                            crate::hot::for_chunks_mut(&mut out, rows_per, |ci, o| {
+                                for (j, dst) in o.iter_mut().enumerate() {
+                                    *dst = run_o(ci * rows_per + j);
+                                }
+                            });
                             return Ok(Self::F32(out));
                         }
                         for (o, dst) in out.iter_mut().enumerate() {
@@ -4415,6 +6399,65 @@ impl CpuStorage {
                 }
             }
 
+            // Fast-path 2a: integer sum / max / min along the trailing axes (`i32` `max(dim=1)` of a [512, 1024] matrix took ~14x the
+            // reference's time in the generic gather): a straight fold of each contiguous row, rows on the warm workers
+            if is_trailing && matches!(op, ReduceOp::Sum | ReduceOp::Max | ReduceOp::Min) && inner > 0 {
+                macro_rules! int_rows {
+                    ($variant:ident, $t:ty, $v:expr) => {{
+                        let mut out = vec![0 as $t; outer];
+                        let rows_per = (16384 / inner).max(1);
+                        crate::hot::for_chunks_mut(&mut out, rows_per, |ci, os| {
+                            for (j, d) in os.iter_mut().enumerate() {
+                                let o = ci * rows_per + j;
+                                let row = &$v[range.start + o * inner..range.start + (o + 1) * inner];
+                                *d = match op {
+                                    ReduceOp::Sum => row.iter().fold(0 as $t, |a, &x| a.wrapping_add(x)),
+                                    ReduceOp::Max => row.iter().copied().max().unwrap_or(<$t>::MIN),
+                                    _ => row.iter().copied().min().unwrap_or(<$t>::MAX),
+                                };
+                            }
+                        });
+                        return Ok(Self::$variant(out));
+                    }};
+                }
+                match self {
+                    Self::I64(v) => int_rows!(I64, i64, v),
+                    Self::I32(v) if op != ReduceOp::Sum => int_rows!(I32, i32, v),
+                    _ => {}
+                }
+            }
+
+            // the positions of the first maximum / minimum of every contiguous integer row (`argmax` / `argmin`, and so `max(dim)`)
+            if is_trailing && matches!(op, ReduceOp::ArgMax | ReduceOp::ArgMin) && inner > 0 {
+                macro_rules! int_arg_rows {
+                    ($v:expr) => {{
+                        let is_max = op == ReduceOp::ArgMax;
+                        let mut out = vec![0i64; outer];
+                        let rows_per = (16384 / inner).max(1);
+                        crate::hot::for_chunks_mut(&mut out, rows_per, |ci, os| {
+                            for (j, d) in os.iter_mut().enumerate() {
+                                let o = ci * rows_per + j;
+                                let row = &$v[range.start + o * inner..range.start + (o + 1) * inner];
+                                let (mut best, mut at) = (row[0], 0usize);
+                                for (k, &x) in row.iter().enumerate().skip(1) {
+                                    if (is_max && x > best) || (!is_max && x < best) {
+                                        best = x;
+                                        at = k;
+                                    }
+                                }
+                                *d = at as i64;
+                            }
+                        });
+                        return Ok(Self::I64(out));
+                    }};
+                }
+                match self {
+                    Self::I64(v) => int_arg_rows!(v),
+                    Self::I32(v) => int_arg_rows!(v),
+                    _ => {}
+                }
+            }
+
             // Fast-path 2b: one block of reduced dims between kept dims ([pre, red, post] -> [pre, post]), sums and means: the
             // pooling over a sequence or spatial axis of a `[B, T, C]` tensor, which the generic gather below took ~40x as long for
             let first_red = red_dims.first().copied().unwrap_or(0);
@@ -4440,6 +6483,92 @@ impl CpuStorage {
                         return Ok(Self::F64(reduce_middle(&v[range.clone()], pre, inner, post, mean, add, |a| a)));
                     }
                     _ => {}
+                }
+            }
+
+            // the same block for max / min and their positions (`max(dim=1)` of a [32, 256, 128] tensor took 2.6 ms in the
+            // generic gather, 130x the time of its sum)
+            if is_middle && matches!(op, ReduceOp::Max | ReduceOp::Min | ReduceOp::ArgMax | ReduceOp::ArgMin) {
+                let pre: usize = shape[..first_red].iter().product();
+                let post: usize = shape[last_red + 1..].iter().product();
+                match self {
+                    Self::F32(v) => {
+                        return Ok(match extrema_middle(&v[range.clone()], pre, inner, post, op, f32::NEG_INFINITY, f32::INFINITY) {
+                            Ok(vals) => Self::F32(vals),
+                            Err(idx) => Self::I64(idx),
+                        });
+                    }
+                    Self::F64(v) => {
+                        return Ok(match extrema_middle(&v[range.clone()], pre, inner, post, op, f64::NEG_INFINITY, f64::INFINITY) {
+                            Ok(vals) => Self::F64(vals),
+                            Err(idx) => Self::I64(idx),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            // Fast-path 2c: one block of kept dims between a reduced block before and one after it ([pre, kept, post], summed over
+            // `pre` and `post`): the bias gradient of an NCHW tensor, `sum(axes 0, 2, 3)`, which the generic gather below took 30x the
+            // reference's time for. Each kept element sums its `post` contiguous values in f64 and adds them over `pre`.
+            if matches!(op, ReduceOp::Max | ReduceOp::Min) && !kept_dims.is_empty() && kept_dims.windows(2).all(|w| w[1] == w[0] + 1) {
+                // the same block structure for max / min of host f32 (NaN propagates through the vectorized row extremum)
+                if let Self::F32(v) = self {
+                    let (fk, lk) = (kept_dims[0], kept_dims[kept_dims.len() - 1]);
+                    let pre: usize = shape[..fk].iter().product();
+                    let kk: usize = shape[fk..=lk].iter().product();
+                    let post: usize = shape[lk + 1..].iter().product();
+                    if pre > 1 && post >= 16 {
+                        let is_max = op == ReduceOp::Max;
+                        let kc = (16384 / (pre * post)).max(1);
+                        let mut acc = vec![if is_max { f32::NEG_INFINITY } else { f32::INFINITY }; kk];
+                        crate::hot::for_chunks_mut(&mut acc, kc, |ci, chunk| {
+                            for r in 0..pre {
+                                for (j, a) in chunk.iter_mut().enumerate() {
+                                    let base = range.start + (r * kk + ci * kc + j) * post;
+                                    let m = extremum_f32(&v[base..base + post], is_max);
+                                    *a = if is_max { a.nmax(m) } else { a.nmin(m) };
+                                }
+                            }
+                        });
+                        return Ok(Self::F32(acc));
+                    }
+                }
+            }
+            if matches!(op, ReduceOp::Sum | ReduceOp::Mean) && !kept_dims.is_empty() && kept_dims.windows(2).all(|w| w[1] == w[0] + 1) {
+                let (fk, lk) = (kept_dims[0], kept_dims[kept_dims.len() - 1]);
+                let pre: usize = shape[..fk].iter().product();
+                let kk: usize = shape[fk..=lk].iter().product();
+                let post: usize = shape[lk + 1..].iter().product();
+                if pre > 1 && post >= 16 {
+                    let denom = if op == ReduceOp::Mean { (pre * post) as f64 } else { 1.0 };
+                    let kc = (16384 / (pre * post)).max(1);
+                    let mut acc = vec![0.0f64; kk];
+                    match self {
+                        Self::F32(v) => {
+                            crate::hot::for_chunks_mut(&mut acc, kc, |ci, chunk| {
+                                for r in 0..pre {
+                                    for (j, a) in chunk.iter_mut().enumerate() {
+                                        let base = range.start + (r * kk + ci * kc + j) * post;
+                                        *a += sum_f64_of_f32(&v[base..base + post]);
+                                    }
+                                }
+                            });
+                            return Ok(Self::F32(acc.iter().map(|&x| (x / denom) as f32).collect()));
+                        }
+                        Self::F64(v) => {
+                            crate::hot::for_chunks_mut(&mut acc, kc, |ci, chunk| {
+                                for r in 0..pre {
+                                    for (j, a) in chunk.iter_mut().enumerate() {
+                                        let base = range.start + (r * kk + ci * kc + j) * post;
+                                        *a += reduce_slice_f64(&v[base..base + post], ReduceOp::Sum);
+                                    }
+                                }
+                            });
+                            return Ok(Self::F64(acc.iter().map(|&x| x / denom).collect()));
+                        }
+                        _ => {}
+                    }
                 }
             }
 
@@ -4472,13 +6601,19 @@ impl CpuStorage {
                             };
                             #[cfg(feature = "rayon")]
                             if outer >= 64 {
-                                out.par_chunks_mut(block_size).enumerate().for_each(|(b_idx, chunk)| run_chunk(b_idx, chunk));
+                                crate::hot::for_chunks_mut(&mut out, block_size, |b_idx, chunk| run_chunk(b_idx, chunk));
                                 return Ok(Self::I64(out));
                             }
                             for (b_idx, chunk) in out.chunks_mut(block_size).enumerate() {
                                 run_chunk(b_idx, chunk);
                             }
                             return Ok(Self::I64(out));
+                        }
+                        if matches!(op, ReduceOp::Max | ReduceOp::Min) && inner >= 64 && outer <= 1 << 16 {
+                            // many rows folding to a short output: the row-group split of the middle-axis kernel (pre = 1)
+                            if let Ok(out) = extrema_middle(&v[range.start..range.start + inner * outer], 1, inner, outer, op, f32::NEG_INFINITY, f32::INFINITY) {
+                                return Ok(Self::F32(out));
+                            }
                         }
                         let mut out = vec![0.0f32; outer];
                         let run_chunk = |b_idx: usize, chunk: &mut [f32]| {
@@ -4535,7 +6670,7 @@ impl CpuStorage {
                         };
                         #[cfg(feature = "rayon")]
                         if outer >= 64 {
-                            out.par_chunks_mut(block_size).enumerate().for_each(|(b_idx, chunk)| run_chunk(b_idx, chunk));
+                            crate::hot::for_chunks_mut(&mut out, block_size, |b_idx, chunk| run_chunk(b_idx, chunk));
                             return Ok(Self::F32(out));
                         }
                         for (b_idx, chunk) in out.chunks_mut(block_size).enumerate() {
@@ -4567,7 +6702,7 @@ impl CpuStorage {
                             };
                             #[cfg(feature = "rayon")]
                             if outer >= 64 {
-                                out.par_chunks_mut(block_size).enumerate().for_each(|(b_idx, chunk)| run_chunk(b_idx, chunk));
+                                crate::hot::for_chunks_mut(&mut out, block_size, |b_idx, chunk| run_chunk(b_idx, chunk));
                                 return Ok(Self::I64(out));
                             }
                             for (b_idx, chunk) in out.chunks_mut(block_size).enumerate() {
@@ -4643,7 +6778,7 @@ impl CpuStorage {
                         };
                         #[cfg(feature = "rayon")]
                         if outer >= 64 {
-                            out.par_chunks_mut(block_size).enumerate().for_each(|(b_idx, chunk)| run_chunk(b_idx, chunk));
+                            crate::hot::for_chunks_mut(&mut out, block_size, |b_idx, chunk| run_chunk(b_idx, chunk));
                             return Ok(Self::F64(out));
                         }
                         for (b_idx, chunk) in out.chunks_mut(block_size).enumerate() {
@@ -4793,7 +6928,7 @@ impl CpuStorage {
                     }
                     ReduceOp::Max => slice.iter().copied().fold(f32::NEG_INFINITY, NanProp::nmax),
                     ReduceOp::Min => slice.iter().copied().fold(f32::INFINITY, NanProp::nmin),
-                    ReduceOp::Prod => slice.iter().product(),
+                    ReduceOp::Prod => prod_f32(slice),
                     _ => unreachable!(),
                 };
             }
@@ -4845,6 +6980,30 @@ impl CpuStorage {
                 rhs_l.shape()
             )));
         }
+        // a matrix broadcast along a row or column (the gradient of a `.sum()` loss is a scalar expanded to the output shape) is
+        // copied out first: the GEMM's packing of a zero-stride operand cost more than the copy (256 x 1024 @ 1024 x 1024: 971 us
+        // against 813 contiguous, the copy 7 us)
+        let bcast = |l: &Layout, r: usize, c: usize| {
+            let st = l.strides();
+            (st[st.len() - 2] == 0 && r > 1) || (st[st.len() - 1] == 0 && c > 1)
+        };
+        if matches!(self, Self::F32(_) | Self::F64(_)) && (bcast(lhs_l, m, k) || bcast(rhs_l, k, n)) {
+            let copy = |t: &Self, l: &Layout| Ok::<_, Error>((t.to_contiguous(l)?, Layout::contiguous(l.shape().to_vec())));
+            let ca = if bcast(lhs_l, m, k) { Some(copy(self, lhs_l)?) } else { None };
+            let cb = if bcast(rhs_l, k, n) { Some(copy(rhs, rhs_l)?) } else { None };
+            let (a, al) = ca.as_ref().map_or((self, lhs_l), |(t, l)| (t, l));
+            let (b, bl) = cb.as_ref().map_or((rhs, rhs_l), |(t, l)| (t, l));
+            let out = a.matmul(al, b, bl);
+            // the copies back to the pool: dropped, every call would fault in a fresh buffer's pages (0.25 ms per MB)
+            for (t, _) in [ca, cb].into_iter().flatten() {
+                match t {
+                    Self::F32(v) => crate::pool::give_typed(v),
+                    Self::F64(v) => crate::pool::give_typed(v),
+                    _ => {}
+                }
+            }
+            return out;
+        }
 
         let batch_shape =
             broadcast_shapes("matmul", &lhs_l.shape()[..ar - 2], &rhs_l.shape()[..br - 2])?;
@@ -4893,44 +7052,8 @@ impl CpuStorage {
                 let c = batched_gemm_f64(a, rs_a, cs_a, b, rs_b, cs_b, &batch_offsets, m, k, n);
                 Ok((Self::F64(c), out_shape))
             }
-            (Self::C64(a), Self::C64(b)) => {
-                let mut out = vec![[0.0f32; 2]; batch_offsets.len() * m * n];
-                for (bi, &(off_a, off_b)) in batch_offsets.iter().enumerate() {
-                    let out_base = bi * m * n;
-                    for i in 0..m {
-                        for j in 0..n {
-                            let (mut sr, mut si) = (0.0f64, 0.0f64);
-                            for p in 0..k {
-                                let va = a[(off_a as isize + i as isize * rs_a + p as isize * cs_a) as usize];
-                                let vb = b[(off_b as isize + p as isize * rs_b + j as isize * cs_b) as usize];
-                                sr += va[0] as f64 * vb[0] as f64 - va[1] as f64 * vb[1] as f64;
-                                si += va[0] as f64 * vb[1] as f64 + va[1] as f64 * vb[0] as f64;
-                            }
-                            out[out_base + i * n + j] = [sr as f32, si as f32];
-                        }
-                    }
-                }
-                Ok((Self::C64(out), out_shape))
-            }
-            (Self::C128(a), Self::C128(b)) => {
-                let mut out = vec![[0.0f64; 2]; batch_offsets.len() * m * n];
-                for (bi, &(off_a, off_b)) in batch_offsets.iter().enumerate() {
-                    let out_base = bi * m * n;
-                    for i in 0..m {
-                        for j in 0..n {
-                            let (mut sr, mut si) = (0.0f64, 0.0f64);
-                            for p in 0..k {
-                                let va = a[(off_a as isize + i as isize * rs_a + p as isize * cs_a) as usize];
-                                let vb = b[(off_b as isize + p as isize * rs_b + j as isize * cs_b) as usize];
-                                sr += va[0] * vb[0] - va[1] * vb[1];
-                                si += va[0] * vb[1] + va[1] * vb[0];
-                            }
-                            out[out_base + i * n + j] = [sr, si];
-                        }
-                    }
-                }
-                Ok((Self::C128(out), out_shape))
-            }
+            (Self::C64(a), Self::C64(b)) => Ok((Self::C64(complex_gemm(a, rs_a, cs_a, b, rs_b, cs_b, &batch_offsets, m, k, n, |x| x as f32)), out_shape)),
+            (Self::C128(a), Self::C128(b)) => Ok((Self::C128(complex_gemm(a, rs_a, cs_a, b, rs_b, cs_b, &batch_offsets, m, k, n, |x| x)), out_shape)),
             (Self::F16(_), Self::F16(_)) | (Self::BF16(_), Self::BF16(_)) => {
                 let a_f32 = self.to_dtype(lhs_l, DType::F32)?;
                 let b_f32 = rhs.to_dtype(rhs_l, DType::F32)?;
@@ -4957,6 +7080,26 @@ impl CpuStorage {
                 let (c_f32, shape) = a_f32.matmul(&la, &b_f32, &lb)?;
                 let lc = Layout::contiguous(shape.clone());
                 Ok((c_f32.to_dtype(&lc, self.dtype())?, shape))
+            }
+            _ if self.dtype().is_int() => {
+                // wrapping integer GEMM: through f64 an overflow saturated and int64 lost the bits past 2^53
+                let (a, b) = (self.to_vec::<i64>(&lhs_b), rhs.to_vec::<i64>(&rhs_b));
+                let mut c = vec![0i64; batch_offsets.len() * m * n];
+                let row = |i: usize, out: &mut [i64]| {
+                    let (batch, r) = (i / m, i % m);
+                    for p in 0..k {
+                        let x = a[(batch * m + r) * k + p];
+                        for (o, &y) in out.iter_mut().zip(&b[(batch * k + p) * n..][..n]) {
+                            *o = o.wrapping_add(x.wrapping_mul(y));
+                        }
+                    }
+                };
+                #[cfg(feature = "rayon")]
+                crate::hot::for_chunks_mut(&mut c, n.max(1), row);
+                #[cfg(not(feature = "rayon"))]
+                c.chunks_mut(n.max(1)).enumerate().for_each(|(i, out)| row(i, out));
+                let lc = Layout::contiguous(out_shape.clone());
+                Ok((Self::I64(c).to_dtype(&lc, self.dtype())?, out_shape))
             }
             _ => {
                 let a_f64 = self.to_dtype(lhs_l, DType::F64)?;
@@ -5009,9 +7152,17 @@ pub(crate) fn fast_exp_f32(x: f32) -> f32 {
 /// `1 / (1 + e)` and `e / (1 + e)` are chosen by sign.
 #[inline(always)]
 pub(crate) fn fast_sigmoid_f32(x: f32) -> f32 {
-    let e = fast_exp_f32(-x.abs());
+    // zero where `e^-|x|` is subnormal (as the vectorized kernel does)
+    let e = if x.abs() > 87.0 { 0.0 } else { fast_exp_f32(-x.abs()) };
     let s = 1.0 / (1.0 + e);
     if x >= 0.0 { s } else { e * s }
+}
+
+/// [`fast_exp_f32`] of a non-positive argument, zero below -80 (and for NaN) like the vectorized gelu kernels' exponential: its
+/// products in the gelu tails then stay normal floats instead of subnormal ones, which cost a microcode assist per operation.
+#[inline(always)]
+pub(crate) fn exp_nonpos_ftz_f32(a: f32) -> f32 {
+    if a >= -80.0 { fast_exp_f32(a) } else { 0.0 }
 }
 
 /// Standard normal CDF `0.5 * erfc(-x / sqrt(2))` for `f32`, branch-free on top of [`fast_exp_f32`]: the Chebyshev fit
@@ -5026,7 +7177,7 @@ pub(crate) fn fast_norm_cdf_f32(x: f32) -> f32 {
         + t * (1.000_023_7
             + t * (0.374_091_96
                 + t * (0.096_784_18 + t * (-0.186_288_06 + t * (0.278_868_07 + t * (-1.135_204 + t * (1.488_515_9 + t * (-0.822_152_26 + t * 0.170_872_77))))))));
-    let erfc_abs = t * fast_exp_f32(-z * z + poly); // erfc(|u|)
+    let erfc_abs = t * exp_nonpos_ftz_f32(-z * z + poly); // erfc(|u|)
     0.5 * if u >= 0.0 { erfc_abs } else { 2.0 - erfc_abs }
 }
 
@@ -5077,20 +7228,13 @@ pub(crate) fn eval_unary_f32(x: f32, op: UnaryOp) -> f32 {
                 (alpha as f32) * x.exp_m1()
             }
         }
-        UnaryOp::Softplus => {
-            if x > 20.0 {
-                x
-            } else {
-                // f64 inside: a rounded f32 exp(x) puts up to a full ulp of error into ln(1 + exp(x))
-                ((x as f64).exp().ln_1p()) as f32
-            }
-        }
+        UnaryOp::Softplus => softplus_f32(x),
         UnaryOp::Square => x * x,
         UnaryOp::Recip => 1.0 / x,
         UnaryOp::Floor => x.floor(),
         UnaryOp::Ceil => x.ceil(),
         UnaryOp::Round => x.round_ties_even(), // half to even, like round / numpy.round / WGSL round
-        UnaryOp::Erf => libm::erf(x as f64) as f32 /* double precision, then one rounding: erff alone is ~1.3 half-ulps */,
+        UnaryOp::Erf => erf_f32(x),
         UnaryOp::Powf(p) => small_int_pow(x, p).unwrap_or_else(|| x.powf(p as f32)),
         UnaryOp::AddScalar(s) => x + (s as f32),
         UnaryOp::MulScalar(s) => x * (s as f32),
@@ -5179,6 +7323,100 @@ pub(crate) fn eval_unary_f64(x: f64, op: UnaryOp) -> f64 {
     }
 }
 
+/// NaN-propagating max / min of an `f32` slice, eight lanes x four accumulators with AVX2 (a NaN anywhere gives NaN).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn extremum_f32_avx2<const MAX: bool>(x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let (n, p) = (x.len(), x.as_ptr());
+    let init = if MAX { f32::NEG_INFINITY } else { f32::INFINITY };
+    let mut acc = [_mm256_set1_ps(init); 4];
+    let mut nan = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        for (k, a) in acc.iter_mut().enumerate() {
+            // SAFETY: i + 32 <= n.
+            let v = unsafe { _mm256_loadu_ps(p.add(i + 8 * k)) };
+            nan = _mm256_or_ps(nan, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+            *a = if MAX { _mm256_max_ps(*a, v) } else { _mm256_min_ps(*a, v) };
+        }
+        i += 32;
+    }
+    let m = if MAX {
+        _mm256_max_ps(_mm256_max_ps(acc[0], acc[1]), _mm256_max_ps(acc[2], acc[3]))
+    } else {
+        _mm256_min_ps(_mm256_min_ps(acc[0], acc[1]), _mm256_min_ps(acc[2], acc[3]))
+    };
+    if _mm256_movemask_ps(nan) != 0 {
+        return f32::NAN;
+    }
+    let mut lanes = [0.0f32; 8];
+    // SAFETY: `lanes` holds eight f32.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), m) };
+    let mut r = init;
+    for l in lanes {
+        r = if MAX { r.max(l) } else { r.min(l) };
+    }
+    while i < n {
+        let v = unsafe { *p.add(i) };
+        if v.is_nan() {
+            return v;
+        }
+        r = if MAX { r.max(v) } else { r.min(v) };
+        i += 1;
+    }
+    r
+}
+
+/// Max / min of an `f32` slice (AVX2 where available, else 16 scalar lanes).
+pub(crate) fn extremum_f32(s: &[f32], max: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if s.len() >= 32 && super::simd_x86::has_avx2_fma() {
+        // SAFETY: AVX2 was detected.
+        return unsafe { if max { extremum_f32_avx2::<true>(s) } else { extremum_f32_avx2::<false>(s) } };
+    }
+    if max { lanes_fold(s, f32::NEG_INFINITY, NanProp::nmax) } else { lanes_fold(s, f32::INFINITY, NanProp::nmin) }
+}
+
+/// Index of the first extremal element of an `f32` slice (a NaN counts as extremal, the first NaN winning): the vectorized
+/// extremum first, then a vectorized scan for its first position.
+fn arg_extremum_f32(s: &[f32], max: bool) -> usize {
+    let m = extremum_f32(s, max);
+    if m.is_nan() {
+        return s.iter().position(|v| v.is_nan()).unwrap_or(0);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if s.len() >= 16 && super::simd_x86::has_avx2_fma() {
+        // SAFETY: AVX2 was detected.
+        return unsafe { first_eq_f32_avx2(s, m) };
+    }
+    s.iter().position(|&v| v == m).unwrap_or(0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn first_eq_f32_avx2(x: &[f32], m: f32) -> usize {
+    use std::arch::x86_64::*;
+    let (n, p) = (x.len(), x.as_ptr());
+    let mv = _mm256_set1_ps(m);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: i + 8 <= n.
+        let bits = _mm256_movemask_ps(_mm256_cmp_ps(unsafe { _mm256_loadu_ps(p.add(i)) }, mv, _CMP_EQ_OQ));
+        if bits != 0 {
+            return i + bits.trailing_zeros() as usize;
+        }
+        i += 8;
+    }
+    while i < n {
+        if unsafe { *p.add(i) } == m {
+            return i;
+        }
+        i += 1;
+    }
+    0
+}
+
 #[cfg(feature = "rayon")]
 fn reduce_slice_f32(slice: &[f32], op: ReduceOp) -> f32 {
     // sums and means accumulate in f64 (the final rounding to f32 is then the only rounding of the result)
@@ -5186,7 +7424,10 @@ fn reduce_slice_f32(slice: &[f32], op: ReduceOp) -> f32 {
     // elements (65K elements took 22.9 us in parallel against 3.9 us on one thread); max / min cross over near 160K
     let sum_f64 = || -> f64 {
         if slice.len() >= 384 * 1024 {
-            slice.par_chunks(16384).map(sum_f64_of_f32).sum::<f64>()
+            // the chunk sums added in order: a parallel `sum` combines them in a tree shaped by the thread count
+            let mut parts = vec![0.0f64; slice.len().div_ceil(16384)];
+            crate::hot::for_each_mut(&mut parts, |i, p| *p = sum_f64_of_f32(&slice[i * 16384..slice.len().min((i + 1) * 16384)]));
+            parts.iter().sum::<f64>()
         } else {
             sum_f64_of_f32(slice)
         }
@@ -5196,16 +7437,16 @@ fn reduce_slice_f32(slice: &[f32], op: ReduceOp) -> f32 {
         ReduceOp::Mean => (sum_f64() / slice.len() as f64) as f32,
         ReduceOp::Max => {
             if slice.len() >= 160 * 1024 {
-                slice.par_chunks(16384).map(|c| lanes_fold(c, f32::NEG_INFINITY, NanProp::nmax)).reduce(|| f32::NEG_INFINITY, NanProp::nmax)
+                slice.par_chunks(16384).map(|c| extremum_f32(c, true)).reduce(|| f32::NEG_INFINITY, NanProp::nmax)
             } else {
-                lanes_fold(slice, f32::NEG_INFINITY, NanProp::nmax)
+                extremum_f32(slice, true)
             }
         }
         ReduceOp::Min => {
             if slice.len() >= 160 * 1024 {
-                slice.par_chunks(16384).map(|c| lanes_fold(c, f32::INFINITY, NanProp::nmin)).reduce(|| f32::INFINITY, NanProp::nmin)
+                slice.par_chunks(16384).map(|c| extremum_f32(c, false)).reduce(|| f32::INFINITY, NanProp::nmin)
             } else {
-                lanes_fold(slice, f32::INFINITY, NanProp::nmin)
+                extremum_f32(slice, false)
             }
         }
         ReduceOp::Prod => slice.iter().product(),
@@ -5230,14 +7471,14 @@ fn reduce_slice_f64(slice: &[f64], op: ReduceOp) -> f64 {
     match op {
         ReduceOp::Sum => {
             if slice.len() >= 16384 {
-                slice.par_iter().sum::<f64>()
+                slice.par_chunks(16384).map(|c| c.iter().sum::<f64>()).collect::<Vec<f64>>().iter().sum::<f64>()
             } else {
                 slice.iter().sum::<f64>()
             }
         }
         ReduceOp::Mean => {
             let sum: f64 = if slice.len() >= 16384 {
-                slice.par_iter().sum::<f64>()
+                slice.par_chunks(16384).map(|c| c.iter().sum::<f64>()).collect::<Vec<f64>>().iter().sum::<f64>()
             } else {
                 slice.iter().sum::<f64>()
             };
@@ -5310,7 +7551,7 @@ pub(crate) fn eval_bin_f32(x: f32, y: f32, op: BinaryOp) -> f32 {
             }
         }
         BinaryOp::Pow => x.powf(y),
-        BinaryOp::Fmod => x % y,
+        BinaryOp::Fmod => fmod_f32(x, y),
         BinaryOp::Remainder => remainder_f32(x, y),
         BinaryOp::FloorDiv => floor_div_f32(x, y),
     }
@@ -5424,8 +7665,9 @@ fn run_broadcast_binary<T: Copy + Send + Sync, U: Copy + Default + Send + Sync +
         }
     };
     #[cfg(feature = "rayon")]
-    if total >= CHEAP_PAR_MIN {
-        out.par_chunks_mut(run).enumerate().with_min_len((CHEAP_CHUNK / run).max(1)).for_each(|(r, o)| block(r, o));
+    if cheap_par(total) {
+        let rows_per = (CHEAP_CHUNK / run).max(1);
+        crate::hot::for_chunks_mut(&mut out, rows_per * run, |ci, blk| blk.chunks_mut(run).enumerate().for_each(|(k, o)| block(ci * rows_per + k, o)));
         return Some(out);
     }
     out.chunks_mut(run).enumerate().for_each(|(r, o)| block(r, o));
@@ -5512,7 +7754,7 @@ fn int_reduce<T: ExactInt>(
         let block = leading_block(outer);
         #[cfg(feature = "rayon")]
         if outer * inner >= 1 << 15 {
-            out.par_chunks_mut(block).enumerate().for_each(|(b, acc)| fold(b * block, acc));
+            crate::hot::for_chunks_mut(&mut out, block, |b, acc| fold(b * block, acc));
             return Some(T::store(out));
         }
         out.chunks_mut(block).enumerate().for_each(|(b, acc)| fold(b * block, acc));
@@ -5588,35 +7830,34 @@ fn select_into<T: Copy + Default + Send + Sync + 'static>(cond: &[bool], a: SelS
     let run = |start: usize, o: &mut [T]| {
         let c = &cond[start..start + o.len()];
         let len = o.len();
+        // a branch-free select (a plain `if` stayed a branch, which a random mask mispredicted half the time: 2.4x the
+        // reference, 10x at 128K elements)
         match (a, b) {
             (SelSrc::Slice(x), SelSrc::Slice(y)) => {
-                let (x, y) = (&x[start..start + len], &y[start..start + len]);
-                for j in 0..len {
-                    o[j] = if c[j] { x[j] } else { y[j] };
+                for (((o, &c), &x), &y) in o.iter_mut().zip(c).zip(&x[start..start + len]).zip(&y[start..start + len]) {
+                    *o = std::hint::select_unpredictable(c, x, y);
                 }
             }
             (SelSrc::Slice(x), SelSrc::Scalar(y)) => {
-                let x = &x[start..start + len];
-                for j in 0..len {
-                    o[j] = if c[j] { x[j] } else { y };
+                for ((o, &c), &x) in o.iter_mut().zip(c).zip(&x[start..start + len]) {
+                    *o = std::hint::select_unpredictable(c, x, y);
                 }
             }
             (SelSrc::Scalar(x), SelSrc::Slice(y)) => {
-                let y = &y[start..start + len];
-                for j in 0..len {
-                    o[j] = if c[j] { x } else { y[j] };
+                for ((o, &c), &y) in o.iter_mut().zip(c).zip(&y[start..start + len]) {
+                    *o = std::hint::select_unpredictable(c, x, y);
                 }
             }
             (SelSrc::Scalar(x), SelSrc::Scalar(y)) => {
-                for j in 0..len {
-                    o[j] = if c[j] { x } else { y };
+                for (o, &c) in o.iter_mut().zip(c) {
+                    *o = std::hint::select_unpredictable(c, x, y);
                 }
             }
         }
     };
     #[cfg(feature = "rayon")]
-    if n >= CHEAP_PAR_MIN {
-        out.par_chunks_mut(CHEAP_CHUNK).enumerate().for_each(|(i, o)| run(i * CHEAP_CHUNK, o));
+    if cheap_par(n) {
+        crate::hot::for_chunks_mut(&mut out[..], CHEAP_CHUNK, |i, o| run(i * CHEAP_CHUNK, o));
         return out;
     }
     run(0, &mut out);
@@ -5638,6 +7879,153 @@ fn lanes_fold<T: NanProp + Copy>(s: &[T], init: T, f: fn(T, T) -> T) -> T {
         r = f(r, a);
     }
     r
+}
+
+/// `[pre, red, post] -> [pre, post]` max / min (`Ok`, NaN-propagating like the other paths) or argmax / argmin (`Err`, the first
+/// extremal position, a NaN counting as extremal) of a contiguous block: each output row is folded down the `red` rows of
+/// its slab, 256 columns at a time, slabs and column blocks in parallel when large.
+fn extrema_middle<T: NanProp + PartialOrd + Send + Sync>(v: &[T], pre: usize, red: usize, post: usize, op: ReduceOp, neg_inf: T, pos_inf: T) -> std::result::Result<Vec<T>, Vec<i64>> {
+    let is_max = matches!(op, ReduceOp::Max | ReduceOp::ArgMax);
+    let vals = matches!(op, ReduceOp::Max | ReduceOp::Min);
+    if pre * post == 0 {
+        return if vals { Ok(Vec::new()) } else { Err(Vec::new()) };
+    }
+    #[allow(clippy::eq_op)]
+    let nan = |x: T| x != x;
+    // columns c0..c0 + w of slab p
+    let fold_vals = |p: usize, c0: usize, out: &mut [T]| {
+        out.fill(if is_max { neg_inf } else { pos_inf });
+        // the direction decided outside the loops, so each is one vectorized select chain
+        if is_max {
+            for r in 0..red {
+                let row = &v[(p * red + r) * post + c0..][..out.len()];
+                for (a, &x) in out.iter_mut().zip(row) {
+                    *a = a.nmax(x);
+                }
+            }
+        } else {
+            for r in 0..red {
+                let row = &v[(p * red + r) * post + c0..][..out.len()];
+                for (a, &x) in out.iter_mut().zip(row) {
+                    *a = a.nmin(x);
+                }
+            }
+        }
+    };
+    let fold_idx = |p: usize, c0: usize, out: &mut [i64]| {
+        let mut best = vec![if is_max { neg_inf } else { pos_inf }; out.len()];
+        if red > u32::MAX as usize {
+            out.fill(0);
+            for r in 0..red {
+                let row = &v[(p * red + r) * post + c0..][..out.len()];
+                for ((b, i), &x) in best.iter_mut().zip(out.iter_mut()).zip(row) {
+                    if (if is_max { x > *b } else { x < *b }) || (nan(x) && !nan(*b)) {
+                        *b = x;
+                        *i = r as i64;
+                    }
+                }
+            }
+            return;
+        }
+        // unconditional selects on 32-bit positions (a conditional store did not vectorize), the direction outside the loops
+        let mut pos = vec![0u32; out.len()];
+        for r in 0..red {
+            let row = &v[(p * red + r) * post + c0..][..out.len()];
+            let rr = r as u32;
+            if is_max {
+                for ((b, i), &x) in best.iter_mut().zip(pos.iter_mut()).zip(row) {
+                    let better = (x > *b) | (nan(x) & !nan(*b));
+                    *b = if better { x } else { *b };
+                    *i = if better { rr } else { *i };
+                }
+            } else {
+                for ((b, i), &x) in best.iter_mut().zip(pos.iter_mut()).zip(row) {
+                    let better = (x < *b) | (nan(x) & !nan(*b));
+                    *b = if better { x } else { *b };
+                    *i = if better { rr } else { *i };
+                }
+            }
+        }
+        for (o, &i) in out.iter_mut().zip(&pos) {
+            *o = i as i64;
+        }
+    };
+    let parallel = pre * red * post >= 1 << 15 && !crate::hot::in_parallel();
+    // runs `f(p, c0, block)` over the output's slabs and column blocks
+    fn blocks<U: Send>(out: &mut [U], post: usize, parallel: bool, f: impl Fn(usize, usize, &mut [U]) + Sync + Send) {
+        const CB: usize = 256;
+        // column blocks that divide the slab width, narrow enough for >= 16 tasks (a [512, 1024] fold was 4 tasks of 256
+        // columns: 3x the reference's time), run on the warm workers
+        #[cfg(feature = "rayon")]
+        if parallel {
+            let sizes = [256usize, 128, 64, 32, 16];
+            let cb = sizes.iter().copied().find(|&c| post % c == 0 && out.len() / c >= 16).or_else(|| sizes.iter().copied().find(|&c| post % c == 0));
+            if let Some(cb) = cb {
+                crate::hot::for_chunks_mut(out, cb, |i, oc| {
+                    let off = i * cb;
+                    f(off / post, off % post, oc)
+                });
+                return;
+            }
+        }
+        #[cfg(feature = "rayon")]
+        if parallel {
+            use rayon::prelude::*;
+            out.par_chunks_mut(post).enumerate().for_each(|(p, o)| o.par_chunks_mut(CB).enumerate().for_each(|(b, oc)| f(p, b * CB, oc)));
+            return;
+        }
+        let _ = parallel;
+        for (p, o) in out.chunks_mut(post).enumerate() {
+            for (b, oc) in o.chunks_mut(CB).enumerate() {
+                f(p, b * CB, oc);
+            }
+        }
+    }
+    #[cfg(feature = "rayon")]
+    if vals && parallel && red >= 64 && pre * post <= 1 << 16 {
+        // a short output over many rows: the rows split into groups that each fold their contiguous run into a partial
+        // result, the partials combined in group order (column blocks read `red` strided 256-byte pieces: the row pitch of a
+        // power-of-two width maps them all to the same cache sets)
+        let width = pre * post;
+        let g = 16usize.min(red / 4).max(1);
+        let rg = red.div_ceil(g);
+        let init = if is_max { neg_inf } else { pos_inf };
+        let mut parts = vec![init; g * width];
+        crate::hot::for_chunks_mut(&mut parts, width, |k, part| {
+            let (r0, r1) = (k * rg, ((k + 1) * rg).min(red));
+            for p in 0..pre {
+                let o = &mut part[p * post..(p + 1) * post];
+                for r in r0..r1 {
+                    let row = &v[(p * red + r) * post..][..post];
+                    if is_max {
+                        for (a, &x) in o.iter_mut().zip(row) {
+                            *a = a.nmax(x);
+                        }
+                    } else {
+                        for (a, &x) in o.iter_mut().zip(row) {
+                            *a = a.nmin(x);
+                        }
+                    }
+                }
+            }
+        });
+        let mut out = parts[..width].to_vec();
+        for part in parts.chunks(width).skip(1) {
+            for (a, &x) in out.iter_mut().zip(part) {
+                *a = if is_max { a.nmax(x) } else { a.nmin(x) };
+            }
+        }
+        return Ok(out);
+    }
+    if vals {
+        let mut out = vec![neg_inf; pre * post];
+        blocks(&mut out, post, parallel, fold_vals);
+        Ok(out)
+    } else {
+        let mut out = vec![0i64; pre * post];
+        blocks(&mut out, post, parallel, fold_idx);
+        Err(out)
+    }
 }
 
 trait NanProp: Copy {
@@ -5669,10 +8057,10 @@ impl_nan_prop!(f64);
 // `remainder` / `floor_divide` kernels (c10::div_floor_floating and the modulo adjustment), exact per element
 // instead of `a - floor(a / b) * b`, which is off by one near exact multiples.
 macro_rules! float_division_kernels {
-    ($t:ty, $remainder:ident, $floor_div:ident) => {
+    ($t:ty, $fmod:expr, $remainder:ident, $floor_div:ident) => {
         #[inline]
         fn $remainder(x: $t, y: $t) -> $t {
-            let m = x % y;
+            let m = $fmod(x, y);
             if m != 0.0 && ((m < 0.0) != (y < 0.0)) { m + y } else { m }
         }
 
@@ -5681,7 +8069,7 @@ macro_rules! float_division_kernels {
             if y == 0.0 {
                 return x / y;
             }
-            let m = x % y;
+            let m = $fmod(x, y);
             let mut div = (x - m) / y;
             if m != 0.0 && ((y < 0.0) != (m < 0.0)) {
                 div -= 1.0;
@@ -5695,8 +8083,22 @@ macro_rules! float_division_kernels {
         }
     };
 }
-float_division_kernels!(f32, remainder_f32, floor_div_f32);
-float_division_kernels!(f64, remainder_f64, floor_div_f64);
+float_division_kernels!(f32, fmod_f32, remainder_f32, floor_div_f32);
+float_division_kernels!(f64, std::ops::Rem::rem, remainder_f64, floor_div_f64);
+
+/// `x % y` (still exact) without the libm `fmodf` call, 5x the reference, when the quotient is below 2^28: there the `f64`
+/// quotient of the two `f32` truncates to the true integer part (a non-integer one is at least `2^-24` from an integer,
+/// more than the rounding error) and `q * y` is exact in `f64`. Zero, infinite and NaN arguments take `%`.
+#[inline]
+fn fmod_f32(x: f32, y: f32) -> f32 {
+    let (a, b) = (x as f64, y as f64);
+    let q = a / b;
+    if q.abs() < f64::from(1u32 << 28) && b.abs() < f64::INFINITY {
+        ((a - (q as i64) as f64 * b) as f32).copysign(x)
+    } else {
+        x % y
+    }
+}
 
 #[inline]
 fn int_remainder_i64(x: i64, y: i64) -> i64 {

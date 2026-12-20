@@ -19,6 +19,8 @@ fn entropy_seed() -> u64 {
     z ^ (z >> 31)
 }
 
+const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+
 /// SplitMix64 generator. Fast, small state, good statistical quality for ML
 /// initialisation and shuffling (not cryptographically secure).
 #[derive(Clone, Debug)]
@@ -31,8 +33,27 @@ impl Rng {
         Self { state: seed }
     }
 
+    /// The generator `draws` values further on (SplitMix64's state is a counter).
+    fn ahead(&self, draws: u64) -> Self {
+        Self { state: self.state.wrapping_add(GAMMA.wrapping_mul(draws)) }
+    }
+
+    /// Fills `out` with what a serial loop of `sample` would produce, on the warm workers, and leaves the generator where
+    /// that loop would. `sample` must take exactly `draws` values per element.
+    pub(crate) fn fill<T: Send>(&mut self, out: &mut [T], draws: u64, sample: impl Fn(&mut Self) -> T + Sync + Send) {
+        const CHUNK: usize = 1 << 12;
+        let start = self.clone();
+        crate::hot::for_chunks_mut(out, CHUNK, |i, chunk| {
+            let mut local = start.ahead(draws * (i * CHUNK) as u64);
+            for v in chunk {
+                *v = sample(&mut local);
+            }
+        });
+        *self = start.ahead(draws * out.len() as u64);
+    }
+
     pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.state = self.state.wrapping_add(GAMMA);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -291,6 +312,17 @@ pub fn with_rng<R>(f: impl FnOnce(&mut Rng) -> R) -> R {
 mod tests {
     use super::*;
     use crate::tensor::Tensor;
+
+    #[test]
+    fn parallel_fill_equals_the_serial_sequence() {
+        let n = (1 << 12) * 3 + 5;
+        let (mut a, mut b) = (Rng::new(7), Rng::new(7));
+        let want: Vec<f32> = (0..n).map(|_| a.normal()).collect();
+        let mut got = vec![0.0f32; n];
+        b.fill(&mut got, 2, Rng::normal);
+        assert_eq!(got, want);
+        assert_eq!(a.next_u64(), b.next_u64());
+    }
 
     #[test]
     fn rng_manual_seed_is_deterministic() {

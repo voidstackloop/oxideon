@@ -72,6 +72,47 @@ impl Tensor {
         let h_out = out_dim(h_in, ph, kh, sh, "H")?;
         let w_out = out_dim(w_in, pw, kw, sw, "W")?;
 
+        // big host float problems: a fast 2-D convolution over every (image, output depth) pair (the direct loop below is f64,
+        // with a serial backward: 38x the reference's time for [2, 8, 16, 24, 24] x [16, 8, 3, 3, 3]). The kernel-depth taps
+        // become extra input channels, so one convolution does them all; a volume whose stacked copy would pass 64M elements
+        // takes one convolution per tap, summed, instead. Built from differentiable operations, so every gradient (to any
+        // order) comes from the 2-D convolution.
+        let fast_work = (n as f64) * (c_out as f64) * (d_out * h_out * w_out) as f64 * (c_in * kd * kh * kw) as f64;
+        if fast_work >= (1u64 << 18) as f64
+            && kd >= 1
+            && self.device().is_cpu()
+            && matches!(self.dtype(), DType::F32 | DType::F64)
+            && weight.dtype() == self.dtype()
+            && bias.is_none_or(|b| b.dtype() == self.dtype() && b.shape() == [c_out])
+        {
+            let xp = if pd > 0 { self.pad(&[(0, 0), (0, 0), (pd, pd), (0, 0), (0, 0)], 0.0)? } else { self.clone() };
+            // the input planes tap `fd` reads, one per output depth
+            let tap = |fd: usize| xp.slice(2, Some(fd as isize), Some((fd + (d_out - 1) * sd + 1) as isize), sd as isize);
+            let stacked = [c_in, kd, d_out, h_in, w_in].iter().try_fold(n, |a, &b| a.checked_mul(b)).is_some_and(|e| e <= 1 << 26);
+            let mut y = if stacked {
+                // [n, c_in, kd, d_out, h, w] -> [n * d_out, c_in * kd, h, w]: channel `ci * kd + fd`, the weight's own order
+                let taps = (0..kd).map(tap).collect::<Result<Vec<_>>>()?;
+                let xs = Tensor::stack(&taps, 2)?.permute(&[0, 3, 1, 2, 4, 5])?.reshape(&[n * d_out, c_in * kd, h_in, w_in])?;
+                xs.conv2d(&weight.reshape(&[c_out, c_in * kd, kh, kw])?, None, (sh, sw), (ph, pw), (1, 1))?
+            } else {
+                let mut acc: Option<Tensor> = None;
+                for fd in 0..kd {
+                    let xs = tap(fd)?.permute(&[0, 2, 1, 3, 4])?.reshape(&[n * d_out, c_in, h_in, w_in])?;
+                    let y = xs.conv2d(&weight.select(2, fd as isize)?, None, (sh, sw), (ph, pw), (1, 1))?;
+                    acc = Some(match acc {
+                        Some(a) => a.add(&y)?,
+                        None => y,
+                    });
+                }
+                acc.ok_or_else(|| Error::Msg("conv3d: empty kernel".into()))?
+            };
+            y = y.reshape(&[n, d_out, c_out, h_out, w_out])?.permute(&[0, 2, 1, 3, 4])?;
+            if let Some(b) = bias {
+                y = y.add(&b.reshape(&[1, c_out, 1, 1, 1])?)?;
+            }
+            return y.contiguous();
+        }
+
         let x_vec = self.to_vec::<f64>()?;
         let w_vec = weight.to_vec::<f64>()?;
         let b_vec = match bias {
@@ -318,6 +359,34 @@ impl Tensor {
         let d_out = out_dim(d_in, sd, eff_kd, opd, pd, "D")?;
         let h_out = out_dim(h_in, sh, eff_kh, oph, ph, "H")?;
         let w_out = out_dim(w_in, sw, eff_kw, opw, pw, "W")?;
+
+        // big host float problems: one 2-D transposed convolution per kernel-depth tap over every (image, input depth) pair,
+        // its result added to the output depths `id * stride + tap * dilation` (the direct f64 loop and its serial backward were
+        // 9x / 40x the reference's time). Built from differentiable operations, so every gradient comes from the 2-D kernel.
+        let fast_work = (n as f64) * (c_in as f64) * (d_in * h_in * w_in) as f64 * (c_out * kd * kh * kw) as f64;
+        if fast_work >= (1u64 << 18) as f64
+            && self.device().is_cpu()
+            && matches!(self.dtype(), DType::F32 | DType::F64)
+            && weight.dtype() == self.dtype()
+            && bias.is_none_or(|b| b.dtype() == self.dtype() && b.shape() == [c_out])
+        {
+            let full_d = d_out + 2 * pd;
+            let xs = self.permute(&[0, 2, 1, 3, 4])?.reshape(&[n * d_in, c_in, h_in, w_in])?;
+            let mut acc = Tensor::zeros(&[n, c_out, full_d, h_out, w_out], self.dtype(), &self.device())?;
+            for fd in 0..kd {
+                let wk = weight.select(2, fd as isize)?;
+                let y = xs.conv_transpose2d(&wk, None, (sh, sw), (ph, pw), (oph, opw), (dh, dw))?;
+                let y = y.reshape(&[n, d_in, c_out, h_out, w_out])?.permute(&[0, 2, 1, 3, 4])?;
+                let idx: Vec<i64> = (0..d_in).map(|i| (i * sd + fd * dd) as i64).collect();
+                let idx = Tensor::from_slice_on(&idx, &[d_in], &self.device())?;
+                acc = acc.index_add(2, &idx, &y)?;
+            }
+            let mut y = acc.narrow(2, pd, d_out)?;
+            if let Some(b) = bias {
+                y = y.add(&b.reshape(&[1, c_out, 1, 1, 1])?)?;
+            }
+            return y.contiguous();
+        }
 
         let x_vec = self.to_vec::<f64>()?;
         let w_vec = weight.to_vec::<f64>()?;
@@ -937,6 +1006,158 @@ impl Module for PixelUnshuffle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fast path (large problems) against a direct f64 loop, with strides, padding, a bias and both gradients checked by
+    /// central differences.
+    #[test]
+    fn conv3d_fast_path_matches_direct_loop_and_gradients() -> Result<()> {
+        let (n, ci, co, d, h, w, k) = (1usize, 8usize, 16usize, 12usize, 16usize, 16usize, 3usize);
+        let (st, pad) = ((2usize, 1usize, 1usize), (1usize, 1usize, 0usize));
+        let val = |i: usize, m: usize| (((i * 2654435761usize) % m) as f64) / m as f64 - 0.5;
+        let xs: Vec<f64> = (0..n * ci * d * h * w).map(|i| val(i, 1009)).collect();
+        let ws: Vec<f64> = (0..co * ci * k * k * k).map(|i| val(i + 7, 997)).collect();
+        let bs: Vec<f64> = (0..co).map(|i| val(i + 3, 31)).collect();
+        let x = Tensor::from_slice(&xs, &[n, ci, d, h, w])?.requires_grad_(true);
+        let wt = Tensor::from_slice(&ws, &[co, ci, k, k, k])?.requires_grad_(true);
+        let b = Tensor::from_slice(&bs, &[co])?.requires_grad_(true);
+        let y = x.conv3d(&wt, Some(&b), st, pad)?;
+        let (od, oh, ow) = ((d + 2 * pad.0 - k) / st.0 + 1, (h + 2 * pad.1 - k) / st.1 + 1, (w + 2 * pad.2 - k) / st.2 + 1);
+        assert_eq!(y.shape(), &[n, co, od, oh, ow]);
+        let got = y.to_vec::<f64>()?;
+        // direct loop
+        let direct = |xs: &[f64], ws: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0; co * od * oh * ow];
+            for c in 0..co {
+                for z in 0..od {
+                    for yy in 0..oh {
+                        for xx in 0..ow {
+                            let mut acc = bs[c];
+                            for cc in 0..ci {
+                                for fz in 0..k {
+                                    for fy in 0..k {
+                                        for fx in 0..k {
+                                            let (iz, iy, ix) = ((z * st.0 + fz) as isize - pad.0 as isize, (yy * st.1 + fy) as isize - pad.1 as isize, (xx * st.2 + fx) as isize - pad.2 as isize);
+                                            if iz < 0 || iy < 0 || ix < 0 || iz >= d as isize || iy >= h as isize || ix >= w as isize {
+                                                continue;
+                                            }
+                                            acc += xs[((cc * d + iz as usize) * h + iy as usize) * w + ix as usize] * ws[(((c * ci + cc) * k + fz) * k + fy) * k + fx];
+                                        }
+                                    }
+                                }
+                            }
+                            out[((c * od + z) * oh + yy) * ow + xx] = acc;
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let want = direct(&xs, &ws);
+        let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(err < 1e-9, "forward error {err}");
+        // gradients of sum(y * r) against central differences of the direct loop
+        let r: Vec<f64> = (0..got.len()).map(|i| val(i + 11, 53)).collect();
+        let rt = Tensor::from_slice(&r, y.shape())?;
+        y.mul(&rt)?.sum()?.backward()?;
+        let loss = |xs: &[f64], ws: &[f64]| direct(xs, ws).iter().zip(&r).map(|(a, b)| a * b).sum::<f64>();
+        let (gx, gw, gb) = (x.grad().unwrap().to_vec::<f64>()?, wt.grad().unwrap().to_vec::<f64>()?, b.grad().unwrap().to_vec::<f64>()?);
+        let eps = 1e-6;
+        for &i in &[0usize, 777, 5000, xs.len() - 1] {
+            let (mut p, mut m) = (xs.clone(), xs.clone());
+            p[i] += eps;
+            m[i] -= eps;
+            let num = (loss(&p, &ws) - loss(&m, &ws)) / (2.0 * eps);
+            assert!((num - gx[i]).abs() < 1e-5, "dx[{i}]: {num} vs {}", gx[i]);
+        }
+        for &i in &[0usize, 100, ws.len() - 1] {
+            let (mut p, mut m) = (ws.clone(), ws.clone());
+            p[i] += eps;
+            m[i] -= eps;
+            let num = (loss(&xs, &p) - loss(&xs, &m)) / (2.0 * eps);
+            assert!((num - gw[i]).abs() < 1e-5, "dw[{i}]: {num} vs {}", gw[i]);
+        }
+        let want_gb: Vec<f64> = (0..co).map(|c| r[c * od * oh * ow..(c + 1) * od * oh * ow].iter().sum()).collect();
+        assert!(gb.iter().zip(&want_gb).all(|(a, b)| (a - b).abs() < 1e-9));
+        Ok(())
+    }
+
+    /// The fast path of `conv_transpose3d` against a direct scatter loop, with a bias, strides, padding, output padding and
+    /// dilation, and both gradients checked by central differences.
+    #[test]
+    fn conv_transpose3d_fast_path_matches_direct_scatter_and_gradients() -> Result<()> {
+        let (n, ci, co, d, h, w) = (1usize, 8usize, 8usize, 6usize, 8usize, 8usize);
+        let (k, st, pad, op, dil) = ((3usize, 3usize, 3usize), (2usize, 1usize, 2usize), (1usize, 1usize, 0usize), (1usize, 0usize, 1usize), (1usize, 2usize, 1usize));
+        let val = |i: usize, m: usize| (((i * 2654435761usize) % m) as f64) / m as f64 - 0.5;
+        let xs: Vec<f64> = (0..n * ci * d * h * w).map(|i| val(i, 1009)).collect();
+        let ws: Vec<f64> = (0..ci * co * k.0 * k.1 * k.2).map(|i| val(i + 7, 997)).collect();
+        let bs: Vec<f64> = (0..co).map(|i| val(i + 3, 31)).collect();
+        let x = Tensor::from_slice(&xs, &[n, ci, d, h, w])?.requires_grad_(true);
+        let wt = Tensor::from_slice(&ws, &[ci, co, k.0, k.1, k.2])?.requires_grad_(true);
+        let b = Tensor::from_slice(&bs, &[co])?.requires_grad_(true);
+        let y = x.conv_transpose3d(&wt, Some(&b), st, pad, op, dil)?;
+        let od = (d - 1) * st.0 + dil.0 * (k.0 - 1) + 1 + op.0 - 2 * pad.0;
+        let oh = (h - 1) * st.1 + dil.1 * (k.1 - 1) + 1 + op.1 - 2 * pad.1;
+        let ow = (w - 1) * st.2 + dil.2 * (k.2 - 1) + 1 + op.2 - 2 * pad.2;
+        assert_eq!(y.shape(), &[n, co, od, oh, ow]);
+        let direct = |xs: &[f64], ws: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0; co * od * oh * ow];
+            for c in 0..co {
+                for o in out[c * od * oh * ow..(c + 1) * od * oh * ow].iter_mut() {
+                    *o = bs[c];
+                }
+            }
+            for cc in 0..ci {
+                for iz in 0..d {
+                    for iy in 0..h {
+                        for ix in 0..w {
+                            let xv = xs[((cc * d + iz) * h + iy) * w + ix];
+                            for c in 0..co {
+                                for fz in 0..k.0 {
+                                    for fy in 0..k.1 {
+                                        for fx in 0..k.2 {
+                                            let (z, yy, xx) = ((iz * st.0 + fz * dil.0) as isize - pad.0 as isize, (iy * st.1 + fy * dil.1) as isize - pad.1 as isize, (ix * st.2 + fx * dil.2) as isize - pad.2 as isize);
+                                            if z < 0 || yy < 0 || xx < 0 || z >= od as isize || yy >= oh as isize || xx >= ow as isize {
+                                                continue;
+                                            }
+                                            out[((c * od + z as usize) * oh + yy as usize) * ow + xx as usize] += xv * ws[(((cc * co + c) * k.0 + fz) * k.1 + fy) * k.2 + fx];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let got = y.to_vec::<f64>()?;
+        let want = direct(&xs, &ws);
+        let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(err < 1e-9, "forward error {err}");
+        let r: Vec<f64> = (0..got.len()).map(|i| val(i + 11, 53)).collect();
+        let rt = Tensor::from_slice(&r, y.shape())?;
+        y.mul(&rt)?.sum()?.backward()?;
+        let loss = |xs: &[f64], ws: &[f64]| direct(xs, ws).iter().zip(&r).map(|(a, b)| a * b).sum::<f64>();
+        let (gx, gw, gb) = (x.grad().unwrap().to_vec::<f64>()?, wt.grad().unwrap().to_vec::<f64>()?, b.grad().unwrap().to_vec::<f64>()?);
+        let eps = 1e-6;
+        for &i in &[0usize, 777, 2500, xs.len() - 1] {
+            let (mut p, mut m) = (xs.clone(), xs.clone());
+            p[i] += eps;
+            m[i] -= eps;
+            let num = (loss(&p, &ws) - loss(&m, &ws)) / (2.0 * eps);
+            assert!((num - gx[i]).abs() < 1e-5, "dx[{i}]: {num} vs {}", gx[i]);
+        }
+        for &i in &[0usize, 100, ws.len() - 1] {
+            let (mut p, mut m) = (ws.clone(), ws.clone());
+            p[i] += eps;
+            m[i] -= eps;
+            let num = (loss(&xs, &p) - loss(&xs, &m)) / (2.0 * eps);
+            assert!((num - gw[i]).abs() < 1e-5, "dw[{i}]: {num} vs {}", gw[i]);
+        }
+        let want_gb: Vec<f64> = (0..co).map(|c| r[c * od * oh * ow..(c + 1) * od * oh * ow].iter().sum()).collect();
+        assert!(gb.iter().zip(&want_gb).all(|(a, b)| (a - b).abs() < 1e-9));
+        Ok(())
+    }
 
     #[test]
     fn conv3d_huge_stride_and_padding_do_not_panic() -> Result<()> {

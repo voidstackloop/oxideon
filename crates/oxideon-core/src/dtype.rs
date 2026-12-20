@@ -303,8 +303,11 @@ impl fmt::Display for bf16 {
 /// otherwise truncate toward zero.
 #[inline]
 fn float_to_i64_reference(v: f64) -> i64 {
-    if v.is_finite() && v > (i64::MIN as f64) && v < (i64::MAX as f64) {
-        v as i64
+    // NaN and the infinities fail the comparisons. `as` would test the range a second time (saturation), which kept
+    // f32 -> int of 1M elements at 3x the reference.
+    if v > (i64::MIN as f64) && v < (i64::MAX as f64) {
+        // SAFETY: finite and inside the i64 range
+        unsafe { v.to_int_unchecked::<i64>() }
     } else {
         i64::MIN
     }
@@ -316,8 +319,9 @@ fn float_to_i64_reference(v: f64) -> i64 {
 fn float_to_i32_reference(v: f64) -> i32 {
     // Range check is on the truncated value: 2147483647.9 and -2147483648.9
     // are valid (truncate to MAX / MIN); exact i32 bounds are representable in f64.
-    if v.is_finite() && v > (i32::MIN as f64) - 1.0 && v < (i32::MAX as f64) + 1.0 {
-        v as i32
+    if v > (i32::MIN as f64) - 1.0 && v < (i32::MAX as f64) + 1.0 {
+        // SAFETY: finite and truncates to a value inside the i32 range
+        unsafe { v.to_int_unchecked::<i32>() }
     } else {
         i32::MIN
     }

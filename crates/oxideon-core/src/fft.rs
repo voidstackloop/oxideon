@@ -45,29 +45,79 @@ impl Tensor {
         }
         let n = self.shape()[r - 2];
         let batch: usize = self.shape()[..r - 2].iter().product();
-        let data = self.to_vec::<f64>()?;
-        let mut out = vec![0.0f64; data.len()];
-        // one plan for every row; rows run in parallel when there is enough work
-        if n > 0 && batch > 0 {
-            let plan = FftPlan::new(n, inverse);
-            if batch > 1 && data.len() >= 4096 {
-                use rayon::prelude::*;
-                out.par_chunks_mut(2 * n)
-                    .zip(data.par_chunks(2 * n))
-                    .for_each_init(Vec::new, |scratch, (dst, src)| plan.run(src, dst, scratch));
+        let shape = self.shape().to_vec();
+        // smooth lengths, several rows, contiguous host f32 / f64 input: rows as the lanes of one vectorized transform,
+        // the input read in place and the result written in its dtype into a pooled buffer (the f64 copy of the input,
+        // a fresh f64 output and its conversion were three fresh megabytes for 64 x 1024 values, 3x the transform)
+        // a strided view (the second axis of `fft2d` is a transposed one) is packed first: it took the slow path, 10x
+        let packed = if self.device().is_cpu() && !self.is_contiguous() { Some(self.contiguous()?) } else { None };
+        let src = packed.as_ref().unwrap_or(self);
+        let guard = if src.device().is_cpu() { Some(src.storage().cpu_ref()?) } else { None };
+        let (in32, in64): (Option<&[f32]>, Option<&[f64]>) = match guard.as_deref() {
+            Some(CpuStorage::F32(v)) => (src.layout().contiguous_range_in(v.len()).map(|r| &v[r]), None),
+            Some(CpuStorage::F64(v)) => (None, src.layout().contiguous_range_in(v.len()).map(|r| &v[r])),
+            _ => (None, None),
+        };
+        let lane = if batch > 1 && n > 0 && (in32.is_some() || in64.is_some()) { lane_plan(n) } else { None };
+        let storage = if let Some(lp) = &lane {
+            let total = batch * n * 2;
+            let (sgn, scale) = if inverse { (-1.0, 1.0 / n as f64) } else { (1.0, 1.0) };
+            let lanes = (8192 / n).clamp(1, 8);
+            let parallel = total >= 4096;
+            let group = if parallel {
+                batch.div_ceil(crate::rayon::current_num_threads().max(1) * 2).next_multiple_of(lanes).min(batch)
             } else {
-                let mut scratch = Vec::new();
-                for (dst, src) in out.chunks_mut(2 * n).zip(data.chunks(2 * n)) {
-                    plan.run(src, dst, &mut scratch);
+                batch
+            };
+            macro_rules! lanes_into {
+                ($out:expr, $at:expr, $cast:expr) => {{
+                    let (at, cast) = ($at, $cast);
+                    let args = (n, lanes, &lp.0[..], &lp.1[..], sgn, scale);
+                    if parallel {
+                        use crate::rayon::prelude::*;
+                        $out.par_chunks_mut(2 * n * group)
+                            .enumerate()
+                            .for_each(|(gi, d)| with_lane_ws(|ws| fft_rows_lanes(&at, d, gi * group, args, cast, ws)));
+                    } else {
+                        with_lane_ws(|ws| fft_rows_lanes(&at, &mut $out, 0, args, cast, ws));
+                    }
+                }};
+            }
+            match (in32, in64) {
+                (Some(x), _) => {
+                    let mut out = crate::pool::take_f32(total).unwrap_or_else(|| vec![0.0f32; total]);
+                    lanes_into!(out, |i: usize| f64::from(x[i]), |v: f64| v as f32);
+                    Storage::new_cpu(CpuStorage::F32(out))
+                }
+                (_, Some(x)) => {
+                    let mut out = crate::pool::take::<f64>(total).unwrap_or_else(|| vec![0.0f64; total]);
+                    lanes_into!(out, |i: usize| x[i], |v: f64| v);
+                    Storage::new_cpu(CpuStorage::F64(out))
+                }
+                _ => unreachable!("the lane path needs a host f32 or f64 input"),
+            }
+        } else {
+            let data = self.to_vec::<f64>()?;
+            let mut out = vec![0.0f64; data.len()];
+            // one plan for every row; rows run in parallel when there is enough work
+            if n > 0 && batch > 0 {
+                let plan = FftPlan::cached(n, inverse);
+                if batch > 1 && data.len() >= 4096 {
+                    use crate::rayon::prelude::*;
+                    out.par_chunks_mut(2 * n)
+                        .zip(data.par_chunks(2 * n))
+                        .for_each_init(Vec::new, |scratch, (dst, src)| plan.run(src, dst, scratch));
+                } else {
+                    let mut scratch = Vec::new();
+                    for (dst, src) in out.chunks_mut(2 * n).zip(data.chunks(2 * n)) {
+                        plan.run(src, dst, &mut scratch);
+                    }
                 }
             }
-        }
-
-        let shape = self.shape().to_vec();
-        let cpu =
-            CpuStorage::F64(out).to_dtype(&Layout::contiguous(shape.clone()), self.dtype())?;
-        let storage =
-            Storage::new_cpu(cpu).to_device(&Layout::contiguous(shape.clone()), &self.device())?;
+            let cpu = CpuStorage::F64(out).to_dtype(&Layout::contiguous(shape.clone()), self.dtype())?;
+            Storage::new_cpu(cpu).to_device(&Layout::contiguous(shape.clone()), &self.device())?
+        };
+        drop(guard);
 
         Ok(Tensor::from_op(
             storage,
@@ -115,26 +165,44 @@ impl Tensor {
         let rows: usize = self.shape()[..self.ndim() - 1].iter().product();
         // f32 input stays f32 until its row is transformed (widened inside the parallel loop, not in one serial pass)
         let wide = self.dtype() != DType::F32;
-        let data32: Vec<f32> = if wide { Vec::new() } else { self.to_vec::<f32>()? };
+        // a contiguous host f32 input is read in place (copying it first was a serial pass over fresh pages)
+        let guard = if !wide && self.device().is_cpu() { Some(self.storage().cpu_ref()?) } else { None };
+        let borrowed: Option<&[f32]> = guard.as_ref().and_then(|g| match &**g {
+            CpuStorage::F32(v) => self.layout().contiguous_range_in(v.len()).map(|r| &v[r]),
+            _ => None,
+        });
+        let owned32: Vec<f32> = if wide || borrowed.is_some() { Vec::new() } else { self.to_vec::<f32>()? };
+        let data32: &[f32] = borrowed.unwrap_or(&owned32);
         let data: Vec<f64> = if wide { self.to_vec::<f64>()? } else { Vec::new() };
         let narrow_out = self.dtype() == DType::F32 && self.device().is_cpu();
+        // every row writes its whole output, so a pooled buffer's stale contents are overwritten (fresh zeroed pages were
+        // faulted in by all the workers at once, which the OS serializes: 64 rows ran only ~3x faster than one)
+        let written = n > 0 && rows > 0;
         let mut out = if narrow_out { Vec::new() } else { vec![0.0f64; rows * k * 2] };
-        let mut out32 = if narrow_out { vec![0.0f32; rows * k * 2] } else { Vec::new() };
+        let mut out32 = if !narrow_out {
+            Vec::new()
+        } else if let Some(buf) = crate::pool::take_f32(rows * k * 2).filter(|_| written) {
+            buf
+        } else {
+            vec![0.0f32; rows * k * 2]
+        };
         if n > 0 && rows > 0 {
             // Even lengths: the real row read as n / 2 complex values (x[2j] + i x[2j + 1]) is transformed with a half-length
             // plan and unpacked (X[k] = E[k] + w^k O[k]); half the work and no zero-imaginary copy. Odd lengths and n < 8
             // transform the row as complex data.
             let half = (n % 2 == 0 && n >= 8).then(|| {
                 let h = n / 2;
-                let tw: Vec<(f64, f64)> = (0..=h)
-                    .map(|j| {
-                        let a = -TAU * j as f64 / n as f64;
-                        (a.cos(), a.sin())
-                    })
-                    .collect();
-                (FftPlan::new(h, false), tw)
+                let tw = cached(&RFFT_TW, (n, false), || {
+                    (0..=h)
+                        .map(|j| {
+                            let a = -TAU * j as f64 / n as f64;
+                            (a.cos(), a.sin())
+                        })
+                        .collect::<Vec<(f64, f64)>>()
+                });
+                (FftPlan::cached(h, false), tw)
             });
-            let plan = if half.is_none() { Some(FftPlan::new(n, false)) } else { None };
+            let plan = if half.is_none() { Some(FftPlan::cached(n, false)) } else { None };
             let row = |ri: usize, dst: &mut [f64], buf: &mut (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)| {
                 let (cin, cout, scratch, rowbuf) = buf;
                 let src: &[f64] = if wide {
@@ -175,8 +243,31 @@ impl Tensor {
             };
             let parallel = rows > 1 && rows * n >= 4096;
             // groups of rows per task (a task per row was mostly scheduling for short transforms)
-            let group = if parallel { (16384 / n.max(1)).clamp(1, 64).min(rows.div_ceil(rayon::current_num_threads().max(1) * 2)).max(1) } else { rows };
-            if narrow_out {
+            let group = if parallel { (16384 / n.max(1)).clamp(1, 64).min(rows.div_ceil(crate::rayon::current_num_threads().max(1) * 2)).max(1) } else { rows };
+            // smooth even lengths: eight rows at a time as the lanes of one vectorized transform
+            let lane = if half.is_some() { lane_plan(n / 2) } else { None };
+            if let (Some(lp), Some((_, utw))) = (&lane, &half) {
+                // groups of whole batches (two-row tasks left the lanes mostly empty)
+                let group = if parallel { group.next_multiple_of(4).min(rows) } else { rows };
+                macro_rules! lanes_into {
+                    ($out:expr, $at:expr, $cast:expr) => {{
+                        let (at, cast) = ($at, $cast);
+                        if parallel {
+                            use crate::rayon::prelude::*;
+                            $out.par_chunks_mut(2 * k * group).enumerate().for_each(|(gi, d)| {
+                                with_lane_ws(|ws| rfft_rows_lanes(&at, d, gi * group, n, &lp.0, &lp.1, utw, cast, ws))
+                            });
+                        } else {
+                            with_lane_ws(|ws| rfft_rows_lanes(&at, &mut $out, 0, n, &lp.0, &lp.1, utw, cast, ws));
+                        }
+                    }};
+                }
+                match (narrow_out, wide) {
+                    (true, _) => lanes_into!(out32, |i: usize| f64::from(data32[i]), |v: f64| v as f32),
+                    (false, false) => lanes_into!(out, |i: usize| f64::from(data32[i]), |v: f64| v),
+                    (false, true) => lanes_into!(out, |i: usize| data[i], |v: f64| v),
+                }
+            } else if narrow_out {
                 // f32 result: each row is computed in f64 and narrowed straight into the output (no f64 result array)
                 let work = |gi: usize, dsts: &mut [f32], b: &mut (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>), tmp: &mut Vec<f64>| {
                     tmp.resize(2 * k, 0.0);
@@ -188,7 +279,7 @@ impl Tensor {
                     }
                 };
                 if parallel {
-                    use rayon::prelude::*;
+                    use crate::rayon::prelude::*;
                     out32.par_chunks_mut(2 * k * group).enumerate().for_each_init(
                         || ((Vec::new(), Vec::new(), Vec::new(), Vec::new()), Vec::new()),
                         |(b, tmp), (gi, dsts)| work(gi, dsts, b, tmp),
@@ -198,7 +289,7 @@ impl Tensor {
                     work(0, &mut out32, &mut b, &mut tmp);
                 }
             } else if parallel {
-                use rayon::prelude::*;
+                use crate::rayon::prelude::*;
                 out.par_chunks_mut(2 * k * group).enumerate().for_each_init(
                     || (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
                     |b, (gi, dsts)| {
@@ -241,7 +332,7 @@ impl Tensor {
             let gv = g.to_vec::<f64>()?;
             let mut dx = vec![0.0f64; rows * n];
             if n > 0 && rows > 0 {
-                let plan = FftPlan::new(n, true);
+                let plan = FftPlan::cached(n, true);
                 let row = |src: &[f64], dst: &mut [f64], buf: &mut (Vec<f64>, Vec<f64>, Vec<f64>)| {
                     let (cin, cout, scratch) = buf;
                     cin.clear();
@@ -255,7 +346,7 @@ impl Tensor {
                     }
                 };
                 if rows > 1 && gv.len() >= 4096 {
-                    use rayon::prelude::*;
+                    use crate::rayon::prelude::*;
                     dx.par_chunks_mut(n)
                         .zip(gv.par_chunks(2 * k))
                         .for_each_init(|| (Vec::new(), Vec::new(), Vec::new()), |b, (dst, src)| row(src, dst, b));
@@ -399,6 +490,8 @@ struct FftPlan {
 enum PlanKind {
     Direct,
     Pow2 { tw: Vec<(f64, f64)> },
+    /// Lengths made of 2, 3, 5 and 7: Stockham stages of those radices with a full-circle twiddle table.
+    Mixed { factors: Vec<usize>, tw: Vec<(f64, f64)> },
     Bluestein { m: usize, chirp: Vec<(f64, f64)>, fb: Vec<f64>, tw: Vec<(f64, f64)> },
 }
 
@@ -426,6 +519,379 @@ thread_local! {
     static FFT_WS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// `n` as radix-4, 2, 3, 5 and 7 stages (fours first), or `None` when it has another prime factor.
+fn mixed_factors(mut n: usize) -> Option<Vec<usize>> {
+    let mut f = Vec::new();
+    while n % 4 == 0 {
+        f.push(4);
+        n /= 4;
+    }
+    for p in [2, 3, 5, 7] {
+        while n % p == 0 {
+            f.push(p);
+            n /= p;
+        }
+    }
+    (n == 1).then_some(f)
+}
+
+/// Mixed-radix Stockham transform of `n` interleaved complex values (`factors` from [`mixed_factors`], `tw[t]` =
+/// `exp(-2 pi i t / n)`); `conj` gives the inverse direction. Unscaled. Same stage layout as [`fft_pow2_stockham`].
+fn fft_mixed(buf: &mut [f64], n: usize, factors: &[usize], tw: &[(f64, f64)], conj: bool) {
+    FFT_WS.with(|cell| {
+        let mut ws = cell.borrow_mut();
+        if ws.len() < 4 * n {
+            ws.resize(4 * n, 0.0);
+        }
+        let (x, y) = ws[..4 * n].split_at_mut(2 * n);
+        let (xr, xi) = x.split_at_mut(n);
+        let (yr, yi) = y.split_at_mut(n);
+        for k in 0..n {
+            xr[k] = buf[2 * k];
+            xi[k] = buf[2 * k + 1];
+        }
+        let (mut ar, mut ai, mut br, mut bi) = (xr, xi, yr, yi);
+        let sgn = if conj { -1.0 } else { 1.0 };
+        let (mut len, mut s) = (n, 1usize);
+        for &r in factors {
+            let m = len / r;
+            let tstep = n / len;
+            let st = Stage { m, s, tstep, tw, sgn };
+            match r {
+                4 => st.radix4(ar, ai, br, bi),
+                2 => st.radix::<2>(ar, ai, br, bi),
+                3 => st.radix::<3>(ar, ai, br, bi),
+                5 => st.radix::<5>(ar, ai, br, bi),
+                7 => st.radix::<7>(ar, ai, br, bi),
+                _ => unreachable!("mixed_factors yields 2, 3, 4, 5 and 7 only"),
+            }
+            std::mem::swap(&mut ar, &mut br);
+            std::mem::swap(&mut ai, &mut bi);
+            len = m;
+            s *= r;
+        }
+        for k in 0..n {
+            buf[2 * k] = ar[k];
+            buf[2 * k + 1] = ai[k];
+        }
+    });
+}
+
+/// One mixed-radix stage: `m` butterflies of `s` lanes, the twiddle of butterfly `p` and output `k` is `tw[k p tstep]`.
+struct Stage<'a> {
+    m: usize,
+    s: usize,
+    tstep: usize,
+    tw: &'a [(f64, f64)],
+    sgn: f64,
+}
+
+impl Stage<'_> {
+    fn w(&self, t: usize) -> (f64, f64) {
+        let (c, s) = self.tw[t];
+        (c, s * self.sgn)
+    }
+
+    fn radix4(&self, ar: &[f64], ai: &[f64], br: &mut [f64], bi: &mut [f64]) {
+        let (m, s) = (self.m, self.s);
+        for p in 0..m {
+            let w = [self.w(p * self.tstep), self.w(2 * p * self.tstep), self.w(3 * p * self.tstep)];
+            for q in 0..s {
+                let i = |j: usize| s * (p + j * m) + q;
+                let y = bf4([ar[i(0)], ar[i(1)], ar[i(2)], ar[i(3)]], [ai[i(0)], ai[i(1)], ai[i(2)], ai[i(3)]], self.sgn, w);
+                for (k, (re, im)) in y.into_iter().enumerate() {
+                    br[s * (4 * p + k) + q] = re;
+                    bi[s * (4 * p + k) + q] = im;
+                }
+            }
+        }
+    }
+
+    /// A radix-`R` stage as a small direct DFT per butterfly.
+    fn radix<const R: usize>(&self, ar: &[f64], ai: &[f64], br: &mut [f64], bi: &mut [f64]) {
+        let (m, s) = (self.m, self.s);
+        // W_R^(jk) = tw[(jk mod R) n / R], and n / R = tstep * m
+        let mut wr = [[(0.0, 0.0); R]; R];
+        for (j, row) in wr.iter_mut().enumerate() {
+            for (k, w) in row.iter_mut().enumerate() {
+                *w = self.w((j * k % R) * self.tstep * m);
+            }
+        }
+        for p in 0..m {
+            let mut t = [(1.0, 0.0); R];
+            for (k, tk) in t.iter_mut().enumerate().skip(1) {
+                *tk = self.w(k * p * self.tstep);
+            }
+            for q in 0..s {
+                let mut x = [(0.0, 0.0); R];
+                for (j, xj) in x.iter_mut().enumerate() {
+                    *xj = (ar[s * (p + j * m) + q], ai[s * (p + j * m) + q]);
+                }
+                for k in 0..R {
+                    let (mut yr, mut yi) = x[0];
+                    for j in 1..R {
+                        let (c, sn) = wr[j][k];
+                        yr += x[j].0 * c - x[j].1 * sn;
+                        yi += x[j].0 * sn + x[j].1 * c;
+                    }
+                    let (c, sn) = t[k];
+                    let o = s * (R * p + k) + q;
+                    br[o] = yr * c - yi * sn;
+                    bi[o] = yr * sn + yi * c;
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// Workspace of the batched transforms, kept per thread (a fresh 256 KB one per task meant page faults, which the OS
+    /// serializes across threads: 16 threads ran a 64 x 4096 transform slower than 4).
+    static LANE_WS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_lane_ws<R>(f: impl FnOnce(&mut Vec<f64>) -> R) -> R {
+    LANE_WS.with(|w| f(&mut w.borrow_mut()))
+}
+
+/// Batched-transform data by length: the radices and the full-circle twiddles `exp(-2 pi i t / n)`.
+static LANE_PLANS: Cache<(Vec<usize>, Vec<(f64, f64)>)> = std::sync::LazyLock::new(Default::default);
+
+/// The batched-transform plan of length `n`, or `None` when `n` has a prime factor above 7.
+fn lane_plan(n: usize) -> Option<std::sync::Arc<(Vec<usize>, Vec<(f64, f64)>)>> {
+    let factors = mixed_factors(n)?;
+    Some(cached(&LANE_PLANS, (n, false), || {
+        let tw = (0..n)
+            .map(|k| {
+                let a = -TAU * k as f64 / n as f64;
+                (a.cos(), a.sin())
+            })
+            .collect();
+        (factors, tw)
+    }))
+}
+
+/// Forward transforms of `lanes` rows at once on split real / imaginary arrays, element `k` of row `b` at
+/// `k * lanes + b`: the Stockham stages with their stride starting at `lanes`, so every inner loop runs over at least
+/// `lanes` contiguous values and vectorizes across rows (one row at a time, the early stages were scalar). The result
+/// is left in `re` / `im`; `wr` / `wi` are workspace. Unscaled.
+#[allow(clippy::too_many_arguments)]
+fn fft_lanes(re: &mut [f64], im: &mut [f64], wr: &mut [f64], wi: &mut [f64], n: usize, lanes: usize, factors: &[usize], tw: &[(f64, f64)]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")) {
+            // SAFETY: the CPU supports AVX2 and FMA (checked above)
+            return unsafe { fft_lanes_avx2(re, im, wr, wi, n, lanes, factors, tw) };
+        }
+    }
+    fft_lanes_body(re, im, wr, wi, n, lanes, factors, tw)
+}
+
+/// [`fft_lanes_body`] compiled for AVX2 + FMA (the stages inline into it): four values per instruction instead of two.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fft_lanes_avx2(re: &mut [f64], im: &mut [f64], wr: &mut [f64], wi: &mut [f64], n: usize, lanes: usize, factors: &[usize], tw: &[(f64, f64)]) {
+    fft_lanes_body(re, im, wr, wi, n, lanes, factors, tw)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fft_lanes_body(re: &mut [f64], im: &mut [f64], wr: &mut [f64], wi: &mut [f64], n: usize, lanes: usize, factors: &[usize], tw: &[(f64, f64)]) {
+    let (mut ar, mut ai, mut br, mut bi) = (re, im, wr, wi);
+    let (mut len, mut s, mut swapped) = (n, lanes, false);
+    for &r in factors {
+        let m = len / r;
+        let tstep = n / len;
+        match r {
+            4 => lanes_stage4(ar, ai, br, bi, m, s, tstep, tw),
+            2 => lanes_stage::<2>(ar, ai, br, bi, m, s, tstep, tw),
+            3 => lanes_stage::<3>(ar, ai, br, bi, m, s, tstep, tw),
+            5 => lanes_stage::<5>(ar, ai, br, bi, m, s, tstep, tw),
+            7 => lanes_stage::<7>(ar, ai, br, bi, m, s, tstep, tw),
+            _ => unreachable!("mixed_factors yields 2, 3, 4, 5 and 7 only"),
+        }
+        std::mem::swap(&mut ar, &mut br);
+        std::mem::swap(&mut ai, &mut bi);
+        swapped = !swapped;
+        len = m;
+        s *= r;
+    }
+    if swapped {
+        // the result is in the workspace (`ar`), and `br` is the caller's `re` again
+        br.copy_from_slice(ar);
+        bi.copy_from_slice(ai);
+    }
+}
+
+/// One radix-4 Stockham stage on `lanes`-wide data: `m` butterflies of `s` values each, input `j` of butterfly `p` at
+/// `s (p + j m) + q`, output `k` at `s (4 p + k) + q`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn lanes_stage4(ar: &[f64], ai: &[f64], br: &mut [f64], bi: &mut [f64], m: usize, s: usize, tstep: usize, tw: &[(f64, f64)]) {
+    // every index below is under `4 m s`, which is the length of all four arrays (`len * s` is `n * lanes` at every stage)
+    assert!(ar.len() >= 4 * m * s && ai.len() >= 4 * m * s && br.len() >= 4 * m * s && bi.len() >= 4 * m * s);
+    for p in 0..m {
+        let w = [tw[p * tstep], tw[2 * p * tstep], tw[3 * p * tstep]];
+        let (i0, o0) = (s * p, 4 * s * p);
+        for q in 0..s {
+            // SAFETY: indices are below `4 m s` (asserted above). Checked indexing kept this loop scalar; it is the
+            // inner loop over the rows' lanes that vectorizes
+            unsafe {
+                let at = |a: &[f64], j: usize| *a.get_unchecked(i0 + j * s * m + q);
+                let y = bf4([at(ar, 0), at(ar, 1), at(ar, 2), at(ar, 3)], [at(ai, 0), at(ai, 1), at(ai, 2), at(ai, 3)], 1.0, w);
+                for k in 0..4 {
+                    *br.get_unchecked_mut(o0 + k * s + q) = y[k].0;
+                    *bi.get_unchecked_mut(o0 + k * s + q) = y[k].1;
+                }
+            }
+        }
+    }
+}
+
+/// One radix-`R` stage (a small direct DFT per butterfly), same layout as [`lanes_stage4`].
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn lanes_stage<const R: usize>(ar: &[f64], ai: &[f64], br: &mut [f64], bi: &mut [f64], m: usize, s: usize, tstep: usize, tw: &[(f64, f64)]) {
+    // W_R^(jk) = tw[(jk mod R) n / R], and n / R = tstep * m
+    let w: [[(f64, f64); R]; R] = std::array::from_fn(|j| std::array::from_fn(|k| tw[(j * k % R) * tstep * m]));
+    assert!(ar.len() >= R * m * s && ai.len() >= R * m * s && br.len() >= R * m * s && bi.len() >= R * m * s);
+    for p in 0..m {
+        let t: [(f64, f64); R] = std::array::from_fn(|k| tw[k * p * tstep]);
+        let (i0, o0) = (s * p, R * s * p);
+        for q in 0..s {
+            // SAFETY: indices are below `R m s` (asserted above)
+            unsafe {
+                let at = |a: &[f64], j: usize| *a.get_unchecked(i0 + j * s * m + q);
+                for k in 0..R {
+                    let (mut sr, mut si) = (at(ar, 0), at(ai, 0));
+                    for j in 1..R {
+                        let (c, sn) = w[j][k];
+                        let (a, b) = (at(ar, j), at(ai, j));
+                        sr += a * c - b * sn;
+                        si += a * sn + b * c;
+                    }
+                    let (c, sn) = t[k];
+                    *br.get_unchecked_mut(o0 + k * s + q) = sr * c - si * sn;
+                    *bi.get_unchecked_mut(o0 + k * s + q) = sr * sn + si * c;
+                }
+            }
+        }
+    }
+}
+
+/// Complex transforms of the rows `first_row..` (row `r` value `i` of its `2 n` interleaved values is `at(r * 2 n + i)`)
+/// into `dst`, `lanes` rows at a time through [`fft_lanes`]; `sgn = -1` conjugates on the way in and out (the inverse,
+/// with `scale = 1 / n`). `ws` is reusable workspace.
+fn fft_rows_lanes<D: Copy>(
+    at: &impl Fn(usize) -> f64,
+    dst: &mut [D],
+    first_row: usize,
+    (n, lanes, factors, tw, sgn, scale): (usize, usize, &[usize], &[(f64, f64)], f64, f64),
+    cast: impl Fn(f64) -> D,
+    ws: &mut Vec<f64>,
+) {
+    if ws.len() < 4 * n * lanes {
+        ws.resize(4 * n * lanes, 0.0);
+    }
+    let rows = dst.len() / (2 * n);
+    for b0 in (0..rows).step_by(lanes) {
+        let nb = lanes.min(rows - b0);
+        let (re, rest) = ws[..4 * n * nb].split_at_mut(n * nb);
+        let (im, rest) = rest.split_at_mut(n * nb);
+        let (wr, wi) = rest.split_at_mut(n * nb);
+        for b in 0..nb {
+            let base = (first_row + b0 + b) * 2 * n;
+            for j in 0..n {
+                re[j * nb + b] = at(base + 2 * j);
+                im[j * nb + b] = sgn * at(base + 2 * j + 1);
+            }
+        }
+        fft_lanes(re, im, wr, wi, n, nb, factors, tw);
+        for b in 0..nb {
+            let d = &mut dst[(b0 + b) * 2 * n..][..2 * n];
+            for j in 0..n {
+                d[2 * j] = cast(re[j * nb + b] * scale);
+                d[2 * j + 1] = cast(sgn * im[j * nb + b] * scale);
+            }
+        }
+    }
+}
+
+/// One-sided transforms of the real rows `first_row..` (row `r` element `i` is `at(r * n + i)`, `n` even) into `dst`
+/// (`n + 2` values a row), eight rows at a time through [`fft_lanes`] on the half-length complex view, then unpacked
+/// (`X[k] = E[k] + w^k O[k]` with `utw[k] = exp(-2 pi i k / n)`). `ws` is reusable workspace.
+#[allow(clippy::too_many_arguments)]
+fn rfft_rows_lanes<D: Copy>(
+    at: &impl Fn(usize) -> f64,
+    dst: &mut [D],
+    first_row: usize,
+    n: usize,
+    factors: &[usize],
+    tw: &[(f64, f64)],
+    utw: &[(f64, f64)],
+    cast: impl Fn(f64) -> D,
+    ws: &mut Vec<f64>,
+) {
+    let h = n / 2;
+    // up to eight rows, with the four workspace arrays within ~256 KB (eight 2048-point rows spilled out of L2)
+    let lanes = (8192 / h.max(1)).clamp(1, 8);
+    let rows = dst.len() / (n + 2);
+    if ws.len() < 4 * h * lanes {
+        ws.resize(4 * h * lanes, 0.0);
+    }
+    for r0 in (0..rows).step_by(lanes) {
+        let nb = lanes.min(rows - r0);
+        let (re, rest) = ws[..4 * h * nb].split_at_mut(h * nb);
+        let (im, rest) = rest.split_at_mut(h * nb);
+        let (wr, wi) = rest.split_at_mut(h * nb);
+        for b in 0..nb {
+            let base = (first_row + r0 + b) * n;
+            for j in 0..h {
+                re[j * nb + b] = at(base + 2 * j);
+                im[j * nb + b] = at(base + 2 * j + 1);
+            }
+        }
+        fft_lanes(re, im, wr, wi, h, nb, factors, tw);
+        for b in 0..nb {
+            let d = &mut dst[(r0 + b) * (n + 2)..][..n + 2];
+            let (z0r, z0i) = (re[b], im[b]);
+            d[0] = cast(z0r + z0i);
+            d[1] = cast(0.0);
+            d[2 * h] = cast(z0r - z0i);
+            d[2 * h + 1] = cast(0.0);
+            for j in 1..h {
+                let (a, bb) = (re[j * nb + b], im[j * nb + b]);
+                let (c, dd) = (re[(h - j) * nb + b], im[(h - j) * nb + b]);
+                let (er, ei) = (0.5 * (a + c), 0.5 * (bb - dd));
+                let (or_, oi) = (0.5 * (bb + dd), -0.5 * (a - c));
+                let (wr_, wi_) = utw[j];
+                d[2 * j] = cast(er + wr_ * or_ - wi_ * oi);
+                d[2 * j + 1] = cast(ei + wr_ * oi + wi_ * or_);
+            }
+        }
+    }
+}
+
+/// One radix-4 butterfly: inputs `x0..x3` (real parts `r`, imaginary parts `i`), outputs `y0` and `y1..y3` times the
+/// twiddles `w1..w3`; `sgn` is -1 for the inverse direction.
+#[inline(always)]
+fn bf4(r: [f64; 4], i: [f64; 4], sgn: f64, w: [(f64, f64); 3]) -> [(f64, f64); 4] {
+    let (apcr, apci) = (r[0] + r[2], i[0] + i[2]);
+    let (amcr, amci) = (r[0] - r[2], i[0] - i[2]);
+    let (bpdr, bpdi) = (r[1] + r[3], i[1] + i[3]);
+    // sgn * i * (b - d)
+    let (jr, ji) = (-sgn * (i[1] - i[3]), sgn * (r[1] - r[3]));
+    let rot = |(ur, ui): (f64, f64), (wr, wi): (f64, f64)| (ur * wr - ui * wi, ur * wi + ui * wr);
+    [
+        (apcr + bpdr, apci + bpdi),
+        rot((amcr - jr, amci - ji), w[0]),
+        rot((apcr - bpdr, apci - bpdi), w[1]),
+        rot((amcr + jr, amci + ji), w[2]),
+    ]
+}
+
 /// Stockham autosort radix-2 transform on split real / imaginary arrays: no bit reversal, and every stage's inner loop runs over
 /// contiguous elements with one twiddle, so it vectorizes (the in-place butterfly read the twiddle table with a stride and
 /// swapped interleaved pairs). Same result as [`fft_pow2_small`] up to rounding. Unscaled.
@@ -445,6 +911,58 @@ fn fft_pow2_stockham(buf: &mut [f64], n: usize, tw: &[(f64, f64)], conj: bool) {
         let (mut ar, mut ai, mut br, mut bi) = (xr, xi, yr, yi);
         let sgn = if conj { -1.0 } else { 1.0 };
         let (mut len, mut s) = (n, 1usize);
+        // radix-4 stages: half the passes over the data of radix-2 ones (a 4096-point transform ran at 1.8 GFLOP/s, bound by
+        // its 12 passes); an odd power of two finishes with one radix-2 stage below
+        while len >= 4 {
+            let m = len / 4;
+            let tstep = n / len;
+            for p in 0..m {
+                let (w1r, w1i) = (tw[p * tstep].0, tw[p * tstep].1 * sgn);
+                let (w2r, w2i) = (tw[2 * p * tstep].0, tw[2 * p * tstep].1 * sgn);
+                let (w3r, w3i) = (w1r * w2r - w1i * w2i, w1r * w2i + w1i * w2r);
+                let (i0, o0) = (s * p, 4 * s * p);
+                let (i1, i2, i3) = (i0 + s * m, i0 + 2 * s * m, i0 + 3 * s * m);
+                if s < 16 {
+                    // early stages: short inner loops, so plain indexing (sixteen slice splits per `p` cost more than the
+                    // butterflies: the first stage of a 512-point transform was most of its time)
+                    for q in 0..s {
+                        let y = bf4(
+                            [ar[i0 + q], ar[i1 + q], ar[i2 + q], ar[i3 + q]],
+                            [ai[i0 + q], ai[i1 + q], ai[i2 + q], ai[i3 + q]],
+                            sgn,
+                            [(w1r, w1i), (w2r, w2i), (w3r, w3i)],
+                        );
+                        for (j, (r, i)) in y.into_iter().enumerate() {
+                            br[o0 + j * s + q] = r;
+                            bi[o0 + j * s + q] = i;
+                        }
+                    }
+                    continue;
+                }
+                let (x0r, x1r, x2r, x3r) = (&ar[i0..i0 + s], &ar[i1..i1 + s], &ar[i2..i2 + s], &ar[i3..i3 + s]);
+                let (x0i, x1i, x2i, x3i) = (&ai[i0..i0 + s], &ai[i1..i1 + s], &ai[i2..i2 + s], &ai[i3..i3 + s]);
+                let (y0r, rest) = br[o0..o0 + 4 * s].split_at_mut(s);
+                let (y1r, rest) = rest.split_at_mut(s);
+                let (y2r, y3r) = rest.split_at_mut(s);
+                let (y0i, rest) = bi[o0..o0 + 4 * s].split_at_mut(s);
+                let (y1i, rest) = rest.split_at_mut(s);
+                let (y2i, y3i) = rest.split_at_mut(s);
+                for q in 0..s {
+                    let [(a, b), (c, d), (e, f), (g, h)] = bf4(
+                        [x0r[q], x1r[q], x2r[q], x3r[q]],
+                        [x0i[q], x1i[q], x2i[q], x3i[q]],
+                        sgn,
+                        [(w1r, w1i), (w2r, w2i), (w3r, w3i)],
+                    );
+                    (y0r[q], y0i[q], y1r[q], y1i[q]) = (a, b, c, d);
+                    (y2r[q], y2i[q], y3r[q], y3i[q]) = (e, f, g, h);
+                }
+            }
+            std::mem::swap(&mut ar, &mut br);
+            std::mem::swap(&mut ai, &mut bi);
+            len = m;
+            s *= 4;
+        }
         while len > 1 {
             let m = len / 2;
             let tstep = n / len;
@@ -536,12 +1054,47 @@ fn fft_pow2_small(buf: &mut [f64], n: usize, tw: &[(f64, f64)], conj: bool) {
     }
 }
 
+type Cache<T> = std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, bool), std::sync::Arc<T>>>>;
+/// Plans by (length, inverse), shared across calls: building one cost `n / 2` sines and cosines, and a Bluestein plan a
+/// whole extra transform, on every call (most of a single 4096-point `rfft`).
+static PLANS: Cache<FftPlan> = std::sync::LazyLock::new(Default::default);
+/// The one-sided real transform's unpacking twiddles, by length.
+static RFFT_TW: Cache<Vec<(f64, f64)>> = std::sync::LazyLock::new(Default::default);
+
+/// The cached value for `key`, made by `make` on first use (a full cache starts over: lengths are few in practice).
+fn cached<T>(cache: &Cache<T>, key: (usize, bool), make: impl FnOnce() -> T) -> std::sync::Arc<T> {
+    if let Some(v) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return v.clone();
+    }
+    // built outside the lock (a long Bluestein plan must not stall other lengths); a racing builder's copy is dropped
+    let v = std::sync::Arc::new(make());
+    let mut map = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if map.len() >= 64 {
+        map.clear();
+    }
+    map.entry(key).or_insert(v).clone()
+}
+
 impl FftPlan {
+    fn cached(n: usize, inverse: bool) -> std::sync::Arc<Self> {
+        cached(&PLANS, (n, inverse), || Self::new(n, inverse))
+    }
+
     fn new(n: usize, inverse: bool) -> Self {
         let kind = if n.is_power_of_two() {
             PlanKind::Pow2 { tw: pow2_twiddles(n) }
         } else if n <= 16 {
             PlanKind::Direct
+        } else if let Some(factors) = mixed_factors(n) {
+            // a direct transform of smooth lengths (STFT frames of 400 or 480 points went through Bluestein's two
+            // power-of-two transforms of 1024 points and three chirp passes)
+            let tw = (0..n)
+                .map(|k| {
+                    let a = -TAU * k as f64 / n as f64;
+                    (a.cos(), a.sin())
+                })
+                .collect();
+            PlanKind::Mixed { factors, tw }
         } else {
             let m = (2 * n - 1).next_power_of_two();
             let sign = if inverse { 1.0 } else { -1.0 };
@@ -583,6 +1136,10 @@ impl FftPlan {
             PlanKind::Pow2 { tw } => {
                 dst.copy_from_slice(src);
                 fft_pow2(dst, n, tw, self.inverse);
+            }
+            PlanKind::Mixed { factors, tw } => {
+                dst.copy_from_slice(src);
+                fft_mixed(dst, n, factors, tw, self.inverse);
             }
             PlanKind::Bluestein { m, chirp, fb, tw } => {
                 let m = *m;
@@ -707,13 +1264,59 @@ mod plan_tests {
     use super::*;
 
     #[test]
+    fn row_batched_complex_transforms_match_the_direct_sum() {
+        for n in [1usize, 2, 6, 16, 20, 49, 200, 1024] {
+            for rows in [2usize, 9] {
+                let x: Vec<f64> = (0..rows * 2 * n).map(|i| ((i * 7919 % 1013) as f64 / 506.5) - 1.0).collect();
+                let t = Tensor::from_slice(&x, &[rows, n, 2]).unwrap();
+                for inverse in [false, true] {
+                    let got = if inverse { t.ifft() } else { t.fft() }.unwrap().to_vec::<f64>().unwrap();
+                    for r in 0..rows {
+                        let mut want = vec![0.0; 2 * n];
+                        dft_direct(&x[r * 2 * n..(r + 1) * 2 * n], &mut want, n, inverse);
+                        let scale = want.iter().fold(1.0f64, |a, v| a.max(v.abs()));
+                        let err = want.iter().zip(&got[r * 2 * n..]).fold(0.0f64, |a, (w, g)| a.max((w - g).abs()));
+                        assert!(err <= 1e-11 * scale, "n={n} rows={rows} inverse={inverse} err={err}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_batched_real_transforms_match_the_direct_sum() {
+        let mut state = 11u64;
+        let mut rnd = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        for n in [8usize, 10, 12, 16, 18, 20, 28, 30, 64, 200, 400, 1000, 2048, 4096] {
+            let lp = lane_plan(n / 2).expect("smooth length");
+            let utw: Vec<(f64, f64)> = (0..=n / 2).map(|j| (-TAU * j as f64 / n as f64).sin_cos()).map(|(s, c)| (c, s)).collect();
+            for rows in [1usize, 3, 8, 11] {
+                let x: Vec<f64> = (0..rows * n).map(|_| rnd()).collect();
+                let mut got = vec![0.0; rows * (n + 2)];
+                rfft_rows_lanes(&|i: usize| x[i], &mut got, 0, n, &lp.0, &lp.1, &utw, |v: f64| v, &mut Vec::new());
+                for r in 0..rows {
+                    let src: Vec<f64> = x[r * n..(r + 1) * n].iter().flat_map(|&v| [v, 0.0]).collect();
+                    let mut want = vec![0.0; 2 * n];
+                    dft_direct(&src, &mut want, n, false);
+                    let scale = want.iter().fold(1.0f64, |a, v| a.max(v.abs()));
+                    let err = want[..n + 2].iter().zip(&got[r * (n + 2)..(r + 1) * (n + 2)]).fold(0.0f64, |a, (w, g)| a.max((w - g).abs()));
+                    assert!(err <= 1e-11 * scale, "n={n} rows={rows} row={r} err={err}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn planned_transforms_match_the_direct_sum_for_every_length() {
         let mut state = 7u64;
         let mut rnd = || {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
         };
-        for n in (1..=70).chain([100, 127, 128, 400, 1000, 1023]) {
+        for n in (1..=70).chain([100, 127, 128, 200, 210, 343, 400, 480, 1000, 1001, 1023, 1029, 1200]) {
             let src: Vec<f64> = (0..2 * n).map(|_| rnd()).collect();
             for inverse in [false, true] {
                 let (mut want, mut got) = (vec![0.0; 2 * n], vec![0.0; 2 * n]);
@@ -1122,6 +1725,54 @@ mod tests {
 mod fft_bench {
     // `cargo test --release fft_bench -- --ignored --nocapture`: microseconds per power-of-two transform
     use super::*;
+    #[test]
+    #[ignore]
+    fn bench_batched_complex() {
+        for &(rows, n) in &[(64usize, 1024usize), (64, 1023), (8, 1024)] {
+            let x: Vec<f64> = (0..rows * n * 2).map(|i| (i as f64 * 0.37).sin()).collect();
+            let t = Tensor::from_slice(&x, &[rows, n, 2]).unwrap();
+            t.fft().unwrap();
+            let st = std::time::Instant::now();
+            for _ in 0..50 {
+                t.fft().unwrap();
+            }
+            let us = st.elapsed().as_secs_f64() * 1e6 / 50.0;
+            let st = std::time::Instant::now();
+            for _ in 0..50 {
+                t.to_vec::<f64>().unwrap();
+            }
+            println!("fft {rows}x{n}: {us:.0} us (to_vec {:.0} us)", st.elapsed().as_secs_f64() * 1e6 / 50.0);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_lanes_vs_rows() {
+        for &(n, lanes) in &[(1024usize, 8usize), (1024, 4), (400, 8), (4096, 4)] {
+            let lp = lane_plan(n).unwrap();
+            let src: Vec<f64> = (0..2 * n * lanes).map(|i| (i as f64 * 0.37).sin()).collect();
+            let mut re: Vec<f64> = (0..n * lanes).map(|i| src[2 * i]).collect();
+            let mut im: Vec<f64> = (0..n * lanes).map(|i| src[2 * i + 1]).collect();
+            let (mut wr, mut wi) = (vec![0.0; n * lanes], vec![0.0; n * lanes]);
+            let reps = 2000;
+            let st = std::time::Instant::now();
+            for _ in 0..reps {
+                fft_lanes(&mut re, &mut im, &mut wr, &mut wi, n, lanes, &lp.0, &lp.1);
+            }
+            let lane_us = st.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            let plan = FftPlan::new(n, false);
+            let (mut dst, mut sc) = (vec![0.0; 2 * n], Vec::new());
+            let st = std::time::Instant::now();
+            for _ in 0..reps {
+                for r in 0..lanes {
+                    plan.run(&src[r * 2 * n..(r + 1) * 2 * n], &mut dst, &mut sc);
+                }
+            }
+            let row_us = st.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            println!("n={n} lanes={lanes}: lanes {lane_us:.1} us, per-row {row_us:.1} us for {lanes} rows");
+        }
+    }
+
     #[test]
     #[ignore]
     fn bench_pow2_row() {

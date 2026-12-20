@@ -7,14 +7,9 @@
 //     shared-memory reads of B and the global writes of C are coalesced.
 #include "common.cuh"
 
-// i32 results outside the i32 range become INT_MIN, like the CPU backend (it accumulates in f64 and casts); everything else
-// is the plain conversion
+// integer products accumulate in i64 and the store truncates, so an i32 overflow wraps like the CPU backend's integer GEMM
 __device__ __forceinline__ T gemm_store(C v) {
-#if DTYPE == DT_I32
-    return (v < (C)(-2147483647 - 1) || v > (C)2147483647) ? (T)(-2147483647 - 1) : (T)v;
-#else
     return st(v);
-#endif
 }
 
 template <int BM, int BN, int BK, int TM, int TN>

@@ -5,7 +5,8 @@
 
 use crate::dtype::DType;
 use crate::error::{Error, Result};
-use crate::layout::{broadcast_shapes, normalize_axis};
+use crate::backend::{CpuStorage, Storage};
+use crate::layout::{Layout, broadcast_shapes, normalize_axis};
 use crate::tensor::Tensor;
 
 fn int_binary(
@@ -81,6 +82,24 @@ impl Tensor {
     // Elementwise math
     // ------------------------------------------------------------------------------------------------------
 
+    /// [`Self::logaddexp`] of host f32 operands of one shape in one pass, without a graph (`None` otherwise): equal inputs
+    /// (`inf == inf` too) give `x + ln 2`, else `max + log1p(exp(-|a - b|))`, exact for `(inf, -inf)`.
+    pub fn logaddexp_fused(&self, other: &Tensor) -> Result<Option<Tensor>> {
+        // small tensors only: one scalar pass beats seven dispatches there, while the composed form's vectorized
+        // exp / log1p win from a few thousand elements (1M: 1.1 ms against 8.8 ms)
+        if self.numel() >= 2048 || (crate::tensor::is_grad_enabled() && (self.requires_grad() || other.requires_grad())) {
+            return Ok(None);
+        }
+        crate::ops::fused_rows_f32(&[self, other], |_, r, o| {
+            for ((o, &a), &b) in o.iter_mut().zip(r[0]).zip(r[1]) {
+                *o = if a == b { (a + b) * 0.5 + std::f32::consts::LN_2 } else { a.max(b) + (-(a - b).abs()).exp().ln_1p() };
+                if a.is_nan() || b.is_nan() {
+                    *o = f32::NAN;
+                }
+            }
+        })
+    }
+
     /// `ln(exp(self) + exp(other))` without overflow.
     pub fn logaddexp(&self, other: &Tensor) -> Result<Tensor> {
         let shape = broadcast_shapes("logaddexp", self.shape(), other.shape())?;
@@ -136,6 +155,21 @@ impl Tensor {
 
     /// Whether the sign bit is set, so `-0.0` counts.
     pub fn signbit(&self) -> Result<Tensor> {
+        // host f32: the sign bits straight from the data in parallel (an f64 copy and a serial map were 8x the reference)
+        if self.dtype() == DType::F32 && self.device().is_cpu() {
+            let n = self.numel();
+            let mut out = vec![false; n];
+            let ran = crate::ops::with_f32_any(self, |src| {
+                crate::hot::for_chunks_mut(&mut out, 1 << 15, |ci, o| {
+                    for (d, v) in o.iter_mut().zip(&src[ci << 15..]) {
+                        *d = v.is_sign_negative();
+                    }
+                });
+            })?;
+            if ran.is_some() {
+                return Ok(Tensor::from_storage(Storage::new_cpu(CpuStorage::Bool(out)), Layout::contiguous(self.shape().to_vec())));
+            }
+        }
         let v: Vec<bool> = self.to_vec::<f64>()?.iter().map(|x| x.is_sign_negative()).collect();
         Tensor::from_slice_on(&v, self.shape(), &self.device())
     }
@@ -359,8 +393,19 @@ impl Tensor {
         ax.dedup();
         // forward on detached data, keeping the reduced axes so the result broadcasts against the input
         let mut kept = self.detach();
-        for &a in ax.iter().rev() {
-            kept = if max { kept.max_axis(a as isize, true)? } else { kept.min_axis(a as isize, true)? };
+        if ax.len() > 1 && matches!(self.dtype(), crate::dtype::DType::F32 | crate::dtype::DType::F64) && self.device().is_cpu() && self.shape().iter().all(|&d| d > 0) {
+            // one multi-axis reduction (a reduction per axis, each over a full intermediate, was 6x the reference's time)
+            let op = if max { crate::backend::ReduceOp::Max } else { crate::backend::ReduceOp::Min };
+            let s = self.storage().reduce_op(self.layout(), &ax, op)?;
+            let mut kshape = self.shape().to_vec();
+            for &a in &ax {
+                kshape[a] = 1;
+            }
+            kept = Tensor::from_storage(s, crate::layout::Layout::contiguous(kshape));
+        } else {
+            for &a in ax.iter().rev() {
+                kept = if max { kept.max_axis(a as isize, true)? } else { kept.min_axis(a as isize, true)? };
+            }
         }
         let kept_shape = kept.shape().to_vec();
         let out_shape: Vec<usize> = if keepdim { kept_shape.clone() } else { (0..nd).filter(|d| !ax.contains(d)).map(|d| self.shape()[d]).collect() };
@@ -368,6 +413,9 @@ impl Tensor {
         let (inp, full_shape) = (self.clone(), self.shape().to_vec());
         Ok(Tensor::from_op(out.storage().clone(), out.layout().clone(), "amax_amin", vec![self.clone()], move |g| {
             // amax / amin: the gradient is shared evenly among all tied extremal elements
+            if let Some(grad) = extreme_grad_f32(&inp, &kept, &ax, g)? {
+                return Ok(vec![Some(grad)]);
+            }
             let mask = inp.detach().eq_tensor(&kept.broadcast_to(&full_shape)?)?.to_dtype(g.dtype())?;
             let mut count = mask.clone();
             for &a in ax.iter().rev() {
@@ -509,17 +557,16 @@ impl Tensor {
         self.broadcast_to(&s_t)?.gather(axis, &indices.broadcast_to(&i_t)?)
     }
 
-    /// Advanced-indexing write: `out[indices[0], indices[1], ...] = values` (or `+=` with `accumulate`), the
-    /// functional form of `index_put`. `indices` index the leading dimensions; `values` broadcasts to
-    /// `[broadcast(indices)..., remaining dims...]`.
-    pub fn index_put(&self, indices: &[Tensor], values: &Tensor, accumulate: bool) -> Result<Tensor> {
+    /// The broadcast shape of `indices` (one integer tensor per leading dimension, negative ones wrapping) and, for each of its
+    /// positions, the row of `self` flattened to `[leading..., rest]` it names.
+    fn leading_rows(&self, op: &'static str, indices: &[Tensor]) -> Result<(Vec<usize>, Vec<i64>)> {
         let k = indices.len();
         if k == 0 || k > self.ndim() {
-            return Err(Error::Msg(format!("index_put: {k} index tensors for a {}-d tensor", self.ndim())));
+            return Err(Error::Msg(format!("{op}: {k} index tensors for a {}-d tensor", self.ndim())));
         }
         let mut idx_shape = indices[0].shape().to_vec();
         for t in &indices[1..] {
-            idx_shape = broadcast_shapes("index_put", &idx_shape, t.shape())?;
+            idx_shape = broadcast_shapes(op, &idx_shape, t.shape())?;
         }
         let lead: Vec<usize> = self.shape()[..k].to_vec();
         let lead_strides = strides_of(&lead);
@@ -530,17 +577,36 @@ impl Tensor {
             for (slot, &i) in lin.iter_mut().zip(&v) {
                 let i = if i < 0 { i + lead[d] as i64 } else { i };
                 if i < 0 || i >= lead[d] as i64 {
-                    return Err(Error::Msg(format!(
-                        "index_put: index {i} is out of range for dimension {d} of size {}",
-                        lead[d]
-                    )));
+                    return Err(Error::Msg(format!("{op}: index {i} is out of range for dimension {d} of size {}", lead[d])));
                 }
                 *slot += i * lead_strides[d] as i64;
             }
         }
+        Ok((idx_shape, lin))
+    }
+
+    /// Advanced-indexing read: `self[indices[0], indices[1], ...]` with one integer tensor per leading dimension, shaped
+    /// `[broadcast(indices)..., remaining dims...]` (differentiable: one row gather of the leading dimensions flattened).
+    pub fn index_leading(&self, indices: &[Tensor]) -> Result<Tensor> {
+        let (mut shape, lin) = self.leading_rows("index", indices)?;
+        let k = indices.len();
+        let p: usize = self.shape()[..k].iter().product();
+        let c: usize = self.shape()[k..].iter().product();
+        shape.extend_from_slice(&self.shape()[k..]);
+        let rows = Tensor::from_slice_on(&lin, &[lin.len()], &self.device())?;
+        self.reshape(&[p, c])?.index_select(0, &rows)?.reshape(&shape)
+    }
+
+    /// Advanced-indexing write: `out[indices[0], indices[1], ...] = values` (or `+=` with `accumulate`), the
+    /// functional form of `index_put`. `indices` index the leading dimensions; `values` broadcasts to
+    /// `[broadcast(indices)..., remaining dims...]`.
+    pub fn index_put(&self, indices: &[Tensor], values: &Tensor, accumulate: bool) -> Result<Tensor> {
+        let (idx_shape, lin) = self.leading_rows("index_put", indices)?;
+        let k = indices.len();
+        let n = lin.len();
         let rest: Vec<usize> = self.shape()[k..].to_vec();
         let c: usize = rest.iter().product();
-        let p: usize = lead.iter().product();
+        let p: usize = self.shape()[..k].iter().product();
         let mut vshape = idx_shape.clone();
         vshape.extend(&rest);
         let vals = values.to_dtype(self.dtype())?.broadcast_to(&vshape)?.reshape(&[n, c])?;
@@ -551,7 +617,47 @@ impl Tensor {
     /// Copies the slices of `source` into positions `index` along `axis`.
     pub fn index_copy(&self, axis: isize, index: &Tensor, source: &Tensor) -> Result<Tensor> {
         let ax = normalize_axis("index_copy", axis, self.ndim())?;
-        let rows = index.to_vec::<i64>()?;
+        // a contiguous host int64 index is read where it is: a fresh megabyte copy of it was a third of `x[idx] = v`
+        let guard = match index.dtype() {
+            crate::dtype::DType::I64 if index.device().is_cpu() && index.layout().is_contiguous() => Some(index.storage().cpu_ref()?),
+            _ => None,
+        };
+        let borrowed = match guard.as_deref() {
+            Some(CpuStorage::I64(v)) => index.layout().contiguous_range_in(v.len()).map(|r| &v[r]),
+            _ => None,
+        };
+        let owned;
+        let rows: &[i64] = match borrowed {
+            Some(r) => r,
+            None => {
+                owned = index.to_vec::<i64>()?;
+                &owned
+            }
+        };
+        let mut want = self.shape().to_vec();
+        want[ax] = rows.len();
+        // host tensors: whole slices copied in one walk (building the result through index_fill + index_add, or through a
+        // scatter with an index of the source's size, was 17x the reference)
+        if self.device().is_cpu() && source.device().is_cpu() && source.dtype() == self.dtype() && source.shape() == want.as_slice() {
+            let vals = self.storage().cpu_ref()?.index_copy_vals(self.layout(), &*source.storage().cpu_ref()?, source.layout(), ax, rows)?;
+            let storage = Storage::new_cpu(vals);
+            let (ra, rb) = (self.requires_grad(), source.requires_grad());
+            // the backward's own copy of the index, made only when a backward is recorded
+            let kept: &[i64] = if (ra || rb) && crate::tensor::is_grad_enabled() { rows } else { &[] };
+            let index = Tensor::from_slice_on(kept, &[kept.len()], &self.device())?;
+            return Ok(Tensor::from_op(
+                storage,
+                Layout::contiguous(self.shape().to_vec()),
+                "index_copy",
+                vec![self.clone(), source.clone()],
+                move |g| {
+                    // the overwritten slices pass nothing to `self`; `source` reads its slices back
+                    let ga = if ra { Some(g.index_fill(ax as isize, &index, 0.0)?) } else { None };
+                    let gb = if rb { Some(g.index_select(ax as isize, &index)?) } else { None };
+                    Ok(vec![ga, gb])
+                },
+            ));
+        }
         let rows: Vec<i64> = rows
             .iter()
             .map(|&i| if i < 0 { i + self.shape()[ax] as i64 } else { i })
@@ -818,16 +924,23 @@ impl Tensor {
             } else {
                 self.ne_tensor(&Tensor::zeros(&[], self.dtype(), &self.device())?)?
             };
+            if let Some((out, count)) = Tensor::nonzero_coords_host(&mask)? {
+                return Tensor::i64_vec_on(out, &self.device())?.reshape(&[count, self.ndim()]);
+            }
             let pos = mask.mask_true_positions_pub(&mask)?;
             let shape = self.shape().to_vec();
             let nd = shape.len().max(1);
             let strides = strides_of(&shape);
             let mut out = crate::pool::take::<i64>(pos.len() * nd).unwrap_or_else(|| vec![0i64; pos.len() * nd]);
             if !shape.is_empty() {
-                use rayon::prelude::*;
-                out.par_chunks_mut(nd).zip(pos.par_iter()).for_each(|(row, &p)| {
-                    for d in 0..shape.len() {
-                        row[d] = ((p as usize / strides[d]) % shape[d]) as i64;
+                // blocks of 4096 coordinates on the warm workers (one rayon task per coordinate row was mostly scheduling)
+                const ROWS: usize = 4096;
+                let nd_ = shape.len();
+                crate::hot::for_chunks_mut(&mut out[..pos.len() * nd_], ROWS * nd_, |k, blk| {
+                    for (row, &p) in blk.chunks_mut(nd_).zip(&pos[k * ROWS..]) {
+                        for d in 0..nd_ {
+                            row[d] = ((p as usize / strides[d]) % shape[d]) as i64;
+                        }
                     }
                 });
             }
@@ -862,6 +975,44 @@ impl Tensor {
             }
         }
         Tensor::from_slice_on(&out, &[count, shape.len()], &self.device())
+    }
+
+    /// The coordinates of [`nonzero`](Self::nonzero) as one contiguous int64 vector per dimension (`torch.where(cond)`): on the
+    /// host they are deinterleaved in one parallel pass each, where two strided `select` copies cost 3x the scan itself.
+    pub fn nonzero_split(&self) -> Result<Vec<Tensor>> {
+        let coords = self.nonzero()?;
+        let (count, nd) = (coords.shape()[0], coords.shape()[1]);
+        if coords.device().is_cpu() && count > 0 {
+            let g = coords.storage().cpu_ref()?;
+            if let CpuStorage::I64(v) = &*g
+                && let Some(r) = coords.layout().contiguous_range_in(v.len())
+            {
+                let v = &v[r];
+                let mut bufs: Vec<Vec<i64>> = (0..nd)
+                    .map(|_| {
+                        let mut o = crate::pool::take::<i64>(count).unwrap_or_else(|| vec![0i64; count]);
+                        o.truncate(count);
+                        o
+                    })
+                    .collect();
+                // one pass over the interleaved coordinates, every dimension written by the block that reads its rows
+                const BLOCK: usize = 8192;
+                let ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+                crate::hot::for_each(count.div_ceil(BLOCK), |t| {
+                    let (lo, hi) = (t * BLOCK, ((t + 1) * BLOCK).min(count));
+                    for (d, &p) in ptrs.iter().enumerate() {
+                        // SAFETY: block t alone writes rows lo..hi of each buffer, which hold `count` elements.
+                        let dst = unsafe { std::slice::from_raw_parts_mut((p as *mut i64).add(lo), hi - lo) };
+                        for (x, row) in dst.iter_mut().zip(v[lo * nd..hi * nd].chunks_exact(nd)) {
+                            *x = row[d];
+                        }
+                    }
+                });
+                let outs = bufs.into_iter().map(|b| Tensor::i64_vec_on(b, &coords.device())).collect::<Result<Vec<_>>>()?;
+                return Ok(outs);
+            }
+        }
+        (0..nd).map(|d| coords.select(1, d as isize)?.contiguous()).collect()
     }
 
     /// Alias of [`nonzero`](Self::nonzero).
@@ -1093,6 +1244,34 @@ impl Tensor {
             return Err(Error::Msg("pdist: expects a 2-D tensor".into()));
         }
         let n = self.shape()[0];
+        // Euclidean distances of host f32 rows without a gradient: each pair summed straight from the matrix (the composed form
+        // copied two [n (n - 1) / 2, d] matrices of rows first: 15-20x the reference)
+        if p == 2.0 && n > 1 && self.dtype() == DType::F32 && self.device().is_cpu() && !(crate::tensor::is_grad_enabled() && self.requires_grad()) {
+            let d = self.shape()[1];
+            let total = n * (n - 1) / 2;
+            crate::limits::check_elements("pdist", &[total])?;
+            let mut out = vec![0.0f32; total];
+            let ran = crate::ops::with_f32_any(self, |src| {
+                // one output piece per first row: pairs (i, i+1 .. n-1)
+                let mut pieces: Vec<&mut [f32]> = Vec::with_capacity(n - 1);
+                let mut rest = out.as_mut_slice();
+                for i in 0..n - 1 {
+                    let (a, b) = rest.split_at_mut(n - 1 - i);
+                    pieces.push(a);
+                    rest = b;
+                }
+                crate::hot::for_each_mut(&mut pieces, |i, piece| {
+                    let row = &src[i * d..(i + 1) * d];
+                    for (j, o) in piece.iter_mut().enumerate() {
+                        let other = &src[(i + 1 + j) * d..(i + 2 + j) * d];
+                        *o = crate::backend::cpu::sq_diff_sum_f64_of_f32(row, other).sqrt() as f32;
+                    }
+                });
+            })?;
+            if ran.is_some() {
+                return Ok(Tensor::from_storage(Storage::new_cpu(CpuStorage::F32(out)), Layout::contiguous(vec![total])));
+            }
+        }
         let (mut ii, mut jj) = (Vec::new(), Vec::new());
         for i in 0..n {
             for j in i + 1..n {
@@ -1109,9 +1288,131 @@ impl Tensor {
         a.sub(&b)?.norm_p(p, &[1], false)
     }
 
+    /// `[..., n] -> [..., n, n]` with the last dimension on the diagonal, for a host f32 / f64 tensor (`None` otherwise): zeroed
+    /// blocks with the diagonal written, in parallel. Differentiable: the gradient is the incoming one's diagonal, a view (a
+    /// tensor needing a gradient took the zeros + scatter route, 5x slower).
+    pub fn diag_embed_host(&self) -> Result<Option<Tensor>> {
+        if self.ndim() == 0 || !matches!(self.dtype(), DType::F32 | DType::F64) || !self.device().is_cpu() {
+            return Ok(None);
+        }
+        let n = self.shape()[self.ndim() - 1];
+        let mut shape = self.shape().to_vec();
+        shape.push(n);
+        let total = crate::limits::check_elements("diag_embed", &shape)?;
+        if total == 0 {
+            return Ok(None);
+        }
+        fn fill<T: Copy + Default + Send + Sync + 'static>(src: &[T], n: usize, total: usize) -> Vec<T> {
+            let mut out = crate::pool::take::<T>(total).unwrap_or_else(|| vec![T::default(); total]);
+            crate::hot::for_chunks_mut(&mut out, n * n, |r, block| {
+                block.fill(T::default());
+                for (i, &v) in src[r * n..(r + 1) * n].iter().enumerate() {
+                    block[i * n + i] = v;
+                }
+            });
+            out
+        }
+        let storage = if self.dtype() == DType::F32 {
+            match crate::ops::with_f32_any(self, |src| fill(src, n, total))? {
+                Some(out) => CpuStorage::F32(out),
+                None => return Ok(None),
+            }
+        } else {
+            CpuStorage::F64(fill(&self.to_vec::<f64>()?, n, total))
+        };
+        let out = Tensor::from_op(Storage::new_cpu(storage), Layout::contiguous(shape), "diag_embed", vec![self.clone()], |g| {
+            Ok(vec![Some(g.diagonal(0, -2, -1)?)])
+        });
+        Ok(Some(out))
+    }
+
     /// `||self - other + eps||_p` over the last dimension.
     pub fn pairwise_distance(&self, other: &Tensor, p: f64, eps: f64, keepdim: bool) -> Result<Tensor> {
+        if p == 2.0
+            && let Some(t) = self.pairwise_l2_host(other, eps, keepdim)?
+        {
+            return Ok(t);
+        }
         self.sub(other)?.add_scalar(eps)?.norm_p(p, &[-1], keepdim)
+    }
+
+    /// [`Tensor::pairwise_distance`] for `p = 2` between two same-shape contiguous host `f32` tensors in one pass: each
+    /// `self - other + eps` rounded to `f32` as the composite stores it, squared and summed in `f64` (the composite ran a
+    /// subtraction, an addition, a square, a sum and a square root over full-size temporaries; both are bound by memory
+    /// bandwidth at large sizes, where they run at the reference's speed). The backward `g (self - other + eps) / dist` (0 where the distance is 0, as the reference's norm) is built
+    /// from tensor ops, so it is itself differentiable. `None` when the inputs do not qualify.
+    fn pairwise_l2_host(&self, other: &Tensor, eps: f64, keepdim: bool) -> Result<Option<Tensor>> {
+        if self.dtype() != DType::F32 || other.dtype() != DType::F32 || self.shape() != other.shape() || self.ndim() == 0
+            || !self.device().is_cpu() || !other.device().is_cpu()
+        {
+            return Ok(None);
+        }
+        let d = *self.shape().last().unwrap();
+        if d == 0 || self.numel() == 0 {
+            return Ok(None);
+        }
+        let rows = self.numel() / d;
+        let e = eps as f32;
+        let mut out = vec![0.0f32; rows];
+        let fill = |a: &[f32], b: &[f32], out: &mut [f32]| {
+            let body = |r: usize, o: &mut [f32]| {
+                // the differences in f32 into a buffer, squared and summed by the SIMD f64 dot (summing them one by one in
+                // f64 was a serial chain: slower than the composite)
+                let mut buf = [0.0f32; 4096];
+                for (k, o) in o.iter_mut().enumerate() {
+                    let at = (r * 64 + k) * d;
+                    let mut s = 0.0f64;
+                    for lo in (0..d).step_by(4096) {
+                        let hi = d.min(lo + 4096);
+                        let v = &mut buf[..hi - lo];
+                        for ((v, &x), &y) in v.iter_mut().zip(&a[at + lo..at + hi]).zip(&b[at + lo..at + hi]) {
+                            *v = x - y + e;
+                        }
+                        s += crate::backend::cpu::dot_f64_of_f32(v, v);
+                    }
+                    *o = s.sqrt() as f32;
+                }
+            };
+            if rows * d >= 1 << 15 {
+                crate::hot::for_chunks_mut(out, 64, body);
+            } else {
+                out.chunks_mut(64).enumerate().for_each(|(r, o)| body(r, o));
+            }
+        };
+        {
+            // one guard when both views share a buffer (two read locks on one RwLock in a thread can deadlock)
+            let ga = self.storage().cpu_ref()?;
+            let CpuStorage::F32(va) = &*ga else { return Ok(None) };
+            let Some(ra) = self.layout().contiguous_range_in(va.len()) else { return Ok(None) };
+            if self.shares_storage(other) {
+                let Some(rb) = other.layout().contiguous_range_in(va.len()) else { return Ok(None) };
+                fill(&va[ra], &va[rb], &mut out);
+            } else {
+                let gb = other.storage().cpu_ref()?;
+                let CpuStorage::F32(vb) = &*gb else { return Ok(None) };
+                let Some(rb) = other.layout().contiguous_range_in(vb.len()) else { return Ok(None) };
+                fill(&va[ra], &vb[rb], &mut out);
+            }
+        }
+        let mut shape = self.shape().to_vec();
+        if keepdim {
+            *shape.last_mut().unwrap() = 1;
+        } else {
+            shape.pop();
+        }
+        let value = Tensor::from_storage(Storage::new_cpu(CpuStorage::F32(out)), Layout::contiguous(shape));
+        if !(crate::tensor::is_grad_enabled() && (self.requires_grad() || other.requires_grad())) {
+            return Ok(Some(value));
+        }
+        let (a, b, dist) = (self.clone(), other.clone(), value.detach());
+        Ok(Some(Tensor::from_op(value.storage().clone(), value.layout().clone(), "pairwise_distance", vec![self.clone(), other.clone()], move |g| {
+            let (g, dist) = if keepdim { (g.clone(), dist.clone()) } else { (g.unsqueeze(-1)?, dist.unsqueeze(-1)?) };
+            let zero = dist.zeros_like()?;
+            let scale = Tensor::where_cond(&dist.eq_tensor(&zero)?, &zero, &g.div(&dist)?)?;
+            let ga = a.sub(&b)?.add_scalar(eps)?.mul(&scale)?;
+            let gb = ga.neg()?;
+            Ok(vec![Some(ga), Some(gb)])
+        })))
     }
 
     /// `softmax(-self)` along `axis`.
@@ -1196,9 +1497,56 @@ pub fn chain_matmul(mats: &[Tensor]) -> Result<Tensor> {
     multi_dot(mats)
 }
 
+/// The [`Tensor::amax`] / [`Tensor::amin`] gradient in one pass, for host f32 tensors reduced over trailing axes and no
+/// `create_graph`: every block shares `g` among its elements equal to the extremum (all NaN when the extremum is NaN).
+/// `None` for anything else.
+fn extreme_grad_f32(inp: &Tensor, kept: &Tensor, ax: &[usize], g: &Tensor) -> Result<Option<Tensor>> {
+    let nd = inp.ndim();
+    let n = inp.numel();
+    let trailing = !ax.is_empty() && ax.iter().enumerate().all(|(i, &a)| a + ax.len() == nd + i);
+    if !trailing || n == 0 || crate::tensor::is_grad_enabled() {
+        return Ok(None);
+    }
+    let block: usize = ax.iter().map(|&a| inp.shape()[a]).product();
+    if g.numel() != n / block || kept.numel() != n / block {
+        return Ok(None);
+    }
+    let run = |x: &[f32], m: &[f32], g: &[f32]| {
+        let mut out = crate::pool::take_f32(n).unwrap_or_else(|| vec![0.0; n]);
+        if out.len() != n {
+            out = vec![0.0; n];
+        }
+        for (((o, x), &m), &g) in out.chunks_mut(block).zip(x.chunks(block)).zip(m).zip(g) {
+            let count = x.iter().map(|&v| u32::from(v == m)).sum::<u32>() as f32;
+            // an explicit branch for the empty block (a NaN extremum equals nothing): `0.0 / count` came out as 0 there
+            let (hit, miss) = if count == 0.0 { (f32::NAN, f32::NAN) } else { (1.0 / count * g, 0.0 * g) };
+            for (o, &v) in o.iter_mut().zip(x) {
+                *o = if v == m { hit } else { miss };
+            }
+        }
+        out
+    };
+    let Some(r) = crate::ops::with_f32_any(inp, |x| crate::ops::with_f32_any(kept, |m| crate::ops::with_f32_any(g, |g| run(x, m, g))))? else {
+        return Ok(None);
+    };
+    let Some(r) = r? else { return Ok(None) };
+    let Some(out) = r? else { return Ok(None) };
+    Ok(Some(Tensor::from_storage(Storage::new_cpu(CpuStorage::F32(out)), Layout::contiguous(inp.shape().to_vec()))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amax_gradient_of_a_nan_row_is_nan() {
+        let x = Tensor::from_slice(&[1.0f32, f32::NAN, 2.0, 3.0], &[2, 2]).unwrap().requires_grad_(true);
+        let out = x.amax(&[1], false).unwrap();
+        out.sum().unwrap().backward().unwrap();
+        let g = x.grad().unwrap().to_vec::<f32>().unwrap();
+        assert!(g[0].is_nan() && g[1].is_nan(), "{g:?} from {:?}", out.to_vec::<f32>().unwrap());
+        assert_eq!(&g[2..], &[0.0, 1.0]);
+    }
 
     fn f(v: &[f64], shape: &[usize]) -> Tensor {
         Tensor::from_slice(v, shape).unwrap()

@@ -52,10 +52,38 @@ def _inverse_root(mat: np.ndarray, eps: float, root: int = 4) -> np.ndarray:
     return scaled.matmul(v.transpose(0, 1)).to_numpy()
 
 
-class ShampooOptimizer:
+class _CopiesById:
+    """`pickle` / `deepcopy` for the optimizers below, whose per-parameter dicts (named in `_per_param`) are keyed by
+    `id(param)`: they travel by position. (Copied parameters have new ids, so a copied optimizer silently restarted.)"""
+
+    _per_param: Tuple[str, ...] = ()
+
+    def _ordered_params(self) -> list:
+        return self.__dict__.get("params", self.__dict__.get("_params"))
+
+    def __getstate__(self) -> Dict[str, Any]:
+        position = {id(p): i for i, p in enumerate(self._ordered_params())}
+        saved = dict(self.__dict__)
+        for name in self._per_param:
+            saved[name] = {position[k]: v for k, v in saved[name].items() if k in position}
+        saved["_by_position"] = True
+        return saved
+
+    def __setstate__(self, saved: Dict[str, Any]) -> None:
+        by_position = saved.pop("_by_position", False)  # absent from a pickle made before `__getstate__`
+        self.__dict__.update(saved)
+        if by_position:
+            params = self._ordered_params()
+            for name in self._per_param:
+                setattr(self, name, {id(params[i]): v for i, v in saved[name].items()})
+
+
+class ShampooOptimizer(_CopiesById):
     """Shampoo (Gupta, Koren & Singer, 2018): for a matrix gradient G the step is L^(-1/4) G R^(-1/4), with L and R
     the (EMA of) G G^T and G^T G statistics plus epsilon I. The full matrix roots are recomputed every
     `update_freq` steps (Rust eigh). Non-matrix parameters fall back to the diagonal (Adagrad-style) form."""
+
+    _per_param = ("left_precond", "right_precond", "_roots", "_diag")
 
     def __init__(self, params: List[Parameter], lr: float = 1e-3, beta2: float = 0.999, epsilon: float = 1e-4,
                  update_freq: int = 1):
@@ -114,8 +142,10 @@ class ShampooOptimizer:
             _zero_grad_param(p)
 
 
-class AdEMAMix:
+class AdEMAMix(_CopiesById):
     """AdEMAMix: Fast and Slow Dual Exponential Moving Average Optimizer (Pagliardini et al., Apple 2024)."""
+
+    _per_param = ("m_fast", "m_slow", "v")
 
     def __init__(
         self,
@@ -175,7 +205,7 @@ class AdEMAMix:
             _zero_grad_param(p)
 
 
-class ProdigyOptimizer:
+class ProdigyOptimizer(_CopiesById):
     """Prodigy: Adaptive Learning-Rate-Free Optimizer via D-Adaptation (Mishchenko & Defazio, 2024), the Adam variant
     of the reference implementation (`prodigyopt.Prodigy`): the distance estimate `d` grows from `d_init` to
     `d_coef * sum_t (d_t/d0) dlr_t <g_t, x0 - x_t> / ||s||_1` (with `s` the `beta3`-decayed sum of `(d/d0) dlr g`), and the
@@ -183,6 +213,8 @@ class ProdigyOptimizer:
 
     It used to divide the `s` term by `sqrt(v)` and scale `s` by `1 - beta3`, which put `d` on the wrong scale and made
     training diverge (a linear regression went from loss 2 to 2.6e5 in 100 steps with the defaults)."""
+
+    _per_param = ("m", "v", "s", "x0")
 
     def __init__(self, params: List[Parameter], lr: float = 1.0, d_init: float = 1e-4, weight_decay: float = 0.0, beta1: float = 0.9,
                  beta2: float = 0.999, *, beta3: Optional[float] = None, eps: float = 1e-8, d_coef: float = 1.0,
@@ -260,7 +292,7 @@ class ProdigyOptimizer:
             _zero_grad_param(p)
 
 
-class SophiaOptimizer:
+class SophiaOptimizer(_CopiesById):
     """Sophia (Liu et al., 2023), the reference `SophiaG` algorithm: decoupled weight decay, a momentum
     `m = beta1 m + (1 - beta1) g`, and the clipped preconditioned step
 
@@ -275,6 +307,8 @@ class SophiaOptimizer:
 
     It used to fold `g * g` into `h` on every step and clip `m / h` to `[-rho, rho]`, which is a different (Adam-like)
     method; `update_hessian` replaced the average instead of updating it."""
+
+    _per_param = ("m", "h")
 
     def __init__(self, params: List[Parameter], lr: float = 1e-4, beta1: float = 0.965, beta2: float = 0.99,
                  rho: float = 0.04, weight_decay: float = 0.1, *, betas: Optional[Tuple[float, float]] = None,
@@ -353,8 +387,10 @@ class SophiaOptimizer:
             _zero_grad_param(p)
 
 
-class ScheduleFreeSGD:
+class ScheduleFreeSGD(_CopiesById):
     """Schedule-Free SGD Optimizer without Learning Rate Decay (Defazio et al., 2024)."""
+
+    _per_param = ("x_bar", "z")
 
     def __init__(self, params: List[Parameter], lr: float = 0.01, momentum: float = 0.9, weight_decay: float = 0.0):
         self.params = list(params)  # a generator would be exhausted after the first step
@@ -402,8 +438,10 @@ def _wrapped_params(opt: Any) -> list:
     raise TypeError(f"LookaheadOptimizer: cannot find the parameters of {type(opt).__name__}")
 
 
-class LookaheadOptimizer:
+class LookaheadOptimizer(_CopiesById):
     """Lookahead: k-step slow-fast weight interpolation wrapper (Zhang et al., NeurIPS 2019)."""
+
+    _per_param = ("slow_weights",)
 
     def __init__(self, base_optimizer: Any, k: int = 5, alpha: float = 0.5):
         if k < 1:

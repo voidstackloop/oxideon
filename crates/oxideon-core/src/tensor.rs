@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use crate::backend::{CpuStorage, Device, Storage};
 use crate::dtype::{DType, Element};
 use crate::error::{Error, Result};
-use crate::layout::{Layout, broadcast_shapes};
+use crate::layout::{Layout, ViewSpec, broadcast_shapes};
 use crate::rng;
 
 /// A backward function that takes the upstream gradient `Tensor` and computes the
@@ -35,6 +35,25 @@ pub(crate) struct Node {
     pub(crate) op: &'static str,
     pub(crate) inputs: Vec<Tensor>,
     pub(crate) backward: BackwardFn,
+    /// [`crate::backend::edit_count`] when the node was recorded.
+    pub(crate) edits: u64,
+    /// Set for a (non-identity) view: its gradient can be added straight into the input's, see [`Pending`].
+    pub(crate) view: Option<ViewSpec>,
+}
+
+impl Node {
+    /// The gradients of the inputs. Fails if computing them read a tensor that was changed in place after the forward
+    /// pass: the values the gradient needs are gone, and the result would be silently wrong.
+    fn run(&self, grad: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        let (out, stale) = crate::backend::watch_edits(self.edits, || (self.backward)(grad));
+        if stale {
+            return Err(Error::Autograd(format!(
+                "a tensor needed to compute the gradient of `{}` was modified by an in-place operation after the forward pass",
+                self.op
+            )));
+        }
+        out
+    }
 }
 
 struct TensorInner {
@@ -163,6 +182,15 @@ pub trait CustomOp: Send + Sync + 'static {
     fn backward(&self, inputs: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>>;
 }
 
+/// A host buffer of `n` elements to be overwritten: a recycled one (stale values) or a new zeroed one. Fresh
+/// multi-megabyte allocations page-fault, which cost more than filling them.
+fn reuse_or_zeroed<T: Clone + Default + 'static>(n: usize) -> Result<Vec<T>> {
+    match crate::pool::take::<T>(n) {
+        Some(v) if v.len() == n => Ok(v),
+        _ => crate::layout::try_filled(n, T::default()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Construction
 // ---------------------------------------------------------------------------
@@ -210,6 +238,18 @@ impl Tensor {
         inputs: Vec<Tensor>,
         backward: impl Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
     ) -> Self {
+        Self::from_view_op(storage, layout, op, inputs, backward, None)
+    }
+
+    /// [`Tensor::from_op`] for a view of its one input, described by `view`.
+    pub(crate) fn from_view_op(
+        storage: Storage,
+        layout: Layout,
+        op: &'static str,
+        inputs: Vec<Tensor>,
+        backward: impl Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
+        view: Option<ViewSpec>,
+    ) -> Self {
         if crate::profiler::anomaly_enabled() && storage.dtype().is_floating_point() && !storage.all_finite(&layout) {
             crate::profiler::note_non_finite(op, layout.shape());
         }
@@ -217,7 +257,9 @@ impl Tensor {
             && storage.dtype().is_floating_point()
             && inputs.iter().any(Tensor::requires_grad);
         let node = req.then(|| Node {
+            edits: crate::backend::edit_count(),
             op,
+            view,
             inputs,
             backward: Box::new(backward),
         });
@@ -323,8 +365,53 @@ impl Tensor {
         }
     }
 
+    /// Real part, imaginary part (`part` 0 / 1) or conjugate (`part` 2) of a contiguous host complex tensor in one parallel pass
+    /// over its interleaved storage (no intermediate `Vec<[T; 2]>` copy); `None` for any other tensor.
+    fn complex_part_fast(&self, part: usize) -> Result<Option<Self>> {
+        if !self.device().is_cpu() {
+            return Ok(None);
+        }
+        let g = self.storage().cpu_ref()?;
+        macro_rules! split {
+            ($v:expr, $t:ty, $real:ident, $cplx:ident) => {{
+                let Some(r) = self.layout().contiguous_range_in($v.len()) else { return Ok(None) };
+                let src = &$v[r];
+                if part == 2 {
+                    let mut out: Vec<[$t; 2]> = crate::pool::take::<[$t; 2]>(src.len()).unwrap_or_default();
+                    if out.len() != src.len() {
+                        out = vec![[0.0; 2]; src.len()];
+                    }
+                    crate::hot::for_chunks_mut(&mut out, 1 << 15, |ci, o| {
+                        for (d, p) in o.iter_mut().zip(&src[ci << 15..]) {
+                            *d = [p[0], -p[1]];
+                        }
+                    });
+                    return Ok(Some(Tensor::from_storage(Storage::new_cpu(CpuStorage::$cplx(out)), Layout::contiguous(self.shape().to_vec()))));
+                }
+                let mut out: Vec<$t> = crate::pool::take::<$t>(src.len()).unwrap_or_default();
+                if out.len() != src.len() {
+                    out = vec![0.0; src.len()];
+                }
+                crate::hot::for_chunks_mut(&mut out, 1 << 15, |ci, o| {
+                    for (d, p) in o.iter_mut().zip(&src[ci << 15..]) {
+                        *d = p[part];
+                    }
+                });
+                Ok(Some(Tensor::from_storage(Storage::new_cpu(CpuStorage::$real(out)), Layout::contiguous(self.shape().to_vec()))))
+            }};
+        }
+        match &*g {
+            CpuStorage::C64(v) => split!(v, f32, F32, C64),
+            CpuStorage::C128(v) => split!(v, f64, F64, C128),
+            _ => Ok(None),
+        }
+    }
+
     /// Returns the real part of a tensor (`F32` for `C64`, `F64` for `C128`, or a clone for real tensors).
     pub fn real(&self) -> Result<Self> {
+        if let Some(t) = self.complex_part_fast(0)? {
+            return Ok(t);
+        }
         match self.dtype() {
             DType::C64 => {
                 let pairs = self.to_c64_vec()?;
@@ -340,6 +427,9 @@ impl Tensor {
 
     /// Returns the imaginary part of a tensor (`F32` for `C64`, `F64` for `C128`, or zeros for real tensors).
     pub fn imag(&self) -> Result<Self> {
+        if let Some(t) = self.complex_part_fast(1)? {
+            return Ok(t);
+        }
         match self.dtype() {
             DType::C64 => {
                 let pairs = self.to_c64_vec()?;
@@ -355,6 +445,9 @@ impl Tensor {
 
     /// Returns the complex conjugate of a tensor (`C64`/`C128` negate imag; real tensors clone).
     pub fn conj(&self) -> Result<Self> {
+        if let Some(t) = self.complex_part_fast(2)? {
+            return Ok(t);
+        }
         match self.dtype() {
             DType::C64 => {
                 let pairs = self.to_c64_vec()?;
@@ -451,9 +544,8 @@ impl Tensor {
                 return Ok(Self::from_storage(storage, Layout::contiguous(shape)));
             }
         }
-        let mut data: Vec<f32> = crate::layout::try_with_capacity(n)?;
-        rng::with_rng(|r| data.extend((0..n).map(|_| r.normal())));
-        debug_assert_eq!(data.len(), n);
+        let mut data = reuse_or_zeroed::<f32>(n)?;
+        rng::with_rng(|r| r.fill(&mut data, 2, rng::Rng::normal));
         let t = if device.is_cpu() {
             // Move the filled buffer straight into storage (no second copy).
             Self::from_storage(
@@ -485,9 +577,8 @@ impl Tensor {
 
     pub fn rand_uniform(shape: &[usize], low: f32, high: f32) -> Result<Self> {
         let n = crate::limits::check_elements("tensor element count", shape)?;
-        let mut data: Vec<f32> = crate::layout::try_with_capacity(n)?;
-        rng::with_rng(|r| data.extend((0..n).map(|_| r.uniform(low, high))));
-        debug_assert_eq!(data.len(), n);
+        let mut data = reuse_or_zeroed::<f32>(n)?;
+        rng::with_rng(|r| r.fill(&mut data, 1, |r| r.uniform(low, high)));
         // Move the filled buffer straight into storage (no second copy).
         let storage = Storage::new_cpu(CpuStorage::F32(data));
         Ok(Self::from_storage(storage, Layout::contiguous(shape)))
@@ -511,12 +602,12 @@ impl Tensor {
             _ => None,
         };
         let (lo, span) = (low as f32, (high - low) as f32);
-        let mut data: Vec<f32> = crate::layout::try_with_capacity(n)?;
+        let mut data = reuse_or_zeroed::<f32>(n)?;
         rng::with_rng(|r| {
-            data.extend((0..n).map(|_| {
+            r.fill(&mut data, 1, |r| {
                 let u = r.uniform(0.0, 1.0);
                 lo + span * scale.map_or(u, |s| (u * s).floor() / s)
-            }))
+            })
         });
         let mut t = Self::from_storage(Storage::new_cpu(CpuStorage::F32(data)), Layout::contiguous(shape));
         if dtype != DType::F32 {
@@ -537,42 +628,63 @@ impl Tensor {
         }
         let n = ((end - start) / step).ceil().max(0.0) as usize;
         crate::limits::check_at_most("arange length", n, crate::limits::MAX_ELEMENTS)?;
-        let mut vals: Vec<f64> = crate::layout::try_with_capacity(n)?;
-        vals.extend((0..n).map(|i| start + (i as f64) * step));
-        let s = CpuStorage::F64(vals).to_dtype(&Layout::contiguous(vec![n]), dtype)?;
-        Ok(Self::from_storage(
-            Storage::new_cpu(s),
-            Layout::contiguous(vec![n]),
-        ))
+        Self::sequence(n, dtype, |i| start + (i as f64) * step)
     }
 
-    /// `n` evenly spaced values from `start` to `end` inclusive.
+    /// `n` evenly spaced values from `start` to `end` inclusive (the last one exactly `end`, as NumPy computes it).
     pub fn linspace(start: f64, end: f64, n: usize, dtype: DType) -> Result<Self> {
-        let step = if n > 1 {
-            (end - start) / (n - 1) as f64
-        } else {
-            0.0
-        };
         crate::limits::check_at_most("linspace length", n, crate::limits::MAX_ELEMENTS)?;
-        let mut vals: Vec<f64> = crate::layout::try_with_capacity(n)?;
-        vals.extend((0..n).map(|i| start + (i as f64) * step));
-        let s = CpuStorage::F64(vals).to_dtype(&Layout::contiguous(vec![n]), dtype)?;
-        Ok(Self::from_storage(
-            Storage::new_cpu(s),
-            Layout::contiguous(vec![n]),
-        ))
+        let last = n.saturating_sub(1);
+        let (delta, div) = (end - start, last.max(1) as f64);
+        let step = delta / div;
+        Self::sequence(n, dtype, |i| {
+            if i == last && last > 0 {
+                end
+            } else if step != 0.0 {
+                (i as f64) * step + start
+            } else {
+                (i as f64 / div) * delta + start // a step that underflows to zero
+            }
+        })
+    }
+
+    /// The 1D host tensor `at(0), at(1), ...`, computed in `f64` and stored as `dtype`. The common dtypes are written
+    /// directly on the warm workers (an `f64` copy plus a conversion was most of the time).
+    fn sequence(n: usize, dtype: DType, at: impl Fn(usize) -> f64 + Sync + Send) -> Result<Self> {
+        const CHUNK: usize = 1 << 14;
+        macro_rules! direct {
+            ($t:ty) => {{
+                let mut out = reuse_or_zeroed::<$t>(n)?;
+                crate::hot::for_chunks_mut(&mut out, CHUNK, |c, piece| {
+                    for (j, v) in piece.iter_mut().enumerate() {
+                        *v = at(c * CHUNK + j) as $t;
+                    }
+                });
+                Self::from_vec(out, &[n])
+            }};
+        }
+        match dtype {
+            DType::F32 => direct!(f32),
+            DType::F64 => direct!(f64),
+            DType::I64 => direct!(i64),
+            DType::I32 => direct!(i32),
+            _ => {
+                let mut vals: Vec<f64> = crate::layout::try_with_capacity(n)?;
+                vals.extend((0..n).map(at));
+                let s = CpuStorage::F64(vals).to_dtype(&Layout::contiguous(vec![n]), dtype)?;
+                Ok(Self::from_storage(Storage::new_cpu(s), Layout::contiguous(vec![n])))
+            }
+        }
     }
 
     /// `n x n` identity matrix.
     pub fn eye(n: usize, dtype: DType, device: &Device) -> Result<Self> {
-        let mut data = crate::layout::try_filled(
-            crate::limits::check_elements("eye element count", &[n, n])?,
-            0.0f32,
-        )?;
+        let mut data = reuse_or_zeroed::<f32>(crate::limits::check_elements("eye element count", &[n, n])?)?;
+        data.fill(0.0);
         for i in 0..n {
             data[i * n + i] = 1.0;
         }
-        let t = Self::from_slice_on(&data, &[n, n], device)?;
+        let t = if device.is_cpu() { Self::from_vec(data, &[n, n])? } else { Self::from_slice_on(&data, &[n, n], device)? };
         if dtype == DType::F32 {
             Ok(t)
         } else {
@@ -620,7 +732,9 @@ impl Tensor {
         let mut slot = mutex_guard(&self.0.node);
         if let Some(op) = slot.as_ref().map(|n| n.op) {
             *slot = Some(Arc::new(Node {
+                edits: u64::MAX,
                 op,
+                view: None,
                 inputs: Vec::new(),
                 backward: Box::new(move |_| {
                     Err(Error::Autograd(format!(
@@ -808,6 +922,24 @@ impl Tensor {
         Ok(self.to_vec::<T>()?[0])
     }
 
+    /// The common `assign`: both are whole, compact host buffers of one dtype and size, so the values are copied into the
+    /// destination's buffer. (Cloning the source into a fresh buffer cost page faults on every optimizer step and
+    /// checkpoint load.)
+    fn try_copy_into_host_buffer(&self, src: &Tensor) -> bool {
+        use crate::backend::StorageInner::Cpu;
+        let n = self.0.layout.numel();
+        let compact = |l: &Layout| l.offset() == 0 && l.is_contiguous();
+        if !compact(&self.0.layout) || !compact(&src.0.layout) || self.0.storage.ptr_eq(&src.0.storage) {
+            return false;
+        }
+        let from = src.0.storage.read();
+        let mut to = self.0.storage.write();
+        match (&mut *to, &*from) {
+            (Cpu(d), Cpu(s)) if d.len() == n && s.len() == n => d.copy_in_place_from(s),
+            _ => false,
+        }
+    }
+
     /// Overwrites this leaf tensor's values in-place from `src` (used by optimizers).
     /// Like `copy_`, the source is cast to this tensor's dtype and
     /// device; the destination is never retargeted.
@@ -820,6 +952,10 @@ impl Tensor {
             });
         }
         let conv = src.to_dtype(self.dtype())?.to_device(&self.device())?;
+        self.0.storage.mark_edited();
+        if self.try_copy_into_host_buffer(&conv) {
+            return Ok(());
+        }
         // Only the source's own elements: a contiguous slice at offset 0 of a larger buffer (`flat.narrow(0, 0, n)`)
         // used to hand over the whole buffer, so the destination silently grew to the source's allocation.
         let new_inner = if conv.0.layout.offset() == 0
@@ -832,8 +968,7 @@ impl Tensor {
             conv.0.storage.read().clone()
         } else {
             let compact = conv.0.storage.to_contiguous(&conv.0.layout)?;
-            let inner = compact.read().clone();
-            inner
+            compact.read().clone()
         };
         // A view (an offset, strides, or fewer elements than its buffer) shares the buffer with its base: write through
         // its layout instead of replacing the whole buffer, which made the base read out of bounds (`x[0].mul_(10)`).
@@ -846,7 +981,7 @@ impl Tensor {
         };
         let whole = self.0.layout.offset() == 0
             && self.0.layout.is_contiguous()
-            && cpu_len.map_or(true, |n| n == self.0.layout.numel());
+            && cpu_len.is_none_or(|n| n == self.0.layout.numel());
         if !whole {
             if self.0.storage.is_cuda_storage() {
                 // a strided device copy into the base's buffer (a private one first: `assign` shares buffers)
@@ -863,11 +998,10 @@ impl Tensor {
                     _ => Err(Error::Msg("assign: writing through a CUDA view needs a CUDA source".into())),
                 };
             }
-            let offsets: Vec<usize> = self.0.layout.storage_offsets().collect();
             let mut dst = self.0.storage.write();
             return match (&mut *dst, &new_inner) {
                 (crate::backend::StorageInner::Cpu(d), crate::backend::StorageInner::Cpu(s)) => {
-                    if d.write_at_offsets(&offsets, s) {
+                    if d.write_view(&self.0.layout, s) {
                         Ok(())
                     } else {
                         Err(Error::Msg("assign: the values do not fit this view's layout".into()))
@@ -957,6 +1091,7 @@ impl Tensor {
             ));
         }
         let new_inner = src.0.storage.read().clone();
+        self.0.storage.mark_edited();
         *self.0.storage.write() = new_inner;
         let mut grad = mutex_guard(&self.0.grad);
         if let Some(g) = grad.take() {
@@ -1035,15 +1170,15 @@ impl Tensor {
             )));
         }
         let mut order = self.topological_order();
-        let mut grads: HashMap<usize, Tensor> = HashMap::new();
-        grads.insert(self.id(), grad_output.clone());
+        let mut pending = Pending::default();
+        pending.grads.insert(self.id(), grad_output.clone());
 
         let _grad_guard = set_grad_enabled(create_graph);
 
         // popped (not iterated) so that, with `release`, each processed tensor's last engine-held reference goes right away
         while let Some(t) = order.pop() {
             let t = &t;
-            let Some(mut g) = grads.remove(&t.id()) else {
+            let Some(mut g) = pending.grads.remove(&t.id()) else {
                 if release {
                     t.release_node();
                 }
@@ -1061,6 +1196,22 @@ impl Tensor {
             if t.is_leaf() || t.retains_grad() {
                 let mut slot = mutex_guard(&t.0.grad);
                 *slot = Some(match slot.take() {
+                    // added in place (the reference library's `grad += new`) when nothing else holds the gradient or its
+                    // buffer: `prev + g` filled a new buffer of the parameter's size on every accumulating backward (an
+                    // embedding table's 30 MB: 1.57 ms a step against the reference's 1.33)
+                    Some(prev)
+                        if !create_graph
+                            && Arc::strong_count(&prev.0) == 1
+                            && prev.storage().is_unique()
+                            && prev.shape() == g.shape()
+                            && prev.dtype() == g.dtype()
+                            && matches!(prev.dtype(), DType::F32 | DType::F64)
+                            && prev.is_contiguous()
+                            && prev.storage_offset() == 0
+                            && prev.storage().add_into_view(prev.layout(), g.storage(), g.layout()) =>
+                    {
+                        prev
+                    }
                     Some(prev) => prev.add(&g)?,
                     // the caller's seed (or a view of it, passed through by reshape and the like) gets copied rather than
                     // aliased, so an in-place update of `.grad` never writes into the caller's tensor; the seed itself is
@@ -1077,32 +1228,7 @@ impl Tensor {
             }
 
             if let Some(node) = t.node() {
-                // `<op>_backward` in a running profile (the backward pass was invisible to it)
-                let prof = crate::profiler::scope_with(|| format!("{}_backward", node.op), t.shape());
-                let input_grads = (node.backward)(&g)?;
-                drop(prof);
-                if input_grads.len() != node.inputs.len() {
-                    return Err(Error::Autograd(format!(
-                        "{} backward returned {} grads for {} inputs",
-                        node.op,
-                        input_grads.len(),
-                        node.inputs.len()
-                    )));
-                }
-                for (inp, ig_opt) in node.inputs.iter().zip(input_grads) {
-                    let Some(ig) = ig_opt else { continue };
-                    if !inp.requires_grad() {
-                        continue;
-                    }
-                    match grads.remove(&inp.id()) {
-                        Some(prev) => {
-                            grads.insert(inp.id(), prev.add(&ig)?);
-                        }
-                        None => {
-                            grads.insert(inp.id(), ig);
-                        }
-                    }
-                }
+                pending.propagate(t, &node, &g)?;
                 drop(node);
                 if release {
                     t.release_node();
@@ -1147,6 +1273,79 @@ impl Tensor {
     }
 }
 
+/// The gradients of tensors whose own backward has not run yet, by tensor id.
+#[derive(Default)]
+struct Pending {
+    grads: HashMap<usize, Tensor>,
+    /// Entries in a buffer made here and held by nothing else: a view's gradient is added to them in place. Every piece of a
+    /// `split`, or step of a loop over `x[:, t]`, used to cost a zero tensor of the whole input's size and one more addition.
+    owned: HashSet<usize>,
+}
+
+impl Pending {
+    /// Runs the backward of `node` (which made `t`) on `g` and adds the results to the inputs' gradients.
+    fn propagate(&mut self, t: &Tensor, node: &Node, g: &Tensor) -> Result<()> {
+        // `<op>_backward` in a running profile (the backward pass was invisible to it)
+        let prof = crate::profiler::scope_with(|| format!("{}_backward", node.op), t.shape());
+        if let Some(view) = &node.view
+            && self.add_view(node.inputs[0].id(), view, g)?
+        {
+            return Ok(());
+        }
+        let input_grads = node.run(g)?;
+        drop(prof);
+        if input_grads.len() != node.inputs.len() {
+            return Err(Error::Autograd(format!(
+                "{} backward returned {} grads for {} inputs",
+                node.op,
+                input_grads.len(),
+                node.inputs.len()
+            )));
+        }
+        for (inp, ig_opt) in node.inputs.iter().zip(input_grads) {
+            let Some(ig) = ig_opt else { continue };
+            if !inp.requires_grad() {
+                continue;
+            }
+            let (sum, fresh) = match self.grads.remove(&inp.id()) {
+                Some(prev) => (prev.add(&ig)?, false),
+                None => (ig, node.view.is_some()), // a view's backward scatters into a new buffer
+            };
+            self.grads.insert(inp.id(), sum);
+            if fresh {
+                self.owned.insert(inp.id());
+            } else {
+                self.owned.remove(&inp.id());
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds `g`, the gradient of a view, into the gradient already there for the viewed tensor. `false` leaves it to the
+    /// general path: no gradient yet, a recorded backward, or not plain host floats.
+    fn add_view(&mut self, id: usize, view: &ViewSpec, g: &Tensor) -> Result<bool> {
+        let Some(prev) = self.grads.get(&id) else { return Ok(false) };
+        if is_grad_enabled()
+            || crate::profiler::anomaly_enabled()
+            || prev.shape() != view.src_shape
+            || g.shape() != view.dst_shape
+            || prev.dtype() != g.dtype()
+            || !matches!(g.dtype(), DType::F32 | DType::F64)
+            || !prev.device().is_cpu()
+            || !g.device().is_cpu()
+        {
+            return Ok(false);
+        }
+        let whole = Layout::contiguous(view.src_shape.clone());
+        if !self.owned.contains(&id) {
+            let copy = Tensor::from_storage(prev.storage().to_contiguous(prev.layout())?, whole.clone());
+            self.grads.insert(id, copy);
+            self.owned.insert(id);
+        }
+        Ok(self.grads[&id].storage().add_into_view(&view.apply_layout(&whole)?, g.storage(), g.layout()))
+    }
+}
+
 /// Computes and returns the sum of gradients of `outputs` with respect to `inputs`.
 ///
 /// If `create_graph` is `true`, the returned gradients are themselves connected to the
@@ -1186,7 +1385,8 @@ pub fn grad(
         }
     }
 
-    let mut grads: HashMap<usize, Tensor> = HashMap::new();
+    let mut pending = Pending::default();
+    let grads = &mut pending.grads;
     for (i, out) in outputs.iter().enumerate() {
         let seed = match grad_outputs {
             Some(gos) => {
@@ -1226,7 +1426,7 @@ pub fn grad(
     let _grad_guard = set_grad_enabled(create_graph);
 
     for t in order.iter().rev() {
-        let Some(mut g) = grads.remove(&t.id()) else {
+        let Some(mut g) = pending.grads.remove(&t.id()) else {
             continue;
         };
         g = t.run_hooks(g)?;
@@ -1241,31 +1441,7 @@ pub fn grad(
             captured.insert(t.id(), g.clone());
         }
         if let Some(node) = t.node() {
-            let prof = crate::profiler::scope_with(|| format!("{}_backward", node.op), t.shape());
-            let input_grads = (node.backward)(&g)?;
-            drop(prof);
-            if input_grads.len() != node.inputs.len() {
-                return Err(Error::Autograd(format!(
-                    "{} backward returned {} grads for {} inputs",
-                    node.op,
-                    input_grads.len(),
-                    node.inputs.len()
-                )));
-            }
-            for (inp, ig_opt) in node.inputs.iter().zip(input_grads) {
-                let Some(ig) = ig_opt else { continue };
-                if !inp.requires_grad() {
-                    continue;
-                }
-                match grads.remove(&inp.id()) {
-                    Some(prev) => {
-                        grads.insert(inp.id(), prev.add(&ig)?);
-                    }
-                    None => {
-                        grads.insert(inp.id(), ig);
-                    }
-                }
-            }
+            pending.propagate(t, &node, &g)?;
         }
     }
 

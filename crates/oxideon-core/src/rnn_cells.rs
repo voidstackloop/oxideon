@@ -621,6 +621,8 @@ fn with_step_team<R>(size: usize, f: impl FnOnce(&StepTeam) -> R) -> R {
         return f(&StepTeam::new(0));
     }
     let team = StepTeam::new(size - 1);
+    // the team spins between steps: the pool's warm workers would compete with it for the cores
+    crate::hot::cool_down();
     std::thread::scope(|sc| {
         for j in 1..size {
             let t = &team;
@@ -997,7 +999,7 @@ impl Tensor {
                     let target = if from_out { out_re } else { cc };
                     let wrt: Vec<usize> = (0..ins.len()).filter(|&i| ins[i].requires_grad()).collect();
                     let wrt_t: Vec<Tensor> = wrt.iter().map(|&i| ins[i].clone()).collect();
-                    let gs = crate::tensor::grad(&[target], &wrt_t, Some(&[up.clone()]), true)?;
+                    let gs = crate::tensor::grad(&[target], &wrt_t, Some(std::slice::from_ref(up)), true)?;
                     let mut res: Vec<Option<Tensor>> = vec![None; ins.len()];
                     for (k, &i) in wrt.iter().enumerate() {
                         res[i] = gs[k].clone();
@@ -1323,7 +1325,7 @@ impl Tensor {
                 let out_re = Tensor::stack(&hs.into_iter().map(|x| x.unwrap()).collect::<Vec<_>>(), 0)?;
                 let wrt: Vec<usize> = (0..ins.len()).filter(|&i| ins[i].requires_grad()).collect();
                 let wrt_t: Vec<Tensor> = wrt.iter().map(|&i| ins[i].clone()).collect();
-                let gs = crate::tensor::grad(&[out_re], &wrt_t, Some(&[up.clone()]), true)?;
+                let gs = crate::tensor::grad(&[out_re], &wrt_t, Some(std::slice::from_ref(up)), true)?;
                 let mut res: Vec<Option<Tensor>> = vec![None; ins.len()];
                 for (k, &i) in wrt.iter().enumerate() {
                     res[i] = gs[k].clone();
@@ -1336,6 +1338,136 @@ impl Tensor {
                 v.push(Some(db));
             }
             v.push(Some(dh0));
+            Ok(v)
+        }))
+    }
+}
+
+impl Tensor {
+    /// A whole Elman layer over a sequence (float32, CPU): `h_t = act(gi_t + h_{t-1} W_hh^T + b_hh)`, `act` tanh or ReLU.
+    /// `gi` [T, B, H] is the input projection, `w_hh` [H, H], `h0` [B, H]. Returns `out` [T, B, H]. One graph node with one
+    /// backprop-through-time loop (a graph of the separate steps took 3x the reference's time).
+    pub fn rnn_layer(gi: &Tensor, w_hh: &Tensor, b_hh: Option<&Tensor>, h0: &Tensor, reverse: bool, relu: bool) -> Result<Tensor> {
+        if gi.ndim() != 3 || gi.shape()[0] == 0 {
+            return Err(Error::Msg(format!("rnn_layer: gi must be [T, B, H] with T > 0, got {:?}", gi.shape())));
+        }
+        let (t_len, b, h) = (gi.shape()[0], gi.shape()[1], gi.shape()[2]);
+        check("rnn_layer", w_hh, (h, h), "w_hh")?;
+        check("rnn_layer", h0, (b, h), "h0")?;
+        if b_hh.is_some_and(|bias| bias.shape() != [h]) {
+            return Err(Error::Msg("rnn_layer: b_hh must be [H]".into()));
+        }
+        if !gi.device().is_cpu() || gi.dtype() != DType::F32 || w_hh.dtype() != DType::F32 || h0.dtype() != DType::F32 {
+            return Err(Error::Msg("rnn_layer: expects float32 CPU tensors".into()));
+        }
+        let w_det = w_hh.detach();
+        let bias_v = b_hh.map(|bd| bd.detach().to_vec::<f32>()).transpose()?;
+        let step = b * h;
+        // the time index of loop step `s`
+        let time = move |s: usize| if reverse { t_len - 1 - s } else { s };
+        let mut out = buf32(t_len * step);
+        let mut h_prev = buf32(t_len * step);
+        let hv = h0.to_vec::<f32>()?;
+        with_host32(&gi.detach(), |gi_all| {
+            with_host32(&w_det, |w| {
+                // `h @ W^T`: the weight packed once for every step
+                let pack = pack_rows_panels8(w, h, h, |c| c);
+                let mut prev = hv.clone();
+                let mut cur = vec![0.0f32; step];
+                for s in 0..t_len {
+                    let t = time(s);
+                    h_prev[t * step..(t + 1) * step].copy_from_slice(&prev);
+                    panel_gemm(&prev, h, b, h, &pack, h, &mut cur, h);
+                    for (row, g) in cur.chunks_mut(h.max(1)).zip(gi_all[t * step..(t + 1) * step].chunks(h.max(1))) {
+                        for (j, v) in row.iter_mut().enumerate() {
+                            *v += g[j] + bias_v.as_ref().map_or(0.0, |bv| bv[j]);
+                        }
+                    }
+                    let dst = &mut out[t * step..(t + 1) * step];
+                    if relu {
+                        for (d, &v) in dst.iter_mut().zip(&cur) {
+                            *d = if v < 0.0 { 0.0 } else { v };
+                        }
+                    } else if !crate::backend::simd_x86::tanh_f32_slice(&cur, dst) {
+                        for (d, &v) in dst.iter_mut().zip(&cur) {
+                            *d = v.tanh();
+                        }
+                    }
+                    prev.copy_from_slice(dst);
+                }
+            })
+        })??;
+        let saved = out.clone();
+        let value = Tensor::from_vec(out, &[t_len, b, h])?;
+        let h_prev_t = Tensor::from_vec(h_prev, &[t_len * b, h])?;
+        let mut inputs = vec![gi.clone(), w_hh.clone()];
+        if let Some(bias) = b_hh {
+            inputs.push(bias.clone());
+        }
+        inputs.push(h0.clone());
+        let has_bias = b_hh.is_some();
+        let (gi_c, w_c, b_c, h0_c) = (gi.clone(), w_hh.clone(), b_hh.cloned(), h0.clone());
+        Ok(Tensor::from_op(value.storage().clone(), value.layout().clone(), "rnn_layer", inputs, move |up| {
+            if is_grad_enabled() {
+                // higher-order gradient: replay the layer from differentiable operations and differentiate that
+                let mut ins = vec![gi_c.clone(), w_c.clone()];
+                if let Some(bb) = &b_c {
+                    ins.push(bb.clone());
+                }
+                ins.push(h0_c.clone());
+                let wt = w_c.t()?;
+                let mut hh = h0_c.clone();
+                let mut hs: Vec<Option<Tensor>> = vec![None; t_len];
+                for s in 0..t_len {
+                    let t = time(s);
+                    let mut a = gi_c.select(0, t as isize)?.add(&hh.matmul(&wt)?)?;
+                    if let Some(bb) = &b_c {
+                        a = a.add(bb)?;
+                    }
+                    hh = if relu { a.relu()? } else { a.tanh()? };
+                    hs[t] = Some(hh.clone());
+                }
+                let out_re = Tensor::stack(&hs.into_iter().flatten().collect::<Vec<_>>(), 0)?;
+                let wrt: Vec<usize> = (0..ins.len()).filter(|&i| ins[i].requires_grad()).collect();
+                let wrt_t: Vec<Tensor> = wrt.iter().map(|&i| ins[i].clone()).collect();
+                let gs = crate::tensor::grad(&[out_re], &wrt_t, Some(std::slice::from_ref(up)), true)?;
+                let mut res: Vec<Option<Tensor>> = vec![None; ins.len()];
+                for (k, &i) in wrt.iter().enumerate() {
+                    res[i] = gs[k].clone();
+                }
+                return Ok(res);
+            }
+            let mut da_all = buf32(t_len * step);
+            let mut dh = vec![0.0f32; step];
+            let mut db = vec![0.0f32; h];
+            with_host32(&up.to_dtype(DType::F32)?, |ud| {
+                with_host32(&w_det, |w| {
+                    // `da @ W`
+                    let pack = pack_panels8(w, h, 0, h, h);
+                    for s in (0..t_len).rev() {
+                        let t = time(s);
+                        let at = t * step..(t + 1) * step;
+                        let da = &mut da_all[at.clone()];
+                        for (((d, &g), &later), &o) in da.iter_mut().zip(&ud[at.clone()]).zip(&dh).zip(&saved[at.clone()]) {
+                            let slope = if relu { f32::from(u8::from(o > 0.0)) } else { 1.0 - o * o };
+                            *d = (g + later) * slope;
+                        }
+                        for row in da.chunks(h.max(1)) {
+                            for (acc, &v) in db.iter_mut().zip(row) {
+                                *acc += v;
+                            }
+                        }
+                        panel_gemm(da, h, b, h, &pack, h, &mut dh, h);
+                    }
+                })
+            })??;
+            let dgi = Tensor::from_vec(da_all, &[t_len, b, h])?;
+            let dw = dgi.reshape(&[t_len * b, h])?.t()?.matmul(&h_prev_t)?;
+            let mut v = vec![Some(dgi), Some(dw)];
+            if has_bias {
+                v.push(Some(Tensor::from_vec(db, &[h])?));
+            }
+            v.push(Some(Tensor::from_vec(dh, &[b, h])?));
             Ok(v)
         }))
     }

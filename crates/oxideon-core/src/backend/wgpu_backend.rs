@@ -452,6 +452,31 @@ impl WgpuStorage {
             s.dtype = DType::C64;
             return Ok(s);
         }
+        // every dtype but C64 is stored as one f32 per element here, so a value f32 cannot hold would change without a word
+        // (2^24 + 1 comes back as 2^24, f64 0.1 as 0.10000000149, 1e300 as inf, a C128 without its imaginary part): refuse
+        // it. Uploads and host-computed results both pass here.
+        macro_rules! inexact {
+            ($v:expr) => {
+                $v.iter().find(|&&x| x as f32 as i128 != x as i128).map(|x| x.to_string())
+            };
+        }
+        let lossy = match cpu {
+            CpuStorage::I32(v) => inexact!(v),
+            CpuStorage::U32(v) => inexact!(v),
+            CpuStorage::I64(v) => inexact!(v),
+            CpuStorage::U64(v) => inexact!(v),
+            CpuStorage::F64(v) => v.iter().find(|&&x| !x.is_nan() && f64::from(x as f32) != x).map(|x| format!("{x:e}")),
+            CpuStorage::C128(_) => {
+                return Err(Error::Msg("wgpu stores tensors as f32 and cannot hold C128 tensors; use C64 or keep this tensor on the CPU".into()));
+            }
+            _ => None,
+        };
+        if let Some(x) = lossy {
+            return Err(Error::Msg(format!(
+                "wgpu stores tensors as f32 and cannot hold the {:?} value {x} exactly; keep this tensor on the CPU or cast it to f32",
+                cpu.dtype()
+            )));
+        }
         dev.check_bytes("GPU tensor", (cpu.len() as u64).saturating_mul(4))?;
         let layout = Layout::contiguous(vec![cpu.len()]);
         let data = cpu.to_vec::<f32>(&layout);

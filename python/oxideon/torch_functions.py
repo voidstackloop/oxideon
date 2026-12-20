@@ -66,7 +66,9 @@ def true_divide(input: Any, other: Any) -> _Tensor:
 
 def floor_divide(input: Any, other: Any) -> _Tensor:
     """Elementwise quotient rounded toward negative infinity."""
-    return _x(input).div(other, rounding_mode="floor")
+    from .tensor_methods import _fit_int_scalar
+    input, other = _fit_int_scalar(_x(input), other, "floor_divide")
+    return input.div(other, rounding_mode="floor")
 
 
 def pow(input: Any, exponent: Any) -> _Tensor:
@@ -199,6 +201,7 @@ def dist(input: Any, other: Any, p: float = 2) -> _Tensor:
 
 def unravel_index(indices: Any, shape: Sequence[int]) -> Tuple[_Tensor, ...]:
     """Flat indices -> a tuple of coordinate tensors (int64), one per dimension of `shape`."""
+    shape = (shape,) if isinstance(shape, (int, np.integer)) else tuple(shape)  # a bare int is a 1-d shape
     idx = np.asarray(indices.to_numpy() if isinstance(indices, _Tensor) else indices, dtype=np.int64)
     n = int(np.prod(shape)) if len(shape) else 1
     if idx.size and (idx.min() < -n or idx.max() >= n):

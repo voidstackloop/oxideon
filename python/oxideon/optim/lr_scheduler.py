@@ -458,8 +458,8 @@ class ReduceLROnPlateau(_SchedulerState):
         patience: int = 10,
         threshold: float = 1e-4,
         threshold_mode: str = "rel",
-        min_lr: Union[float, Sequence[float]] = 0.0,
         cooldown: int = 0,
+        min_lr: Union[float, Sequence[float]] = 0.0,
         eps: float = 1e-8,
     ):
         if factor >= 1.0 or factor <= 0.0:

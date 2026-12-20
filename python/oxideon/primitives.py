@@ -17,6 +17,7 @@ import time
 import numpy as np
 from ._contig import contig as _contig
 from .amp import _amp_state, _lower as _amp_lower
+from .oxideon import np_random_draw as _np_random_draw, np_random_normal as _np_random_normal
 
 from .oxideon import (
     Tensor as _Tensor,
@@ -37,6 +38,7 @@ from .oxideon import (
     tensordot as _native_tensordot,
     as_strided as _native_as_strided,
     grad as _native_grad,
+    _index_leading,
 )
 
 # This module defines tensor ops named any/all/sum/abs/round, which shadow the
@@ -1256,29 +1258,31 @@ def tensor(
             t.requires_grad_(True)
         return t
 
+    # `astype(..., copy=False)`: `_from_numpy` below copies once; a plain `astype` copied an array already of the target
+    # dtype into a fresh one first (0.6 ms of page faults for 4 MB)
     np_arr = np.asarray(data)
     target_dt = _normalize_dtype(dtype) if dtype is not None else None
     if target_dt is None:
         if np.issubdtype(np_arr.dtype, np.floating):
             target_dt = "f32"
-            np_arr = np_arr.astype(np.float32)
+            np_arr = np_arr.astype(np.float32, copy=False)
         elif np.issubdtype(np_arr.dtype, np.integer):
             # a numpy int32 / uint8 array keeps its type, as in the reference library; other integers become int64
             if isinstance(data, (np.ndarray, np.generic)) and np_arr.dtype in (np.int32, np.uint8):
                 target_dt = "i32" if np_arr.dtype == np.int32 else "u8"
             else:
                 target_dt = "i64"
-                np_arr = np_arr.astype(np.int64)
+                np_arr = np_arr.astype(np.int64, copy=False)
         elif np.issubdtype(np_arr.dtype, np.bool_):
             target_dt = "bool"
         elif np.issubdtype(np_arr.dtype, np.complexfloating):
             # complex data stays complex (the imaginary part was dropped with only a warning); complex64, as floats
             # default to float32
             target_dt = "c64"
-            np_arr = np_arr.astype(np.complex64)
+            np_arr = np_arr.astype(np.complex64, copy=False)
         else:
             target_dt = "f32"
-            np_arr = np_arr.astype(np.float32)
+            np_arr = np_arr.astype(np.float32, copy=False)
     else:
         dt_map = {
             "f32": np.float32, "f64": np.float64, "f16": np.float16,
@@ -1286,7 +1290,7 @@ def tensor(
             "c64": np.complex64, "c128": np.complex128,
         }
         if target_dt in dt_map:
-            np_arr = np_arr.astype(dt_map[target_dt])
+            np_arr = np_arr.astype(dt_map[target_dt], copy=False)
 
     t = _from_numpy(_contig(np_arr))
     if str(t.dtype) != target_dt:
@@ -1300,7 +1304,9 @@ def tensor(
 
 
 def as_tensor(data: Any, dtype: Optional[Any] = None, device: Optional[Any] = None) -> _Tensor:
-    """Converts data into a tensor sharing memory when possible."""
+    """Converts data into a tensor sharing memory when possible (a tensor needing no conversion is returned as is)."""
+    if dtype is None and device is None and isinstance(data, _Tensor):
+        return data
     return tensor(data, dtype=dtype, device=device)
 
 
@@ -1352,6 +1358,29 @@ def randn(*size: Any, generator: Any = None, dtype: Optional[Any] = None, device
     return t
 
 
+def _np_draw(kind: str, shape: Sequence[int] = (), low: int = 0, high: int = 0, q: float = 0.0, p: Any = None) -> Any:
+    """A Rust sampler run on NumPy's global MT19937 stream: NumPy's values for the same seed, without its temporaries.
+    `None` when another bit generator is installed."""
+    with np.random.mtrand._rand._bit_generator.lock:
+        state = np.random.get_state()
+        if state[0] != "MT19937":
+            return None
+        out, key, pos = _np_random_draw(state[1].tobytes(), state[2], kind, [int(v) for v in shape], low, high, q, p)
+        np.random.set_state((state[0], np.frombuffer(key, dtype=np.uint32), pos) + state[3:])
+    return out
+
+
+def _np_standard_normal(shape: Sequence[int]) -> Any:
+    """`np.random.standard_normal(shape).astype(np.float32)` as a Tensor, made in Rust on the same stream."""
+    with np.random.mtrand._rand._bit_generator.lock:
+        state = np.random.get_state()
+        if state[0] == "MT19937":
+            out, key, pos, has_gauss, cached = _np_random_normal(state[1].tobytes(), state[2], state[3], state[4], [int(v) for v in shape])
+            np.random.set_state((state[0], np.frombuffer(key, dtype=np.uint32), pos, has_gauss, cached))
+            return out
+    return _from_numpy(_contig(np.random.standard_normal(shape).astype(np.float32)))
+
+
 def rand(*size: Any, generator: Any = None, dtype: Optional[Any] = None, device: Optional[Any] = None,
          requires_grad: bool = False) -> _Tensor:
     """Samples values uniformly from the half-open interval [0, 1) (from `generator` when given)."""
@@ -1368,8 +1397,10 @@ def rand(*size: Any, generator: Any = None, dtype: Optional[Any] = None, device:
     # keep the bits the type holds exactly (11 for f16, 8 for bf16, 24 otherwise): the float64 draw rounded up to 1.0 in
     # f32 once in ~33M elements, in f16 / bf16 once in ~4000 / ~500
     q = {"f16": 2048.0, "bf16": 256.0}.get(dt, 16777216.0)
-    arr = (np.floor(np.random.uniform(0.0, 1.0, size=sh) * q) / q).astype(np.float32)
-    t = _from_numpy(_contig(arr))
+    t = _np_draw("uniform", sh, q=q)  # the draws of `uniform(0, 1)`, rounded down
+    if t is None:
+        u = np.asarray(np.random.random_sample(sh))
+        t = _from_numpy(_contig((np.floor(u * q) / q).astype(np.float32)))
     if dt != "f32":
         t = t.to_dtype(dt)
     if dev != "cpu":
@@ -1389,18 +1420,23 @@ def randint(
     requires_grad: bool = False,
 ) -> _Tensor:
     """Generates random integers uniformly distributed between low and high (from `generator` when given)."""
+    if isinstance(high, (tuple, list)):  # randint(high, size): it drew one number from [high, size) before
+        low, high, size = 0, low, high
     if high is None:
         high = low
         low = 0
     sh = list(size)
+    t = None
     if generator is not None:
         u = np.asarray(generator._uniform(int(np.prod(sh, dtype=np.int64)) if sh else 1), dtype=np.float64).reshape(sh)
-        arr = np.minimum(low + np.floor(u * (high - low)).astype(np.int64), high - 1)
-    else:
-        arr = np.random.randint(low, high, size=sh, dtype=np.int64)
+        t = _from_numpy(np.minimum(low + np.floor(u * (high - low)).astype(np.int64), high - 1))
+    elif 0 < high - low <= 2**32 and -(2**63) <= low and high < 2**63:
+        t = _np_draw("randint", sh, low=low, high=high)
+    if t is None:  # other ranges (and their errors) stay with NumPy
+        t = _from_numpy(np.random.randint(low, high, size=sh, dtype=np.int64))
     dt = _normalize_dtype(dtype) if dtype is not None else "i64"
     dev = _normalize_device(device)
-    t = _from_numpy(arr).to_dtype(dt).to_device(dev)
+    t = t.to_dtype(dt).to_device(dev)
     if requires_grad:
         t.requires_grad_(True)
     return t
@@ -1408,13 +1444,16 @@ def randint(
 
 def randperm(n: int, generator: Any = None, dtype: Optional[Any] = None, device: Optional[Any] = None) -> _Tensor:
     """Generates a random permutation of integers from 0 to n - 1 (from `generator` when given)."""
+    t = None
     if generator is not None:
-        arr = np.argsort(np.asarray(generator._uniform(n), dtype=np.float64), kind="stable").astype(np.int64)
-    else:
-        arr = np.random.permutation(n).astype(np.int64)
+        t = _from_numpy(np.argsort(np.asarray(generator._uniform(n), dtype=np.float64), kind="stable").astype(np.int64))
+    elif 0 <= n < 2**32:
+        t = _np_draw("permutation", [n])
+    if t is None:
+        t = _from_numpy(np.random.permutation(n).astype(np.int64))
     dt = _normalize_dtype(dtype) if dtype is not None else "i64"
     dev = _normalize_device(device)
-    return _from_numpy(arr).to_dtype(dt).to_device(dev)
+    return t.to_dtype(dt).to_device(dev)
 
 
 def full(
@@ -1434,6 +1473,11 @@ def full(
     dev = _normalize_device(device)
     if is_cx:
         t = _Tensor.zeros(sh, dtype=dt, device=dev) + fill_value
+    elif dt in ("f16", "bf16", "f32", "f64", "bool"):
+        # one fill: `zeros` plus `add_scalar` was two passes (5x the reference), and failed for bool
+        t = _Tensor.full(sh, float(fill_value), dtype=dt, device=dev)
+    elif isinstance(fill_value, int) and _bi.abs(fill_value) > 2 ** 53:
+        t = _from_numpy(np.full(sh, fill_value, np.int64)).to_dtype(dt).to_device(dev)  # an f64 fill rounded it
     else:
         t = _Tensor.zeros(sh, dtype=dt, device=dev).add_scalar(float(fill_value))
     if requires_grad:
@@ -1491,7 +1535,9 @@ def arange(
         with np.errstate(all="ignore"):
             t = _from_numpy(np.arange(start, end, step, dtype=np.float64))
     else:
-        t = _Tensor.arange(start, end, step)
+        # integer dtypes are generated from the f64 values: through float32, `arange` repeated and skipped values past 2^24
+        dt = None if dtype is None else _normalize_dtype(dtype)
+        t = _Tensor.arange(start, end, step, dtype=dt if dt in ("i64", "i32") else None)
     if dtype is not None:
         t = t.to_dtype(_normalize_dtype(dtype))
     if device is not None:
@@ -1511,9 +1557,12 @@ def linspace(
 ) -> _Tensor:
     """Generates linearly spaced coordinates across a closed boundary."""
     dt = _normalize_dtype(dtype)
-    arr = np.linspace(start, end, steps, dtype=np.float64 if dt in ("f64", "c128") else np.float32)
     dev = _normalize_device(device)
-    t = _from_numpy(arr).to_dtype(dt).to_device(dev)
+    if dt in ("f32", "f64", "i64", "i32") and isinstance(start, (int, float)) and isinstance(end, (int, float)) and steps >= 0:
+        t = _Tensor.linspace(float(start), float(end), steps, dtype=dt).to_device(dev)
+    else:
+        arr = np.linspace(start, end, steps, dtype=np.float64 if dt in ("f64", "c128") else np.float32)
+        t = _from_numpy(arr).to_dtype(dt).to_device(dev)
     if requires_grad:
         t.requires_grad_(True)
     return t
@@ -1528,10 +1577,12 @@ def eye(
 ) -> _Tensor:
     """Generates an identity or diagonal matrix."""
     cols = n if m is None else m
-    arr = np.eye(n, cols, dtype=np.float32)
     dt = _normalize_dtype(dtype)
     dev = _normalize_device(device)
-    t = _from_numpy(arr).to_dtype(dt).to_device(dev)
+    if cols == n and n >= 0:
+        t = _Tensor.eye(n).to_dtype(dt).to_device(dev)
+    else:
+        t = _from_numpy(np.eye(n, cols, dtype=np.float32)).to_dtype(dt).to_device(dev)
     if requires_grad:
         t.requires_grad_(True)
     return t
@@ -1547,6 +1598,10 @@ def diagonal(input: _Tensor, offset: int = 0, dim1: int = 0, dim2: int = 1) -> _
         raise IndexError(f"diagonal: dimension out of range (expected [{-ndim}, {ndim-1}])")
     if d1 == d2:
         raise ValueError(f"diagonal: dim1 and dim2 cannot be identical ({dim1}, {dim2})")
+    if not str(x.dtype).startswith("c"):
+        # a strided view of the same storage, as in the reference library: `x.diagonal().add_(eps)` changes `x` (the
+        # gathered copy below dropped every in-place write). Complex keeps the gather.
+        return x._diagonal_view(offset, d1, d2)
 
     # Permute so that d1 and d2 are at the trailing end
     other_dims = [i for i in range(ndim) if i not in (d1, d2)]
@@ -1669,7 +1724,7 @@ def outer(input: _Tensor, other: _Tensor) -> _Tensor:
     """Computes outer product of input and other."""
     x = input.reshape([-1, 1])
     y = other.reshape([1, -1])
-    return x @ y
+    return x * y  # a broadcast product: the k = 1 matmul it replaces took twice the time
 
 
 def mv(input: _Tensor, vec: _Tensor) -> _Tensor:
@@ -1922,6 +1977,16 @@ def cat(tensors: Sequence[_Tensor], dim: int = 0) -> _Tensor:
         raise RuntimeError("cat expects a non-empty sequence of tensors")
     import builtins
     tensors = list(tensors)
+    t0 = tensors[0]
+    if isinstance(t0, _Tensor) and t0.ndim >= 1:
+        # the common case (tensors of one dtype and rank) goes straight to the native kernel, which checks the shapes; the
+        # checks below cost as much as the copy of a 256x512 pair. On an error the full path raises the reference message.
+        dt, nd = t0.dtype, t0.ndim
+        if builtins.all(isinstance(t, _Tensor) and t.dtype == dt and t.ndim == nd for t in tensors):
+            try:
+                return _Tensor.cat(tensors, dim)
+            except Exception:
+                pass
     if builtins.all(isinstance(t, _Tensor) for t in tensors):
         # legacy empty 1-D tensors (shape (0,)) are skipped beside tensors of another rank, as in the reference library
         kept = [t for t in tensors if not (t.ndim == 1 and int(t.shape[0]) == 0)]
@@ -1972,6 +2037,11 @@ def stack(tensors: Sequence[_Tensor], dim: int = 0) -> _Tensor:
         raise RuntimeError("stack expects a non-empty sequence of tensors")
     import builtins
     tensors = list(tensors)
+    try:
+        # the native kernel checks dtype, device and shapes itself; the checks below cost more than stacking 64 rows
+        return _Tensor.stack(tensors, dim)
+    except Exception:
+        pass  # mixed dtypes, non-tensors, mismatches: the full path below
     if builtins.all(isinstance(t, _Tensor) for t in tensors) and len({str(t.dtype) for t in tensors}) > 1:
         from .tensor_methods import _common_dtype  # joined dtype, native (differentiable) path; see `cat`
         dt = _common_dtype(tensors)
@@ -2059,13 +2129,13 @@ def nonzero(input: _Tensor, as_tuple: bool = False) -> Union[_Tensor, Tuple[_Ten
     """Returns the indices of the non-zero elements of the input tensor."""
     if isinstance(input, _Tensor) and str(input.dtype) not in ("c64", "c128"):
         # native parallel scan (the NumPy round trip was 9x the reference, and a 0-d input raised)
-        from .oxideon import _nonzero
+        from .oxideon import _nonzero, _nonzero_split
+        if as_tuple and input.ndim > 0:
+            return tuple(_nonzero_split(input))
         out = _nonzero(input)
         if not as_tuple:
             return out
-        if input.ndim == 0:
-            return (_from_numpy(np.zeros(int(out.shape[0]), dtype=np.int64)),)
-        return tuple(out.select(1, d).contiguous() for d in range(input.ndim))
+        return (_from_numpy(np.zeros(int(out.shape[0]), dtype=np.int64)),)
     arr = _to_np(input)
     indices = np.nonzero(arr)
     if as_tuple:
@@ -2092,9 +2162,12 @@ def where(
             return v
         if ref is None:
             return tensor(v).to(cond.device) if str(cond.device) != "cpu" else tensor(v)
-        # a Python number takes the other operand's dtype (a float on an integer tensor gives float32)
+        # a Python number takes the other operand's dtype (a float on an integer tensor gives float32, an int on a bool
+        # tensor int64: it was cast to bool and 300 came back as True)
         floaty = ref.dtype in ("f16", "bf16", "f32", "f64")
         dt = ref.dtype if (floaty or not isinstance(v, float)) else "f32"
+        if dt == "bool" and not isinstance(v, (bool, np.bool_)):
+            dt = "i64"
         t = tensor(v, dtype=dt)
         return t.to(ref.device) if str(ref.device) != "cpu" else t
     a, b = operand(x), operand(y)
@@ -2140,7 +2213,7 @@ def _roll_axis(t: _Tensor, shift: int, d: int, n: int) -> _Tensor:
     k = shift % n
     if k == 0:
         return t.clone()
-    return cat([t.narrow(d, n - k, k), t.narrow(d, 0, n - k)], d)
+    return t._roll(k, d)
 
 
 def flip(input: _Tensor, dims: Union[int, Sequence[int]]) -> _Tensor:
@@ -2177,19 +2250,26 @@ def rot90(input: _Tensor, k: int = 1, dims: Sequence[int] = (0, 1)) -> _Tensor:
     rem = k % 4
     if rem == 0:
         return input.clone() if hasattr(input, "clone") else input
-    elif rem == 1:
-        return flip(input.transpose(d0, d1), [d0])
     elif rem == 2:
         return flip(input, [d0, d1])
-    else:
-        return flip(input.transpose(d0, d1), [d1])
+    # flip the plain input, then one tiled transposed copy (flipping a transposed view walked it column-wise)
+    return flip(input, [d1 if rem == 1 else d0]).transpose(d0, d1).contiguous()
 
 
 def repeat_interleave(input: _Tensor, repeats: Union[int, _Tensor, Sequence[int]], dim: Optional[int] = None) -> _Tensor:
     """Repeats elements of a tensor (differentiable: a gather of the repeated positions)."""
     x = input if dim is not None else input.reshape([-1])
+    if dim is not None and not -x.ndim <= dim < x.ndim:
+        raise IndexError(f"Dimension out of range (expected to be in range of [{-x.ndim}, {x.ndim - 1}], but got {dim})")
     d = 0 if dim is None else (dim if dim >= 0 else dim + x.ndim)
     n = int(x.shape[d])
+    if isinstance(repeats, (int, np.integer)) and not isinstance(repeats, bool) and repeats >= 1:
+        # one count for every element: a broadcast copy (an index of every output position plus a gather was 170x the reference)
+        if repeats == 1:
+            return x.clone()
+        shape = [int(v) for v in x.shape]
+        return x.unsqueeze(d + 1).expand(shape[: d + 1] + [int(repeats)] + shape[d + 1:]).reshape(
+            shape[:d] + [n * int(repeats)] + shape[d + 1:]).contiguous()  # the reshape can be a view of `x`
     reps = _to_np(repeats).astype(np.int64) if isinstance(repeats, _Tensor) else np.asarray(repeats, dtype=np.int64)
     if reps.ndim == 0 or reps.size == 1:
         reps = np.full(n, int(reps.reshape(-1)[0]), dtype=np.int64)
@@ -2200,17 +2280,15 @@ def repeat_interleave(input: _Tensor, repeats: Union[int, _Tensor, Sequence[int]
 
 
 def _repeat_tensor(x: _Tensor, reps: Sequence[int]) -> _Tensor:
-    """`Tensor.repeat` / `tile`: out[j] = x[j % size] along every dim, built from reshape + expand (differentiable)."""
+    """`Tensor.repeat` / `tile`: out[j] = x[j % size] along every dim (differentiable, always a buffer of its own)."""
     reps = [int(r) for r in reps]
     if len(reps) < x.ndim:
         raise RuntimeError("Number of dimensions of repeat dims can not be smaller than number of dimensions of tensor")
-    shape = [1] * (len(reps) - x.ndim) + [int(v) for v in x.shape]
-    inter, expanded, final = [], [], []
-    for r, n in zip(reps, shape):
-        inter += [1, n]
-        expanded += [r, n]
-        final.append(r * n)
-    return x.reshape(inter).expand(expanded).reshape(final)
+    if builtins.any(r < 0 for r in reps):
+        raise RuntimeError("Trying to create tensor with negative dimension")
+    if len(reps) > x.ndim:
+        x = x.reshape([1] * (len(reps) - x.ndim) + [int(v) for v in x.shape])
+    return x._repeat(reps)
 
 
 def _expand_index(index: _Tensor, dim: int, source: _Tensor) -> _Tensor:
@@ -2445,6 +2523,12 @@ def std(input: _Tensor, dim: Optional[int] = None, unbiased: bool = True, keepdi
     if correction is None or float(correction) in (0.0, 1.0):
         u = unbiased if correction is None else bool(float(correction))
         return input.std(dim=dim, unbiased=u, keepdim=keepdim)
+    dims = range(input.ndim) if dim is None else (dim if isinstance(dim, (list, tuple)) else (dim,))
+    n = 1
+    for d in dims:
+        n *= int(input.shape[d])
+    if n - float(correction) > 0:  # the biased std rescaled: `var(...).sqrt()` overflowed above 1.8e19 and under 1e-19
+        return input.std(dim=dim, unbiased=False, keepdim=keepdim) * (n / (n - float(correction))) ** 0.5
     return var(input, dim=dim, keepdim=keepdim, correction=correction).sqrt()
 
 
@@ -2660,6 +2744,11 @@ def select(input: _Tensor, dim: int, index: int) -> _Tensor:
 
 def take(input: _Tensor, index: _Tensor) -> _Tensor:
     """Returns a new tensor with the elements of input at the given flat indices (differentiable gather)."""
+    if isinstance(index, _Tensor) and str(index.dtype) == "i64" and str(index.device) == str(input.device):
+        try:  # `index_select` wraps negatives and checks bounds itself: no NumPy round trip (9x the reference when small)
+            return input.reshape([-1]).index_select(0, index.reshape([-1])).reshape(list(index.shape))
+        except RuntimeError:
+            pass  # the checks below raise the `IndexError`
     n = int(input.numel())
     idx = _to_np(index).astype(np.int64)
     if idx.size and (idx.min() < -n or idx.max() >= n):
@@ -2779,9 +2868,19 @@ def cumulative_trapezoid(y: _Tensor, x: Optional[_Tensor] = None, dx: float = 1.
 
 def heaviside(input: _Tensor, values: Union[_Tensor, float]) -> _Tensor:
     """Computes the Heaviside step function for each element in input."""
+    out = _heaviside(input, values)
+    return out if str(out.dtype) == str(input.dtype) else out.to_dtype(str(input.dtype))  # half / narrow-int input keeps its dtype
+
+
+def _heaviside(input: _Tensor, values: Union[_Tensor, float]) -> _Tensor:
+    host = _host_float_pair(input, values)
+    if host is not None:
+        # native selects (numpy on one thread was 60x the reference): `values` at 0, else 0 / 1 (NaN gives 0, as the reference); no gradient
+        x, v = host[0].detach(), host[1].detach()
+        return _native_where(x == 0, v, (x > 0).to_dtype(x.dtype))
     arr = _to_np(input)
     v = _to_np(values) if isinstance(values, _Tensor) else float(values)
-    res = np.heaviside(arr, v)
+    res = np.where(np.isnan(arr), 0, np.heaviside(arr, v))  # NaN gives 0 as the reference (numpy keeps NaN)
     return _from_numpy(_contig(res, dtype=input.to_numpy().dtype))
 
 
@@ -2814,6 +2913,9 @@ def logaddexp(input: _Tensor, other: _Tensor) -> _Tensor:
             b = b.to(a.device)
         if str(b.dtype) != str(a.dtype):
             b = b.to_dtype(a.dtype)
+        fused = a._logaddexp(b)  # one pass for plain f32 operands (the steps below are seven)
+        if fused is not None:
+            return fused
         same = a == b
         tied = (a + b) * 0.5 + math.log(2.0)
         apart = maximum(a, b) + ((a - b).abs() * -1.0).exp().log1p()
@@ -2879,11 +2981,25 @@ def _graft(value: np.ndarray, like: _Tensor, terms: Sequence[Tuple[Any, np.ndarr
     return _function_node(out, [t for t, _ in live], backward)
 
 
+def _host_float_pair(input: Any, other: Any) -> Optional[Tuple[_Tensor, _Tensor]]:
+    """`(input, other)` as CPU float32 / float64 tensors of one dtype (a Python float takes the tensor's dtype), or None."""
+    if not isinstance(input, _Tensor) or str(input.dtype) not in ("f32", "f64") or not str(input.device).startswith("cpu"):
+        return None
+    if isinstance(other, _Tensor):
+        return (input, other) if other.dtype == input.dtype and str(other.device).startswith("cpu") else None
+    if isinstance(other, (int, float)) and not isinstance(other, bool):
+        return input, _from_numpy(np.array(other, dtype=np.float32 if str(input.dtype) == "f32" else np.float64))
+    return None
+
+
 def copysign(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
     """Creates a new floating-point tensor with the magnitude of input and the sign of other. The gradient reaches
     `input` (+-1, 0 at input == 0, as the reference library); it used to be dropped."""
     from .tensor_methods import _promote_binary
     input, other = _promote_binary(input, other, floating=True)
+    host = _host_float_pair(input, other)
+    if host is not None:
+        return host[0].copysign(host[1])  # native, same gradients (the numpy path was 130x the reference)
     a = _to_np(input)
     b = _to_np(other) if isinstance(other, _Tensor) else float(other)
     res = np.copysign(a, b)
@@ -2896,6 +3012,13 @@ def copysign(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
 
 
 def _fminmax(input: Any, other: Any, take_input: Callable[[np.ndarray, np.ndarray], np.ndarray], np_fn: Callable) -> _Tensor:
+    from . import is_grad_enabled
+    host = _host_float_pair(input, other)
+    if host is not None and not (is_grad_enabled() and (host[0].requires_grad or host[1].requires_grad)):
+        # native selects (numpy on one thread was 8x the reference): a NaN loses unless both are NaN
+        x, y = host
+        chosen = (x > y) if np_fn is np.fmax else (x < y)
+        return _native_where(chosen | (y != y), x, y)
     a, b = np.asarray(_to_np(input)), np.asarray(_to_np(other))
     value = np_fn(a, b)
     if not isinstance(input, _Tensor) and not isinstance(other, _Tensor):
@@ -2941,7 +3064,9 @@ def _device_float_pair(input: Any, other: Any):
 def fmod(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
     """Remainder of truncated division (the sign of `input`), exact. Gradient 1 to `input` and -trunc(input / other)
     to `other`, as the reference library (it used to be dropped)."""
-    from .tensor_methods import _promote_binary
+    from .tensor_methods import _promote_binary, _fit_int_scalar
+    if isinstance(input, _Tensor):
+        input, other = _fit_int_scalar(input, other, "fmod")
     input, other = _promote_binary(input, other, floating=False)
     if isinstance(input, _Tensor) and input.dtype in ("i64", "i32", "i16", "i8", "u8") and (
             isinstance(other, (int, np.integer)) and not isinstance(other, bool)
@@ -2953,6 +3078,11 @@ def fmod(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
             b = None
         if b is not None:
             return input.fmod(b)
+    host = _host_float_pair(input, other)
+    if host is not None:
+        # CPU float tensors: the same exact kernel as on a GPU, with the same gradients (numpy on one thread plus a graph graft
+        # was 55-75x the reference)
+        return host[0].fmod(host[1])
     native = _device_float_pair(input, other)
     if native is not None:
         # GPU float tensors: the native kernel on the device, with the same gradients (this returned a CPU tensor)
@@ -2971,7 +3101,9 @@ def fmod(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
 def remainder(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
     """Python-style remainder (the sign of `other`), exact. Gradient 1 to `input` and -floor(input / other) to
     `other`, as the reference library (it used to be dropped)."""
-    from .tensor_methods import _promote_binary
+    from .tensor_methods import _promote_binary, _fit_int_scalar
+    if isinstance(input, _Tensor):
+        input, other = _fit_int_scalar(input, other, "remainder")
     input, other = _promote_binary(input, other, floating=False)
     if isinstance(input, _Tensor) and input.dtype in ("i64", "i32", "i16", "i8", "u8") and (
             isinstance(other, (int, np.integer)) and not isinstance(other, bool)
@@ -2983,6 +3115,11 @@ def remainder(input: _Tensor, other: Union[_Tensor, float]) -> _Tensor:
             b = None
         if b is not None:
             return input.remainder(b)
+    host = _host_float_pair(input, other)
+    if host is not None:
+        # CPU float tensors: the same exact kernel as on a GPU, with the same gradients (numpy on one thread plus a graph graft
+        # was 55-75x the reference)
+        return host[0].remainder(host[1])
     native = _device_float_pair(input, other)
     if native is not None:
         # GPU float tensors: the native kernel on the device, with the same gradients (this returned a CPU tensor)
@@ -3006,13 +3143,16 @@ def _on_device_of(t: _Tensor, like: _Tensor) -> _Tensor:
 
 def bucketize(input: _Tensor, boundaries: _Tensor, out_int32: bool = False, right: bool = False) -> _Tensor:
     """Returns the indices of the buckets to which each value in the input belongs."""
-    arr = _to_np(input)
-    b = _to_np(boundaries)
-    # the reference library's `right` is searchsorted's side; np.digitize's `right` means the opposite, so a value
-    # equal to a boundary landed in the wrong bucket in both modes
-    res = np.searchsorted(b, arr, side="right" if right else "left")
-    dtype = np.int32 if out_int32 else np.int64
-    return _on_device_of(_from_numpy(_contig(res, dtype=dtype)), input)
+    # the reference library's `right` is searchsorted's side (np.digitize's `right` means the opposite); the native search
+    # is ~20x faster than the numpy one it replaces (the boundaries must be 1-D, as in the reference library)
+    # lists and NumPy arrays are accepted too; `order="C"` keeps a 0-d input 0-d
+    if not isinstance(boundaries, _Tensor):
+        boundaries = _from_numpy(np.asarray(boundaries, order="C"))
+    if not isinstance(input, _Tensor):
+        input = _from_numpy(np.asarray(input, order="C"))
+    if boundaries.ndim != 1:
+        raise RuntimeError("bucketize: boundaries tensor must be 1 dimension")
+    return searchsorted(boundaries, input, out_int32=out_int32, right=right)
 
 
 def searchsorted(sorted_sequence: _Tensor, values: _Tensor, out_int32: bool = False, right: bool = False, side: str = "left",
@@ -3022,6 +3162,8 @@ def searchsorted(sorted_sequence: _Tensor, values: _Tensor, out_int32: bool = Fa
     dimension; the result then indexes that sorted order (as in the reference library and numpy)."""
     if side not in ("left", "right"):
         raise ValueError(f"side must be 'left' or 'right', got {side!r}")
+    if not isinstance(values, _Tensor):  # a Python number: one query, a 0-d result
+        values = _from_numpy(np.array(values)).to_dtype(str(sorted_sequence.dtype))
     if sorter is not None:
         sorter_t = sorter if isinstance(sorter, _Tensor) else _from_numpy(np.asarray(sorter, dtype=np.int64))
         if list(sorter_t.shape) != list(sorted_sequence.shape):
@@ -3100,7 +3242,7 @@ def median(input: _Tensor, dim: Optional[int] = None, keepdim: bool = False) -> 
     # Pure delegation (no legacy validation shell): the old numpy shim
     # averaged even counts and misindexed NaN rows; the native kernel takes
     # the reference library's lower middle and propagates the first NaN.
-    if dim is None and input.numel() == 0:  # the reference gives NaN for an empty input (it raised)
+    if dim is None and input.numel() == 0 and str(input.dtype)[0] not in "fb":  # floats: native NaN with a gradient
         return full([], float("nan"), dtype=input.dtype)
     return input.median(dim=dim, keepdim=keepdim)
 
@@ -3109,7 +3251,7 @@ def nanmedian(input: _Tensor, dim: Optional[int] = None, keepdim: bool = False) 
     """Returns the median of values in input, ignoring NaN values."""
     # Pure delegation (no legacy validation shell): with dim this returns a
     # (values, indices) tuple; empty reductions over a dim raise RuntimeError, an empty full reduction is NaN.
-    if dim is None and input.numel() == 0:
+    if dim is None and input.numel() == 0 and str(input.dtype)[0] not in "fb":
         return full([], float("nan"), dtype=input.dtype)
     return input.nanmedian(dim=dim, keepdim=keepdim)
 
@@ -3159,6 +3301,19 @@ def _same_dtype(t: _Tensor, like: _Tensor) -> _Tensor:
 def unique_consecutive(input: _Tensor, return_inverse: bool = False, return_counts: bool = False, dim: Optional[int] = None) -> Union[_Tensor, Tuple[_Tensor, ...]]:
     """Eliminates all but the first element from every consecutive group of equivalent elements (of equal slices
     along `dim` when given). `inverse` has the input's shape without `dim` and `(size(dim),)` with it."""
+    if dim is None and isinstance(input, _Tensor) and str(input.dtype) not in ("c64", "c128") and input.numel() > 0:
+        # native neighbour compare and mask select (the NumPy route below copied the input twice and boolean-indexed it)
+        flat = input.detach().reshape([-1])
+        n = int(flat.numel())
+        keep = cat([_from_numpy(np.ones(1, dtype=bool)).to(flat.device), flat.narrow(0, 1, n - 1) != flat.narrow(0, 0, n - 1)], 0)
+        results = [flat.masked_select(keep)]
+        if return_inverse:
+            results.append((keep.to_dtype("i64").cumsum(0) - 1).reshape(list(input.shape)))
+        if return_counts:
+            starts = nonzero(keep, as_tuple=True)[0]
+            end = _from_numpy(np.array([n], dtype=np.int64)).to(flat.device)
+            results.append(cat([starts.narrow(0, 1, int(starts.numel()) - 1), end], 0) - starts)
+        return results[0] if len(results) == 1 else tuple(results)
     arr = _to_np(input)
     if dim is None:
         rows = arr.reshape(-1, 1)
@@ -3521,7 +3676,10 @@ class ComplexTensor:
         return atan2(self._imag, self._real)
 
     def numpy(self) -> np.ndarray:
-        return self._real.to_numpy() + 1j * self._imag.to_numpy()
+        re, im = self._real.to_numpy(), self._imag.to_numpy()
+        out = np.empty(re.shape, dtype=np.result_type(re.dtype, np.complex64))
+        out.real, out.imag = re, im  # `re + 1j * im` turned an infinite `im` into a NaN real part (inf * 1j)
+        return out
 
     def to_numpy(self) -> np.ndarray:
         return self.numpy()
@@ -3975,14 +4133,12 @@ def _patch_tensor():
         idx_items = []
         for it in items:
             if _is_array_index(it):
-                arr = _as_index_array(it)
-                if arr.dtype == bool:
-                    idx_items.extend(np.nonzero(arr))  # a k-d mask consumes k dims
-                else:
-                    idx_items.append(arr)
+                idx_items.append(_as_index_array(it))
             else:
                 idx_items.append(it)
-        consumed = _builtin_sum(1 for it in idx_items if it is not None and it is not Ellipsis)
+        def is_mask(it):
+            return isinstance(it, np.ndarray) and it.dtype == bool and it.ndim > 0
+        consumed = _builtin_sum(it.ndim if is_mask(it) else 1 for it in idx_items if it is not None and it is not Ellipsis)
         if _builtin_sum(1 for it in idx_items if it is Ellipsis) > 1:
             raise IndexError("an index can only have a single ellipsis ('...')")
         if consumed > x.ndim:
@@ -3995,6 +4151,19 @@ def _patch_tensor():
                 expanded.append(it)
         if not _builtin_any(it is Ellipsis for it in idx_items):
             expanded.extend([slice(None)] * (x.ndim - consumed))
+        # a k-d mask consumes k dims, which it must match exactly (a short mask after `...` silently picked a subset)
+        at, parts = 0, []
+        for it in expanded:
+            if is_mask(it):
+                covered = tuple(int(s) for s in x.shape[at:at + it.ndim])
+                if it.shape != covered:
+                    raise IndexError(f"the shape of the mask {list(it.shape)} does not match the indexed dimensions {list(covered)}")
+                parts.extend(np.nonzero(it))
+                at += it.ndim
+            else:
+                parts.append(np.nonzero(it)[0] if isinstance(it, np.ndarray) and it.dtype == bool else it)
+                at += it is not None
+        expanded = parts
         y, cur, adv = x, 0, []
         for it in expanded:
             if it is None:
@@ -4019,6 +4188,14 @@ def _patch_tensor():
             if arr.size and (arr.min() < -n or arr.max() >= n):
                 raise IndexError(f"index {int(arr.max() if arr.max() >= n else arr.min())} is out of bounds for dimension {d} with size {n}")
             arrs.append(np.where(arr < 0, arr + n, arr))
+        if len(dims) == 1:
+            # one index array: select along its own axis (moving it to the front and back transposed the whole tensor)
+            d, arr = dims[0], arrs[0]
+            out = y.index_select(d, _Tensor.from_numpy(_contig(arr.reshape(-1))))
+            if arr.ndim != 1:
+                shape = list(y.shape)
+                out = out.reshape(shape[:d] + list(arr.shape) + shape[d + 1:])
+            return out
         arrs = np.broadcast_arrays(*arrs)
         bshape = arrs[0].shape
         lin = np.ravel_multi_index(tuple(arrs), tuple(sizes)) if arrs[0].size else np.zeros(bshape, dtype=np.int64)
@@ -4042,7 +4219,33 @@ def _patch_tensor():
             return int(it) if isinstance(it, np.integer) else it
         return tuple(one(it) for it in key) if isinstance(key, tuple) else one(key)
 
+    _FULL_SLICE = slice(None)
+
     def _tensor_getitem(self, key):
+        if type(key) is _Tensor and key.ndim == 1 and self.ndim >= 1 and str(key.dtype) == "i64":
+            # `x[idx]` with one 1-D integer tensor: the native row gather (negative indices wrap, as in the reference
+            # library); anything it refuses, such as an out-of-range index, takes the general path below for its error
+            try:
+                return self.index_select(0, key)
+            except RuntimeError:
+                pass
+        if type(key) is tuple and len(key) <= self.ndim:
+            # `x[:, i]`, `x[:, :, i, :]`: one 1-D integer tensor among full slices is a native select along its axis (the
+            # general path's NumPy round trip was twice the gather itself)
+            at = [n for n, it in enumerate(key) if type(it) is _Tensor]
+            if len(at) == 1 and key[at[0]].ndim == 1 and str(key[at[0]].dtype) == "i64" \
+                    and builtins.all(type(it) is slice and it == _FULL_SLICE for n, it in enumerate(key) if n != at[0]):
+                try:
+                    return self.index_select(at[0], key[at[0]])
+                except RuntimeError:
+                    pass
+        if type(key) is tuple and 1 < len(key) <= self.ndim and builtins.all(type(it) is _Tensor and str(it.dtype) in ("i64", "i32") for it in key):
+            # `x[i, j]` with integer tensors on the leading dims: the rows they name gathered natively (the NumPy
+            # bounds check and ravel_multi_index were 7x the reference); an out-of-range index takes the general path for its error
+            try:
+                return _index_leading(self, list(key))
+            except RuntimeError:
+                pass
         key = _np_scalar_key(key)
         items = key if isinstance(key, tuple) else (key,)
         if _builtin_any(type(it) is bool for it in items):
@@ -4083,10 +4286,11 @@ def _patch_tensor():
         if _setitem_native(self, key, value):
             return
         arr = self.to_numpy().copy()
-        if isinstance(key, tuple) and _builtin_any(_is_array_index(it) for it in key)                 and _builtin_any(isinstance(it, (int, np.integer)) and not isinstance(it, (bool, np.bool_)) for it in key):
-            # an integer next to index arrays is a plain select here (as in __getitem__ and the differentiable path), unlike
-            # NumPy, which treats it as one more index array and moves the broadcast dims to the front: write through the
-            # flat positions the same key reads
+        if isinstance(key, tuple) and _builtin_any(_is_array_index(it) for it in key)                 and _builtin_any(it is Ellipsis or (isinstance(it, (int, np.integer)) and not isinstance(it, (bool, np.bool_)))
+                                 for it in key):
+            # an integer next to index arrays is a plain select here (as in __getitem__ and the differentiable path), and an
+            # `...` covering no dims does not separate them, unlike NumPy, which moves the broadcast dims to the front in
+            # both cases: write through the flat positions the same key reads
             grid = np.arange(arr.size, dtype=np.int64).reshape(arr.shape)
             pos = _tensor_getitem(_from_numpy(grid), key).to_numpy()
             vals = value.to_numpy() if isinstance(value, _Tensor) else value
@@ -4141,6 +4345,8 @@ def _patch_tensor():
         new = snap.reshape([-1]).scatter(0, pos.reshape([-1]), v.reshape([-1])).reshape(list(self.shape))
         self._adopt(new)
 
+    _SETITEM_INT_RANGE = {"i64": (-(1 << 53), 1 << 53), "i32": (-(1 << 31), (1 << 31) - 1), "i16": (-32768, 32767), "i8": (-128, 127), "u8": (0, 255)}
+
     def _setitem_native(self, key, value) -> bool:
         """The common writes without a NumPy round trip (the general path copies the whole tensor to NumPy and back):
         `x[mask] = scalar` with a same-shape boolean mask, and `x[basic index] = value` with int / positive-step slice /
@@ -4152,10 +4358,27 @@ def _patch_tensor():
         elif isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, (bool, np.bool_)):
             if str(self.device) != "cpu":
                 return False
-            vt = tensor(value).to_dtype(str(self.dtype))
+            dt = str(self.dtype)
+            # an integer inside the dtype's range fills exactly through a float; outside it the value wraps (`u8[...] = -2` is
+            # 254), which the cast path below does
+            lo, hi = _SETITEM_INT_RANGE.get(dt, (1, 0))
+            if dt in ("f32", "f64", "f16", "bf16") or (isinstance(value, (int, np.integer)) and lo <= int(value) <= hi):
+                vt = _Tensor.full([], float(value), dtype=dt)  # a direct 0-d fill (building it through `tensor` took ~5 us)
+            else:
+                vt = tensor(value).to_dtype(dt)
         else:
             return False
         if isinstance(key, _Tensor):
+            if str(key.dtype) in ("i64", "i32") and key.ndim == 1 and self.ndim >= 1 and str(self.device) == str(key.device) == "cpu":
+                # `x[idx] = rows` is `index_copy` along dim 0 (the last repeat wins, as NumPy); anything it refuses (an
+                # index out of range, a value that only NumPy broadcasts) takes the general path and its error message
+                shape = [key.shape[0], *self.shape[1:]]
+                try:
+                    src = vt if list(vt.shape) == shape else vt.expand(shape).contiguous()
+                    self.assign(self.index_copy(0, key.to_dtype("i64"), src))
+                except Exception:
+                    return False
+                return True
             if str(key.dtype) != "bool" or tuple(key.shape) != tuple(self.shape) or vt.numel() != 1:
                 return False
             self.assign(_native_where(key, vt.reshape([]), self))
@@ -4175,10 +4398,9 @@ def _patch_tensor():
         return True
 
     def _unbind(self, dim: int = 0):
-        arr = self.to_numpy()
-        d = dim if dim >= 0 else len(arr.shape) + dim
-        n = arr.shape[d]
-        return tuple(self.select(d, i) for i in range(n))
+        shape = tuple(self.shape)  # not `to_numpy().shape`, which copied the whole tensor
+        d = dim if dim >= 0 else len(shape) + dim
+        return tuple(self.select(d, i) for i in range(shape[d]))
     _Tensor.unbind = _unbind
 
     def _type(self, dtype=None):
@@ -4240,8 +4462,8 @@ def _patch_tensor():
         # an open side is unbounded: the old +-1e30 sentinels clamped 1e35 to 1e30 in `x.clamp(min=0)`
         min_val = -math.inf if min is None else float(min)
         max_val = math.inf if max is None else float(max)
-        if min_val > max_val or math.isnan(min_val) or math.isnan(max_val):
-            raise RuntimeError(f"clamp requires min <= max and no NaN bound, got min = {min}, max = {max}")
+        if math.isnan(min_val) or math.isnan(max_val):
+            raise RuntimeError(f"clamp requires no NaN bound, got min = {min}, max = {max}")
         return orig_clamp(self, min_val, max_val)
     _Tensor.clamp = _tensor_clamp
 
@@ -4334,6 +4556,8 @@ def _patch_tensor():
     def _copy_inplace(self, src):
         if not isinstance(src, _Tensor):
             src = tensor(src, dtype=self.dtype, device=self.device)
+        if list(src.shape) != list(self.shape):
+            src = src.expand(list(self.shape))  # `src` broadcasts to `self`, as in the reference library (it raised)
         self.assign(src.to(device=self.device, dtype=self.dtype))
         return self
     _Tensor.copy_ = _copy_inplace
@@ -4576,20 +4800,22 @@ def unbind(input: _Tensor, dim: int = 0) -> Tuple[_Tensor, ...]:
     return input.unbind(dim=dim)
 
 
+def _native_state(layer: Any):
+    """The instance attributes of a native layer (`training`, hooks, parametrizations, options, anything the user set)
+    travel with a copy; the reducers used to rebuild a bare layer."""
+    return dict(layer.__dict__) or None
+
+
 def _reconstruct_linear(in_features: int, out_features: int, has_bias: bool, weight: Any, bias: Any):
     from .oxideon import Linear as _NativeLinear
-    l = _NativeLinear(in_features, out_features, has_bias)
-    l.weight = weight
-    if has_bias and bias is not None:
-        l.bias = bias
-    return l
+    return _NativeLinear._from_state(weight, bias if has_bias else None)
 
 
 def _reduce_linear(l: Any):
     w = l.weight
     b = l.bias
     has_bias = b is not None
-    return (_reconstruct_linear, (w.shape[1], w.shape[0], has_bias, w, b))
+    return (_reconstruct_linear, (w.shape[1], w.shape[0], has_bias, w, b), _native_state(l))
 
 
 def _reconstruct_conv2d(in_channels: int, out_channels: int, kernel_size: int, stride: int, padding: int, weight: Any, bias: Any):
@@ -4608,15 +4834,13 @@ def _reduce_conv2d(c: Any):
     return (_reconstruct_conv2d, (in_c, out_c, k_h, 1, 0, w, b))
 
 
-def _reconstruct_embedding(num_embeddings: int, embedding_dim: int, weight: Any):
+def _reconstruct_embedding(num_embeddings: int, embedding_dim: int, weight: Any, padding_idx: Optional[int] = None):
     from .oxideon import Embedding as _NativeEmbedding
-    emb = _NativeEmbedding(num_embeddings, embedding_dim)
-    emb.weight = weight
-    return emb
+    return _NativeEmbedding._from_state(weight, padding_idx)
 
 
 def _reduce_embedding(emb: Any):
-    return (_reconstruct_embedding, (emb.num_embeddings, emb.embedding_dim, emb.weight))
+    return (_reconstruct_embedding, (emb.num_embeddings, emb.embedding_dim, emb.weight, emb.padding_idx), _native_state(emb))
 
 
 def _reconstruct_layernorm(normalized_shape: int, weight: Any, bias: Any):
@@ -4634,22 +4858,24 @@ def _reduce_layernorm(ln: Any):
     return (_reconstruct_layernorm, (shape, ln.weight, ln.bias))
 
 
-def _reconstruct_dropout(p: float = 0.5):
+def _reconstruct_dropout(p: float = 0.5, inplace: bool = False, training: bool = True):
     from .oxideon import Dropout as _NativeDropout
-    return _NativeDropout(p)
+    layer = _NativeDropout(p, inplace)
+    layer.train(training)  # the native layer holds its own mode flag
+    return layer
 
 
 def _reduce_dropout(d: Any):
-    return (_reconstruct_dropout, (0.5,))
+    return (_reconstruct_dropout, (d.p, d.inplace, bool(d.__dict__.get("training", True))), _native_state(d))
 
 
-def _reconstruct_relu():
+def _reconstruct_relu(inplace: bool = False):
     from .oxideon import ReLU as _NativeReLU
-    return _NativeReLU()
+    return _NativeReLU(inplace)
 
 
 def _reduce_relu(r: Any):
-    return (_reconstruct_relu, ())
+    return (_reconstruct_relu, (r.inplace,), _native_state(r))
 
 
 def _register_native_pickle_handlers():
@@ -4751,6 +4977,8 @@ def cov(
 
 
 def _cov_matrix(x: _Tensor, correction: int) -> _Tensor:
+    if str(x.dtype) in ("bool", "u8", "i8", "i16", "i32", "i64"):
+        x = x.to_dtype("f32")  # an integer mean truncated; the reference gives a float32 result
     n_obs = x.shape[1]
     denom = max(0.0, float(n_obs - correction))
     mean = x.mean(dim=1, keepdim=True)
@@ -4853,8 +5081,17 @@ def flipud(input: _Tensor) -> _Tensor:
 def repeat_interleave(input: _Tensor, repeats: Union[int, _Tensor, Sequence[int]], dim: Optional[int] = None) -> _Tensor:
     """Repeats elements of a tensor (differentiable: a gather of the repeated positions)."""
     x = input if dim is not None else input.reshape([-1])
+    if dim is not None and not -x.ndim <= dim < x.ndim:
+        raise IndexError(f"Dimension out of range (expected to be in range of [{-x.ndim}, {x.ndim - 1}], but got {dim})")
     d = 0 if dim is None else (dim if dim >= 0 else dim + x.ndim)
     n = int(x.shape[d])
+    if isinstance(repeats, (int, np.integer)) and not isinstance(repeats, bool) and repeats >= 1:
+        # one count for every element: a broadcast copy (an index of every output position plus a gather was 170x the reference)
+        if repeats == 1:
+            return x.clone()
+        shape = [int(v) for v in x.shape]
+        return x.unsqueeze(d + 1).expand(shape[: d + 1] + [int(repeats)] + shape[d + 1:]).reshape(
+            shape[:d] + [n * int(repeats)] + shape[d + 1:]).contiguous()  # the reshape can be a view of `x`
     reps = _to_np(repeats).astype(np.int64) if isinstance(repeats, _Tensor) else np.asarray(repeats, dtype=np.int64)
     if reps.ndim == 0 or reps.size == 1:
         reps = np.full(n, int(reps.reshape(-1)[0]), dtype=np.int64)
@@ -4954,6 +5191,11 @@ _Tensor.addr = lambda self, vec1, vec2, beta=1.0, alpha=1.0: addr(self, vec1, ve
 def index_copy(input: _Tensor, dim: int, index: _Tensor, source: _Tensor) -> _Tensor:
     """Copies elements of source into input along dimension dim according to the indices in index (differentiable)."""
     d = dim if dim >= 0 else input.ndim + dim
+    want = list(input.shape)
+    if isinstance(index, _Tensor) and index.ndim == 1 and 0 <= d < input.ndim and str(index.dtype) in ("i64", "i32"):
+        want[d] = index.shape[0]
+        if str(input.device) == "cpu" and str(source.device) == "cpu" and source.dtype == input.dtype and list(source.shape) == want:
+            return input._index_copy(d, index if str(index.dtype) == "i64" else index.to_dtype("i64"), source)
     return input.scatter(d, _expand_index(index, d, source), source)
 
 
@@ -5033,6 +5275,11 @@ def masked_select(input: _Tensor, mask: _Tensor) -> _Tensor:
 
 def diag_embed(input: _Tensor, offset: int = 0, dim1: int = -2, dim2: int = -1) -> _Tensor:
     """Creates a tensor whose diagonals of 2D planes are filled by input (differentiable scatter)."""
+    if offset == 0 and dim1 == -2 and dim2 == -1:
+        from .oxideon import _diag_embed
+        direct = _diag_embed(input)  # the diagonals written straight into zeroed blocks (float32 / float64, differentiable)
+        if direct is not None:
+            return direct
     batch = [int(v) for v in input.shape[:-1]]
     d_len = int(input.shape[-1])
     n = d_len + _builtin_abs(offset)
@@ -5251,9 +5498,17 @@ _Tensor.bernoulli_ = _bernoulli_inplace
 def bernoulli(input: _Tensor, *, generator: Any = None, out: Optional[_Tensor] = None) -> _Tensor:
     """Samples from a Bernoulli distribution with parameter given by input."""
     inp = input if isinstance(input, _Tensor) else tensor(input)
-    p = inp.to_numpy()
-    arr = np.random.binomial(1, p).astype(p.dtype)
-    res = _from_numpy(_contig(arr))
+    # the draws of `np.random.binomial(1, p)` (one uniform per element, by inversion), so a seed gives the values it always did
+    res = None
+    if str(inp.dtype) in ("f32", "f64") and str(inp.device) == "cpu":
+        res = _np_draw("bernoulli", p=inp)
+    if res is None:
+        p = inp.to_numpy()
+        q = p.astype(np.float64)
+        if not ((q >= 0) & (q <= 1)).all():
+            raise ValueError("bernoulli: p < 0, p > 1 or p is NaN")
+        u = np.random.random_sample(q.shape)
+        res = _from_numpy(_contig(np.where(q <= 0.5, u > 1.0 - q, u <= q).astype(p.dtype)))
     if out is not None:
         out.assign(res)
         return out

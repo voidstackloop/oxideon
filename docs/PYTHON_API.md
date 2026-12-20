@@ -1,7 +1,7 @@
 # Oxideon Python API Reference Manual
 
 **Package:** `oxideon`  
-**Version:** `0.1.1`  
+**Version:** `0.2.0`  
 **Python Compatibility:** Python $\ge 3.9$ (`abi3`)  
 **Public Symbols:** 2,996 public symbols (5,946 typed signatures)
 
@@ -773,6 +773,7 @@ Extended operators, factorizations, special functions, layers, optimizers, and s
   1-based pivots and `lu_solve` expects them.
 - **`ox.special`:** `hermite_polynomial_he`, `shifted_chebyshev_polynomial_t/u/v/w`, `modified_bessel_i0`, `modified_bessel_i1`.
 - **`ox.fft`:** `hfft2`, `hfftn`, `ihfft2`, `ihfftn` (complex values as a trailing (real, imag) dimension, like the rest of `ox.fft`).
+- **`ox.fft` inputs:** `fft`, `fft2` and `fftn` read a real input as a real signal; pass complex data as c64 / c128, a `ComplexTensor`, or `ox.fft.view_as_complex(pairs)`. Inverse and Hermitian transforms also read (real, imag) pairs.
 - **`ox.nn`:** `MaxPool1d/2d/3d` and `AdaptiveMaxPool1d/2d/3d` with the new options, `LPPool3d`, `LazyConv1d`, `LazyConv3d`,
   `LazyConvTranspose1d/2d/3d`, `CrossMapLRN2d`, `StateBuffer` (`self.stats = nn.StateBuffer(t)` registers a buffer),
   `PendingWeight` / `PendingBuffer` / `is_lazy`, `RNNCellBase`, `LinearCrossEntropyLoss`, and the deprecated

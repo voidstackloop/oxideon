@@ -95,7 +95,28 @@ pub fn from_numpy_impl(
     } else {
         ndarray.getattr("shape")?.extract()?
     };
-    let dtype_name: String = ndarray.getattr("dtype")?.getattr("name")?.extract()?;
+    // numpy's `dtype.name` is a Python-level property (about 3 us a call, a third of a small tensor's creation); `kind` and
+    // `itemsize` are plain attributes, so the common dtypes are named from those and the rest still ask `name`
+    let dt_obj = ndarray.getattr("dtype")?;
+    let kind: String = dt_obj.getattr("kind")?.extract()?;
+    let itemsize: usize = dt_obj.getattr("itemsize")?.extract()?;
+    let dtype_name: String = match (kind.as_str(), itemsize) {
+        ("f", 4) => "float32".into(),
+        ("f", 8) => "float64".into(),
+        ("f", 2) => "float16".into(),
+        ("i", 8) => "int64".into(),
+        ("i", 4) => "int32".into(),
+        ("i", 2) => "int16".into(),
+        ("i", 1) => "int8".into(),
+        ("u", 1) => "uint8".into(),
+        ("u", 2) => "uint16".into(),
+        ("u", 4) => "uint32".into(),
+        ("u", 8) => "uint64".into(),
+        ("b", 1) => "bool".into(),
+        ("c", 8) => "complex64".into(),
+        ("c", 16) => "complex128".into(),
+        _ => dt_obj.getattr("name")?.extract()?,
+    };
     let dev = parse_device(device)?;
 
     // `dtype.name` drops the byte order, so a big-endian array would silently decode to

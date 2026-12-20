@@ -21,7 +21,19 @@ impl Tensor {
         let batch: Vec<usize> = self.shape()[..nd - 2].to_vec();
         let b: usize = batch.iter().product();
         if b == 0 {
-            return Err(Error::Msg("batched linear algebra: empty batch".into()));
+            // an empty batch gives empty outputs; one identity matrix tells their shapes and dtypes
+            let (m, n) = (self.shape()[nd - 2], self.shape()[nd - 1]);
+            let eye = Tensor::eye(m.max(n), self.dtype(), &self.device())?.narrow(0, 0, m)?.narrow(1, 0, n)?;
+            return f(&eye)?
+                .iter()
+                .map(|o| {
+                    let mut shape = batch.clone();
+                    shape.extend(o.shape());
+                    let empty = Tensor::zeros(&shape, o.dtype(), &self.device())?;
+                    // (the sum of no elements is 0 and keeps the output in the graph: zero gradients)
+                    if o.dtype() == self.dtype() { empty.add(&self.sum()?) } else { Ok(empty) }
+                })
+                .collect();
         }
         let flat = self.reshape(&[b, self.shape()[nd - 2], self.shape()[nd - 1]])?;
         let mut collected: Vec<Vec<Tensor>> = Vec::new();
@@ -47,12 +59,18 @@ impl Tensor {
 
     /// Singular values in descending order, differentiable.
     pub fn svdvals(&self) -> Result<Tensor> {
-        Ok(self.svd()?.1)
+        match self.spectrum_only(false)? {
+            Some(s) => Ok(s),
+            None => Ok(self.svd()?.1),
+        }
     }
 
     /// Eigenvalues of a symmetric matrix in ascending order.
     pub fn eigvalsh(&self) -> Result<Tensor> {
-        Ok(self.eigh()?.0)
+        match self.spectrum_only(true)? {
+            Some(w) => Ok(w),
+            None => Ok(self.eigh()?.0),
+        }
     }
 
     /// `ln det(A)` of the last two dimensions; `NaN` for a negative determinant.
@@ -161,6 +179,21 @@ impl Tensor {
     /// First `n` columns of the product of Householder reflectors `H_i = I - tau_i v_i v_i^T`, where `v_i` is stored
     /// in column `i` below an implicit unit diagonal.
     pub fn householder_product(&self, tau: &Tensor) -> Result<Tensor> {
+        if self.ndim() > 2 && tau.ndim() == self.ndim() - 1 && tau.shape()[..tau.ndim() - 1] == self.shape()[..self.ndim() - 2] {
+            let b: usize = tau.shape()[..tau.ndim() - 1].iter().product();
+            let k = tau.shape()[tau.ndim() - 1];
+            let flat = tau.reshape(&[b, k])?;
+            let next = std::cell::Cell::new(0);
+            return Ok(self
+                .batched_mats(|m| {
+                    if b == 0 {
+                        return Ok(vec![m.householder_product(&Tensor::zeros(&[k], m.dtype(), &m.device())?)?]);
+                    }
+                    let i = next.replace(next.get() + 1);
+                    Ok(vec![m.householder_product(&flat.select(0, i as isize)?)?])
+                })?
+                .remove(0));
+        }
         if self.ndim() != 2 || tau.ndim() != 1 || tau.shape()[0] > self.shape()[1] {
             return Err(Error::Msg("householder_product: expects a [m, n] matrix and at most n scalars tau".into()));
         }

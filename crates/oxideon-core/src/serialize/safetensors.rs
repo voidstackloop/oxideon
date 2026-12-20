@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use crate::backend::{CpuStorage, Device, Storage};
@@ -29,7 +30,9 @@ pub fn serialize_safetensors_with_metadata(
     let mut keys: Vec<&String> = tensors.keys().collect();
     keys.sort();
 
-    let mut raw_body = Vec::<u8>::new();
+    // offsets follow from the shapes, so the header and one output buffer are built once (a growing body copied every
+    // tensor three or four times)
+    let mut body_len = 0usize;
     let mut entries = Vec::<String>::with_capacity(keys.len() + 1);
 
     if let Some(meta) = metadata {
@@ -48,12 +51,11 @@ pub fn serialize_safetensors_with_metadata(
         }
     }
 
-    for k in keys {
+    for &k in &keys {
         let t = &tensors[k];
-        let bytes = tensor_to_le_bytes(t)?;
-        let start = raw_body.len();
-        raw_body.extend_from_slice(&bytes);
-        let end = raw_body.len();
+        let start = body_len;
+        body_len += t.numel() * t.dtype().size_in_bytes();
+        let end = body_len;
 
         let shape_str = t
             .shape()
@@ -79,10 +81,15 @@ pub fn serialize_safetensors_with_metadata(
     }
 
     let header_len = header.len() as u64;
-    let mut out = Vec::with_capacity(8 + header.len() + raw_body.len());
+    let mut out = Vec::with_capacity(8 + header.len() + body_len);
     out.extend_from_slice(&header_len.to_le_bytes());
     out.extend_from_slice(&header);
-    out.extend_from_slice(&raw_body);
+    for &k in &keys {
+        append_le_bytes(&tensors[k], &mut out)?;
+    }
+    if out.len() != 8 + header.len() + body_len {
+        return Err(Error::Serialization("tensor data does not match its shape".into()));
+    }
     Ok(out)
 }
 
@@ -137,7 +144,15 @@ pub fn load_safetensors(path: impl AsRef<Path>) -> Result<HashMap<String, Tensor
 pub fn load_safetensors_with_metadata(
     path: impl AsRef<Path>,
 ) -> Result<(HashMap<String, Tensor>, HashMap<String, String>)> {
-    let bytes = fs::read(path).map_err(|e| Error::Serialization(e.to_string()))?;
+    let io = |e: std::io::Error| Error::Serialization(e.to_string());
+    // A header length past the end of the file means another format: say so before reading it all (`load` tries
+    // safetensors first, so every pickle checkpoint was read twice).
+    let mut head = [0u8; 8];
+    let mut file = fs::File::open(&path).map_err(io)?;
+    if file.read_exact(&mut head).is_ok() && u64::from_le_bytes(head) > file.metadata().map_err(io)?.len().saturating_sub(8) {
+        return deserialize_safetensors_with_metadata(&head);
+    }
+    let bytes = fs::read(path).map_err(io)?;
     deserialize_safetensors_with_metadata(&bytes)
 }
 
@@ -164,9 +179,26 @@ fn vec_from_le_bytes<T: Copy>(raw: &[u8]) -> Vec<T> {
     out
 }
 
-fn tensor_to_le_bytes(t: &Tensor) -> Result<Vec<u8>> {
-    let cpu = t.storage().cpu_ref()?.to_contiguous(t.layout())?;
-    let mut out = Vec::with_capacity(t.numel() * t.dtype().size_in_bytes());
+fn append_le_bytes(t: &Tensor, out: &mut Vec<u8>) -> Result<()> {
+    let guard = t.storage().cpu_ref()?;
+    // contiguous little-endian data goes straight from the storage into the file buffer
+    if cfg!(target_endian = "little") {
+        macro_rules! direct {
+            ($($variant:ident),*) => {
+                match &*guard {
+                    $(CpuStorage::$variant(d) => {
+                        if let Some(r) = t.layout().contiguous_range_in(d.len()) {
+                            out.extend_from_slice(as_le_bytes(&d[r]));
+                            return Ok(());
+                        }
+                    })*
+                    _ => {}
+                }
+            };
+        }
+        direct!(F32, F64, I64, I32, U8, F16, BF16);
+    }
+    let cpu = guard.to_contiguous(t.layout())?;
     match cpu {
         CpuStorage::Bool(v) => out.extend(v.into_iter().map(u8::from)),
         CpuStorage::U8(v) => out.extend_from_slice(&v),
@@ -244,7 +276,7 @@ fn tensor_to_le_bytes(t: &Tensor) -> Result<Vec<u8>> {
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn tensor_from_le_bytes(dtype: DType, shape: Vec<usize>, raw: &[u8]) -> Result<Tensor> {

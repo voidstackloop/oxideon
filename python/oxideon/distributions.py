@@ -146,6 +146,30 @@ class Distribution:
         raise NotImplementedError
 
 
+# log 0 for a categorical, kept finite so that `0 * log 0` is 0 and not nan (the float32 minimum, also used by float64)
+_LOG0 = float(np.finfo(np.float32).min)
+
+
+def _categorical_tensors(probs_np, logits_np, probs: Any, logits: Any):
+    """`(probs, logits)` tensors of a categorical parameter, on the tape when that parameter requires grad."""
+    if isinstance(logits, _Tensor) and logits.requires_grad:
+        lg = logits.log_softmax(-1)
+        return lg.exp(), lg
+    if isinstance(probs, _Tensor) and probs.requires_grad:
+        pr = (probs / probs.sum(-1, keepdim=True)).clamp(1e-12, 1.0)
+        return pr, pr.log()
+    return _wrap(probs_np), _wrap(logits_np)
+
+
+def _bern_logits(d) -> _Tensor:
+    """float64 logits of a Bernoulli, on the tape when its `probs` or `logits` requires grad."""
+    if isinstance(d.probs, _Tensor) and d.probs.requires_grad:  # `d.logits` is then a detached copy
+        eps = float(np.finfo(np.float64 if d._dt == "f64" else np.float32).eps)
+        pr = d.probs.double().clamp(eps, 1.0 - eps)
+        return pr.log() - (-pr).log1p()
+    return _par(d.logits, d.logits_np)
+
+
 class Normal(Distribution):
     """Creates a normal (also called Gaussian) distribution parameterized by loc and scale."""
 
@@ -155,44 +179,34 @@ class Normal(Distribution):
         self.loc_np = _to_np(loc)
         self.scale_np = _to_np(scale)
         broadcast_shape = np.broadcast_shapes(self.loc_np.shape, self.scale_np.shape)
-        self.loc_np = np.broadcast_to(self.loc_np, broadcast_shape).copy()
-        self.scale_np = np.broadcast_to(self.scale_np, broadcast_shape).copy()
+        # copied only where needed: to broadcast, or to drop the caller's array (`to_numpy` of a Tensor is a copy already)
+        if self.loc_np.shape != broadcast_shape or isinstance(loc, np.ndarray):
+            self.loc_np = np.broadcast_to(self.loc_np, broadcast_shape).copy()
+        if self.scale_np.shape != broadcast_shape or isinstance(scale, np.ndarray):
+            self.scale_np = np.broadcast_to(self.scale_np, broadcast_shape).copy()
 
         self.loc = loc if (isinstance(loc, _Tensor) and loc.requires_grad) else _wrap(self.loc_np)
         self.scale = scale if (isinstance(scale, _Tensor) and scale.requires_grad) else _wrap(self.scale_np)
         super().__init__(batch_shape=broadcast_shape, event_shape=())
 
     def rsample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
-        shape = tuple(sample_shape) + self.batch_shape
-        eps = np.random.standard_normal(shape).astype(np.float32)
-        if (isinstance(self.loc, _Tensor) and self.loc.requires_grad) or (isinstance(self.scale, _Tensor) and self.scale.requires_grad):
-            eps_t = self._t(eps)
-            return self.loc + eps_t * self.scale
-        res = self.loc_np + eps * self.scale_np
-        return self._t(res)
+        from .primitives import _np_standard_normal  # NumPy's stream and values, drawn in Rust
+        eps = _np_standard_normal(tuple(sample_shape) + self.batch_shape)
+        if self._dt == "f64":
+            eps = eps.double()
+        return self.loc + eps * self.scale
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
-        shape = tuple(sample_shape) + self.batch_shape
-        eps = np.random.standard_normal(shape).astype(np.float32)
-        res = self.loc_np + eps * self.scale_np
-        return self._t(res)
+        return self.rsample(sample_shape).detach()
 
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
-        has_grad = (
-            (isinstance(value, _Tensor) and value.requires_grad)
-            or (isinstance(self.loc, _Tensor) and self.loc.requires_grad)
-            or (isinstance(self.scale, _Tensor) and self.scale.requires_grad)
-        )
-        if has_grad:
-            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
-            var_t = self.scale * self.scale
-            diff = v_t - self.loc
-            return -(diff * diff) / (var_t * 2.0) - self.scale.log() - (0.5 * math.log(2.0 * math.pi))
-        v = _to_np(value)
-        var = self.scale_np ** 2
-        log_scale = np.log(self.scale_np)
-        res = -((v - self.loc_np) ** 2) / (2.0 * var) - log_scale - 0.5 * math.log(2.0 * math.pi)
-        return self._t(res)
+        # tensor operations with or without gradients: the NumPy copy of this formula made six temporaries
+        want = "f64" if self._dt == "f64" else "f32"
+        if not (isinstance(value, _Tensor) and (value.requires_grad or str(value.dtype) == want)):
+            value = self._t(_to_np(value))
+        var = self.scale * self.scale
+        diff = value - self.loc
+        return -(diff * diff) / (var * 2.0) - self.scale.log() - (0.5 * math.log(2.0 * math.pi))
 
     def cdf(self, value: Union[_Tensor, Any]) -> _Tensor:
         if (
@@ -241,7 +255,9 @@ class Bernoulli(Distribution):
             raise ValueError("Exactly one of probs or logits must be specified.")
         if probs is not None:
             self.probs_np = np.clip(_to_np(probs), 1e-12, 1.0 - 1e-12)
-            self.logits_np = np.log(self.probs_np / (1.0 - self.probs_np))
+            eps = np.finfo(self.probs_np.dtype).eps  # probs = 1 gave infinite logits, then nan from 0 * log 0
+            clamped = np.clip(self.probs_np, eps, 1.0 - eps)
+            self.logits_np = np.log(clamped) - np.log1p(-clamped)
         else:
             self.logits_np = _to_np(logits)
             self.probs_np = 1.0 / (1.0 + np.exp(-self.logits_np))
@@ -259,20 +275,18 @@ class Bernoulli(Distribution):
     def log_prob(self, value: Union[_Tensor, Any]) -> _Tensor:
         if self._on_tape(value):
             # differentiable (it was computed in numpy, so probs / logits never received a gradient)
-            v_t = value if isinstance(value, _Tensor) else self._t(_to_np(value))
-            if isinstance(self.logits, _Tensor) and self.logits.requires_grad:
-                l = self.logits
-                return (v_t * (l * -1.0).softplus() + (v_t * -1.0 + 1.0) * l.softplus()) * -1.0
-            pr = self.probs.clamp(1e-12, 1.0 - 1e-12)
-            return v_t * pr.log() + (v_t * -1.0 + 1.0) * (pr * -1.0 + 1.0).log()
-        v = _to_np(value)
-        res = v * np.log(self.probs_np) + (1.0 - v) * np.log(1.0 - self.probs_np)
-        return self._t(res)
+            v_t, l = _val(value), _bern_logits(self)
+            return _out(self, -(v_t * (-l).softplus() + (1.0 - v_t) * l.softplus()))
+        v, l = _to_np(value), self.logits_np
+        return self._t(-(v * np.logaddexp(0.0, -l) + (1.0 - v) * np.logaddexp(0.0, l)))
 
     def entropy(self) -> _Tensor:
-        p = self.probs_np
-        res = -p * np.log(p) - (1.0 - p) * np.log(1.0 - p)
-        return self._t(res)
+        if self._on_tape():
+            l = _bern_logits(self)
+            p = l.sigmoid()
+            return _out(self, p * (-l).softplus() + (1.0 - p) * l.softplus())
+        p, l = self.probs_np, self.logits_np
+        return self._t(p * np.logaddexp(0.0, -l) + (1.0 - p) * np.logaddexp(0.0, l))
 
 
 class Categorical(Distribution):
@@ -288,21 +302,14 @@ class Categorical(Distribution):
             self.logits_np = np.log(self.probs_np)
         else:
             l = _to_np(logits)
-            l_max = np.max(l, axis=-1, keepdims=True)
-            exp_l = np.exp(l - l_max)
-            self.probs_np = exp_l / np.sum(exp_l, axis=-1, keepdims=True)
-            self.logits_np = l - np.log(np.sum(exp_l, axis=-1, keepdims=True))
+            z = l - np.max(l, axis=-1, keepdims=True)
+            exp_z = np.exp(z)
+            total = np.sum(exp_z, axis=-1, keepdims=True)
+            self.probs_np = exp_z / total
+            self.logits_np = z - np.log(total)  # it was `l - log(total)`, off by the row's maximum
 
-        self.probs = _wrap(self.probs_np)
-        self.logits = _wrap(self.logits_np)
-        # keep the graph of a parameter Tensor that requires grad (normalised log-probabilities): both were rebuilt
-        # from numpy, so log_prob / entropy never sent a gradient to the policy
-        if isinstance(logits, _Tensor) and logits.requires_grad:
-            self.logits = logits.log_softmax(-1)
-            self.probs = self.logits.exp()
-        elif isinstance(probs, _Tensor) and probs.requires_grad:
-            self.probs = (probs / probs.sum(-1, keepdim=True)).clamp(1e-12, 1.0)
-            self.logits = self.probs.log()
+        # on the tape when the parameter requires grad: both were rebuilt from numpy, so the policy got no gradient
+        self.probs, self.logits = _categorical_tensors(self.probs_np, self.logits_np, probs, logits)
         super().__init__(batch_shape=self.probs_np.shape[:-1], event_shape=())
 
     def sample(self, sample_shape: Sequence[int] = ()) -> _Tensor:
@@ -322,18 +329,17 @@ class Categorical(Distribution):
         n_cats = self.probs_np.shape[-1]
         if np.any(vi < 0) or np.any(vi >= n_cats):
             raise ValueError(f"category out of range [0, {n_cats})")
-        one_hot = np.eye(n_cats)[vi]
+        # picked by index: a one-hot product was batch x categories in float64, and 0 * log 0 made it nan
+        shape = np.broadcast_shapes(vi.shape, self.batch_shape)
+        idx = np.ascontiguousarray(np.broadcast_to(vi, shape)[..., None], dtype=np.int64)
         if self._on_tape():
-            return (self._t(one_hot) * self.logits).sum(-1)
-        res = np.sum(one_hot * np.log(self.probs_np), axis=-1)
-        return self._t(res)
+            return _expand(self.logits, shape + (n_cats,)).gather(-1, _from_numpy(idx)).squeeze(-1)
+        return self._t(np.take_along_axis(np.broadcast_to(self.logits_np, shape + (n_cats,)), idx, -1)[..., 0])
 
     def entropy(self) -> _Tensor:
         if self._on_tape():
-            return (self.probs * self.logits).sum(-1) * -1.0
-        p = self.probs_np
-        res = -np.sum(p * np.log(p), axis=-1)
-        return self._t(res)
+            return (self.probs * self.logits.clamp(min=_LOG0)).sum(-1) * -1.0
+        return self._t(-np.sum(self.probs_np * np.maximum(self.logits_np, _LOG0), axis=-1))
 
 
 class Uniform(Distribution):
@@ -1048,42 +1054,37 @@ def _kl_normal_normal(p: Normal, q: Normal) -> _Tensor:
 
 @register_kl(Bernoulli, Bernoulli)
 def _kl_bernoulli_bernoulli(p: Bernoulli, q: Bernoulli) -> _Tensor:
-    p_prob = p.probs_np
-    q_prob = q.probs_np
-    kl = p_prob * np.log(p_prob / q_prob) + (1.0 - p_prob) * np.log((1.0 - p_prob) / (1.0 - q_prob))
-    return _wrap(kl)
+    pl, ql = _bern_logits(p), _bern_logits(q)
+    pp = pl.sigmoid()
+    return _out(p, pp * ((-ql).softplus() - (-pl).softplus()) + (1.0 - pp) * (ql.softplus() - pl.softplus()))
 
 
 @register_kl(Categorical, Categorical)
 def _kl_categorical_categorical(p: Categorical, q: Categorical) -> _Tensor:
-    p_prob = p.probs_np
-    q_prob = q.probs_np
-    kl = np.sum(p_prob * (np.log(p_prob) - np.log(q_prob)), axis=-1)
-    return _wrap(kl)
+    pp = _par(p.probs, p.probs_np)
+    t = pp * (_par(p.logits, p.logits_np).clamp(min=_LOG0) - _par(q.logits, q.logits_np).clamp(min=_LOG0))
+    return _out(p, _where((_par(q.probs, q.probs_np) == 0.0) & (pp != 0.0), float("inf"), t).sum(-1))
 
 
 @register_kl(Uniform, Uniform)
 def _kl_uniform_uniform(p: Uniform, q: Uniform) -> _Tensor:
-    kl = np.log((q.high_np - q.low_np) / (p.high_np - p.low_np))
-    invalid = (p.low_np < q.low_np) | (p.high_np > q.high_np)
-    kl = np.where(invalid, np.inf, kl)
-    return _wrap(kl)
+    pl, ph = _par(p.low, p.low_np), _par(p.high, p.high_np)
+    ql, qh = _par(q.low, q.low_np), _par(q.high, q.high_np)
+    return _out(p, _where((pl < ql) | (ph > qh), float("inf"), ((qh - ql) / (ph - pl)).log()))
 
 
 @register_kl(Laplace, Laplace)
 def _kl_laplace_laplace(p: Laplace, q: Laplace) -> _Tensor:
-    diff = np.abs(p.loc_np - q.loc_np)
-    ratio = p.scale_np / q.scale_np
-    kl = -np.log(ratio) + diff / q.scale_np + ratio * np.exp(-diff / p.scale_np) - 1.0
-    return _wrap(kl)
+    ps, qs = _par(p.scale, p.scale_np), _par(q.scale, q.scale_np)
+    ratio = ps / qs
+    diff = (_par(p.loc, p.loc_np) - _par(q.loc, q.loc_np)).abs()
+    return _out(p, diff / qs + ratio * (-diff / ps).exp() - ratio.log() - 1.0)
 
 
 @register_kl(Exponential, Exponential)
 def _kl_exponential_exponential(p: Exponential, q: Exponential) -> _Tensor:
-    rate_p = p.rate_np
-    rate_q = q.rate_np
-    kl = np.log(rate_p / rate_q) + rate_q / rate_p - 1.0
-    return _wrap(kl)
+    ratio = _par(q.rate, q.rate_np) / _par(p.rate, p.rate_np)
+    return _out(p, ratio - ratio.log() - 1.0)
 
 
 class Binomial(Distribution):
@@ -1479,8 +1480,9 @@ def _sum_rightmost(x: _Tensor, n: int) -> _Tensor:
 
 
 def _softplus(x: _Tensor) -> _Tensor:
-    # log(1 + exp(x)) without overflow
-    return x.clamp_min(0.0) + (-(x.abs())).exp().log1p()
+    # log(1 + exp(x)) without overflow; the branches are chosen so that the gradient at 0 is 0.5
+    pos = x > 0
+    return _where(pos, x, 0.0) + (-_where(pos, x, -x)).exp().log1p()
 
 
 class Transform:
@@ -2234,12 +2236,10 @@ class OneHotCategorical(Distribution):
 
     def __init__(self, probs: Any = None, logits: Any = None):
         self.probs_np, self.logits_np = _probs_logits(probs, logits, categorical=True)
-        self.probs, self.logits = _wrap(self.probs_np), _wrap(self.logits_np)
+        self.probs, self.logits = _categorical_tensors(self.probs_np, self.logits_np, probs, logits)
         super().__init__(batch_shape=self.probs_np.shape[:-1], event_shape=self.probs_np.shape[-1:])
 
-    def entropy(self):
-        p = self.probs_np
-        return self._t(-(np.where(p > 0, p * self.logits_np, 0.0)).sum(-1))
+    entropy = Categorical.entropy
 
     @property
     def mean(self):
@@ -2515,7 +2515,7 @@ def _neg_inf_like(t: _Tensor) -> _Tensor:
 
 
 def _softplus_t(t: _Tensor) -> _Tensor:
-    return t.clamp_min(0.0) + (-(t.abs())).exp().log1p()
+    return _softplus(t)
 
 
 def _logsumexp_last(t: _Tensor, keepdim: bool = False) -> _Tensor:
@@ -2702,7 +2702,8 @@ def _ohc_sample(self, sample_shape=()):
 
 
 def _ohc_log_prob(self, value):
-    prod = _P(value) * _P(self.logits_np)
+    v = _val(value)
+    prod = _where(v == 0.0, 0.0, v * _par(self.logits, self.logits_np))  # 0 * log 0 is 0
     return _out(self, prod.sum(len(prod.shape) - 1))
 
 
@@ -3403,10 +3404,7 @@ def _kl_halfnormal_halfnormal(p: HalfNormal, q: HalfNormal) -> _Tensor:
     return _out(p, (qs / ps).log() + (ps * ps) / (2.0 * qs * qs) - 0.5)
 
 
-@register_kl(OneHotCategorical, OneHotCategorical)
-def _kl_onehotcategorical_onehotcategorical(p: OneHotCategorical, q: OneHotCategorical) -> _Tensor:
-    pp, qp = np.clip(p.probs_np, 1e-30, None), np.clip(q.probs_np, 1e-30, None)
-    return _wrap(np.sum(p.probs_np * (np.log(pp) - np.log(qp)), axis=-1))
+register_kl(OneHotCategorical, OneHotCategorical)(_kl_categorical_categorical)
 
 
 # ---------------------------------------------------------------------------

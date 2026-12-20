@@ -567,10 +567,7 @@ def lambert_w(input: _Tensor) -> _Tensor:
 def xlogy(input: Any, other: Any) -> Any:
     """Computes input * log(other), returning 0 when input == 0."""
     if isinstance(input, _Tensor):
-        if not isinstance(other, _Tensor):
-            from .primitives import tensor
-            other = tensor(other, dtype=input.dtype, device=input.device)
-        return input.xlogy(other)
+        return input.xlogy(other)  # a Python scalar goes through the method's promotion (an integer input gives float32)
     x = _to_np(input).astype(np.float64)
     y = _to_np(other).astype(np.float64)
     with np.errstate(divide="ignore", invalid="ignore"):

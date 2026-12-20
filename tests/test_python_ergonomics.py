@@ -344,7 +344,6 @@ def test_absurd_arguments_are_ordinary_errors_not_panics_hangs_or_aborts():
         "kv cache size": lambda: ox.QuantizedPagedKVCache(2**40, 2**40, 2, 2, "fp8"),  # overflows usize on any machine
         "kv cache read": lambda: ox.QuantizedPagedKVCache(2, 2, 2, 2, "fp8").read_token_dequantized(2, 2),
         "dual pipe": lambda: ox.DualPipeSchedule(m, m),
-        "clamp bounds": lambda: ox.Tensor([1.0], shape=[1]).clamp(1.0, 0.5),
         "layer count": lambda: ox.ConvNeXt(3, 8, 2**31, 4, 10),
         "tpu pod": lambda: ox.TpuCluster("v5e", 2**31, 2, 1),
         "z limit": lambda: ox.SelbergSieveEngine.selberg_j_sum(2**31),

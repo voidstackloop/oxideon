@@ -14,6 +14,18 @@ use crate::tensor::Tensor;
 pub fn getrf(a: &mut [f64], m: usize, n: usize, piv: &mut [i32]) -> i32 {
     let k = m.min(n);
     let mut info = 0;
+    // large matrices: the blocked factorization `det` and `solve` use (tolerance 0, so no column fails)
+    if k >= 64
+        && let Ok(rows) = crate::linalg::lu_factor_partial(&mut a[..m * n], m, n, 0.0)
+    {
+        for (j, (p, row)) in piv.iter_mut().zip(rows).enumerate() {
+            *p = (row + 1) as i32;
+            if info == 0 && a[j * n + j] == 0.0 {
+                info = (j + 1) as i32;
+            }
+        }
+        return info;
+    }
     for j in 0..k {
         let mut p = j;
         let mut best = a[j * n + j].abs();
@@ -25,29 +37,49 @@ pub fn getrf(a: &mut [f64], m: usize, n: usize, piv: &mut [i32]) -> i32 {
             }
         }
         piv[j] = (p + 1) as i32;
-        if a[p * n + j] != 0.0 {
+        let pivot = a[p * n + j] != 0.0;
+        if pivot {
             if p != j {
-                for c in 0..n {
-                    a.swap(j * n + c, p * n + c);
-                }
-            }
-            let d = a[j * n + j];
-            for i in j + 1..m {
-                a[i * n + j] /= d;
+                let (head, tail) = a.split_at_mut(p * n);
+                head[j * n..(j + 1) * n].swap_with_slice(&mut tail[..n]);
             }
         } else if info == 0 {
             info = (j + 1) as i32;
         }
-        for i in j + 1..m {
-            let l = a[i * n + j];
+        let (top, below) = a[..m * n].split_at_mut((j + 1) * n);
+        let (d, u) = (top[j * n + j], &top[j * n + j + 1..]);
+        // the rows below: the multiplier into column j, then its multiple of the pivot row taken off the rest
+        for row in below.chunks_mut(n) {
+            if pivot {
+                row[j] /= d;
+            }
+            let l = row[j];
             if l != 0.0 {
-                for c in j + 1..n {
-                    a[i * n + c] -= l * a[j * n + c];
-                }
+                sub_scaled(&mut row[j + 1..], u, l);
             }
         }
     }
     info
+}
+
+/// `x -= l * u`, with AVX2 where the CPU has it (the same operations in the same order, only wider).
+fn sub_scaled(x: &mut [f64], u: &[f64], l: f64) {
+    #[inline(always)]
+    fn scalar(x: &mut [f64], u: &[f64], l: f64) {
+        for (x, &u) in x.iter_mut().zip(u) {
+            *x -= l * u;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        fn wide(x: &mut [f64], u: &[f64], l: f64) {
+            scalar(x, u, l);
+        }
+        // SAFETY: AVX2 support was just detected
+        return unsafe { wide(x, u, l) };
+    }
+    scalar(x, u, l);
 }
 
 /// Solves `A X = B` (or `A^T X = B` with `transpose`) in place in the row-major `n x nrhs` `b`, from `getrf`'s output.
@@ -370,6 +402,17 @@ fn finish(data: &[f64], shape: &[usize], like: &Tensor) -> Result<Tensor> {
     Tensor::from_slice_on(data, shape, &like.device())?.to_dtype(out_dtype(like))
 }
 
+/// [`finish`] that keeps `data` as the storage on the CPU (no copy).
+fn finish_vec(data: Vec<f64>, shape: &[usize], like: &Tensor) -> Result<Tensor> {
+    if like.is_cpu() { Tensor::from_vec(data, shape)?.to_dtype(out_dtype(like)) } else { finish(&data, shape, like) }
+}
+
+/// A buffer of `len` elements with unspecified contents, recycled from the pool when one is there: a fresh allocation of a
+/// few megabytes faults in new pages (about 0.25 ms a megabyte on Windows), as long as the factorization itself.
+fn scratch(len: usize) -> Vec<f64> {
+    crate::pool::take::<f64>(len).unwrap_or_else(|| vec![0.0; len])
+}
+
 fn ints(data: &[i32], shape: &[usize], like: &Tensor) -> Result<Tensor> {
     Tensor::from_slice_on(data, shape, &like.device())
 }
@@ -413,7 +456,7 @@ impl Tensor {
         }
         let mut pshape = batch.clone();
         pshape.push(k);
-        Ok((finish(&a, self.shape(), self)?, ints(&piv, &pshape, self)?, ints(&info, &batch, self)?))
+        Ok((finish_vec(a, self.shape(), self)?, ints(&piv, &pshape, self)?, ints(&info, &batch, self)?))
     }
 
     /// Solves `A X = B` (or `X A = B` with `left == false`) from `lu_factor_ex`'s packed LU and 1-based pivots.
@@ -536,7 +579,7 @@ impl Tensor {
         }
         let mut pshape = batch.clone();
         pshape.push(n);
-        Ok((finish(&a, self.shape(), self)?, ints(&piv, &pshape, self)?, ints(&info, &batch, self)?))
+        Ok((finish_vec(a, self.shape(), self)?, ints(&piv, &pshape, self)?, ints(&info, &batch, self)?))
     }
 
     /// `ldl_solve`: solves `A X = B` from `ldl_factor_ex`'s result.
@@ -565,11 +608,98 @@ impl Tensor {
 /// NumPy and the reference library): returns `Q` (`m x m` when `complete`, else `m x k`) and `R` (`m x n` / `k x n`), `k = min(m, n)`.
 pub fn householder_qr(a: &[f64], m: usize, n: usize, complete: bool) -> (Vec<f64>, Vec<f64>) {
     let k = m.min(n);
-    let mut r = a.to_vec();
+    let (r, blocks) = factor_blocked(a, m, n, None);
+    let qc = if complete { m } else { k };
+    let mut q = scratch(m * qc); // column-major
+    q.fill(0.0);
+    for i in 0..qc.min(m) {
+        q[i * m + i] = 1.0;
+    }
+    // Q = H_0 H_1 ... built from the right; columns before a block's first are still unit vectors with nothing in its rows
+    for block in blocks.iter().rev() {
+        block.apply(&mut q[block.j0 * m..], m, qc - block.j0, false);
+    }
+    let rout = r_rows(&r, m, n, if complete { m } else { k });
+    let mut qout = scratch(m * qc);
+    transpose_into(&q, qc, m, &mut qout);
+    crate::pool::give_typed(r);
+    crate::pool::give_typed(q);
+    (qout, rout)
+}
+
+/// The blocked factorization of [`householder_qr`] of the row-major `m x n` `a`: the column-major `R` and reflections
+/// (below its diagonal), and the block reflectors. Each block is also applied (as `Q^T` from the left) to the column-major
+/// `m`-row matrix `extra` of the given column count, so that ends as `Q^T extra`.
+fn factor_blocked(a: &[f64], m: usize, n: usize, mut extra: Option<(&mut [f64], usize)>) -> (Vec<f64>, Vec<BlockReflector>) {
+    let k = m.min(n);
+    // column-major working copy: every step runs down columns, and walked through row-major storage each element was a
+    // cache miss apart
+    let mut r = scratch(m * n);
+    transpose_into(a, m, n, &mut r);
     let mut taus = vec![0.0; k];
-    for j in 0..k {
-        let alpha = r[j * n + j];
-        let xnorm = (j + 1..m).map(|i| r[i * n + j] * r[i * n + j]).sum::<f64>().sqrt();
+    // panels of `QR_BLOCK` reflections, each factored column by column inside the panel and then applied to the columns right
+    // of it at once as `I - V T V^T` (two matrix products: LAPACK's dgeqrf / dlarft / dlarfb). One reflection at a time
+    // over the whole trailing matrix (dgeqr2) ran at memory speed, 4x behind the reference.
+    let mut blocks = Vec::new();
+    let mut j0 = 0;
+    while j0 < k {
+        let pe = (j0 + QR_BLOCK).min(k);
+        factor_panel(&mut r, m, j0, pe, &mut taus);
+        let block = BlockReflector::new(&r, m, j0, &taus[j0..pe]);
+        if pe < n {
+            block.apply(&mut r[pe * m..], m, n - pe, true);
+        }
+        if let Some((e, cols)) = extra.as_mut() {
+            block.apply(e, m, *cols, true);
+        }
+        blocks.push(block);
+        j0 = pe;
+    }
+    (r, blocks)
+}
+
+/// The first `rows` rows of `R`, row-major, from the column-major factorization `r` (zero below the diagonal).
+fn r_rows(r: &[f64], m: usize, n: usize, rows: usize) -> Vec<f64> {
+    let mut rout = vec![0.0; rows * n];
+    for i in 0..rows.min(m.min(n)) {
+        for c in i..n {
+            rout[i * n + c] = r[c * m + i];
+        }
+    }
+    rout
+}
+
+/// `R` (`min(m, n) x n`, row-major) of [`householder_qr`] without forming `Q` (half the work for a square matrix), and
+/// `Q^T B` (`m x nr`, row-major) when the row-major `m x nr` `B` is given.
+pub fn householder_r(a: &[f64], m: usize, n: usize, b: Option<(&[f64], usize)>) -> (Vec<f64>, Vec<f64>) {
+    let mut bc = b.map(|(bv, nr)| {
+        let mut c = scratch(m * nr);
+        transpose_into(bv, m, nr, &mut c);
+        (c, nr)
+    });
+    let (r, _) = factor_blocked(a, m, n, bc.as_mut().map(|(c, nr)| (&mut c[..], *nr)));
+    let rout = r_rows(&r, m, n, m.min(n));
+    crate::pool::give_typed(r);
+    let qtb = match bc {
+        Some((c, nr)) => {
+            let mut out = vec![0.0; m * nr];
+            transpose_into(&c, nr, m, &mut out);
+            crate::pool::give_typed(c);
+            out
+        }
+        None => Vec::new(),
+    };
+    (rout, qtb)
+}
+
+/// dgeqr2 on columns `j0..pe` of the column-major `m`-row `r`: each reflection is made and applied to the panel's later
+/// columns only.
+fn factor_panel(r: &mut [f64], m: usize, j0: usize, pe: usize, taus: &mut [f64]) {
+    for j in j0..pe {
+        let (head, trail) = r.split_at_mut((j + 1) * m);
+        let col = &mut head[j * m..];
+        let alpha = col[j];
+        let xnorm = crate::vecf64::dot(&col[j + 1..], &col[j + 1..]).sqrt();
         if xnorm == 0.0 {
             continue; // H = I
         }
@@ -577,55 +707,176 @@ pub fn householder_qr(a: &[f64], m: usize, n: usize, complete: bool) -> (Vec<f64
         let beta = if alpha == 0.0 { -alpha.hypot(xnorm) } else { beta };
         taus[j] = (beta - alpha) / beta;
         let scale = 1.0 / (alpha - beta);
-        for i in j + 1..m {
-            r[i * n + j] *= scale;
-        }
-        r[j * n + j] = beta;
-        // apply H = I - tau v v^T (v = [1, r[j+1.., j]]) to the trailing columns
-        for c in j + 1..n {
-            let mut dot = r[j * n + c];
-            for i in j + 1..m {
-                dot += r[i * n + j] * r[i * n + c];
-            }
-            let t = taus[j] * dot;
-            r[j * n + c] -= t;
-            for i in j + 1..m {
-                r[i * n + c] -= t * r[i * n + j];
-            }
-        }
+        col[j + 1..].iter_mut().for_each(|v| *v *= scale);
+        col[j] = beta;
+        reflect(&mut trail[..(pe - j - 1) * m], m, &col[j + 1..], taus[j], j);
     }
-    let qc = if complete { m } else { k };
-    let mut q = vec![0.0; m * qc];
-    for i in 0..qc.min(m) {
-        q[i * qc + i] = 1.0;
-    }
-    for j in (0..k).rev() {
-        if taus[j] == 0.0 {
-            continue;
-        }
-        for c in 0..qc {
-            let mut dot = q[j * qc + c];
-            for i in j + 1..m {
-                dot += r[i * n + j] * q[i * qc + c];
-            }
-            let t = taus[j] * dot;
-            q[j * qc + c] -= t;
-            for i in j + 1..m {
-                q[i * qc + c] -= t * r[i * n + j];
+}
+
+/// `dst[c * rows + r] = src[r * cols + c]` (a row-major `rows x cols` matrix to column-major), in tiles so that both sides
+/// stay in cache (element by element every write was a column apart).
+fn transpose_into(src: &[f64], rows: usize, cols: usize, dst: &mut [f64]) {
+    const T: usize = 32;
+    for r0 in (0..rows).step_by(T) {
+        for c0 in (0..cols).step_by(T) {
+            for c in c0..(c0 + T).min(cols) {
+                for r in r0..(r0 + T).min(rows) {
+                    dst[c * rows + r] = src[r * cols + c];
+                }
             }
         }
     }
-    let rr = if complete { m } else { k };
-    let mut rout = vec![0.0; rr * n];
-    for i in 0..rr.min(k) {
-        for c in i..n {
-            rout[i * n + c] = r[i * n + c];
+}
+
+/// Reflections per block of [`householder_qr`].
+const QR_BLOCK: usize = 32;
+
+/// `H_j0 H_j0+1 ... = I - V T V^T` for the reflections stored below the diagonal of columns `j0..j0 + b` of a column-major
+/// `m`-row matrix: `V` (`(m - j0) x b`, unit lower trapezoidal) and the upper triangular `T` (`b x b`), both column-major.
+struct BlockReflector {
+    j0: usize,
+    b: usize,
+    v: Vec<f64>,
+    t: Vec<f64>,
+}
+
+impl BlockReflector {
+    fn new(r: &[f64], m: usize, j0: usize, taus: &[f64]) -> Self {
+        let (b, mp) = (taus.len(), m - j0);
+        let mut v = vec![0.0; mp * b];
+        for c in 0..b {
+            v[c * mp + c] = 1.0;
+            v[c * mp + c + 1..(c + 1) * mp].copy_from_slice(&r[(j0 + c) * m + j0 + c + 1..(j0 + c + 1) * m]);
+        }
+        // LAPACK's dlarft (forward, columnwise): T[c, c] = tau_c, T[..c, c] = -tau_c T[..c, ..c] (V[:, ..c]^T v_c)
+        // all the products V[:, i] . v_c at once: W = V^T V (one matrix product instead of b^2 / 2 dot products)
+        let mut w = vec![0.0; b * b];
+        // SAFETY: `v` is `mp x b` column-major and `w` `b x b`, separate buffers
+        unsafe { gemm_add(b, b, mp, w.as_mut_ptr(), 1, b as isize, v.as_ptr(), mp as isize, 1, v.as_ptr(), 1, mp as isize, 1.0) };
+        let mut t = vec![0.0; b * b];
+        for c in 0..b {
+            t[c * b + c] = taus[c];
+            if taus[c] == 0.0 {
+                continue;
+            }
+            for i in 0..c {
+                t[c * b + i] = -taus[c] * (i..c).map(|p| t[p * b + i] * w[c * b + p]).sum::<f64>();
+            }
+        }
+        Self { j0, b, v, t }
+    }
+
+    /// `C <- (I - V T V^T) C`, or with `T^T` when `transpose` (Q^T from the left), on rows `j0..` of the `nc` columns of `cols`
+    /// (column-major, `m` rows).
+    fn apply(&self, cols: &mut [f64], m: usize, nc: usize, transpose: bool) {
+        let (b, mp, j0) = (self.b, m - self.j0, self.j0 as isize);
+        if nc == 0 || mp == 0 {
+            return;
+        }
+        let (mut w, mut tw) = (vec![0.0; b * nc], vec![0.0; b * nc]);
+        let (vp, tp, c) = (self.v.as_ptr(), self.t.as_ptr(), cols.as_mut_ptr());
+        let (t_rs, t_cs) = if transpose { (b as isize, 1) } else { (1, b as isize) };
+        // SAFETY: every operand is a whole column-major buffer of the stated extent (`cols` holds `nc` columns of `m` rows and
+        // rows `j0..m` are used); `w` and `tw` are separate from what is read into them
+        unsafe {
+            gemm_add(b, nc, mp, w.as_mut_ptr(), 1, b as isize, vp, mp as isize, 1, c.offset(j0), 1, m as isize, 1.0);
+            gemm_add(b, nc, b, tw.as_mut_ptr(), 1, b as isize, tp, t_rs, t_cs, w.as_ptr(), 1, b as isize, 1.0);
+            gemm_add(mp, nc, b, c.offset(j0), 1, m as isize, vp, 1, mp as isize, tw.as_ptr(), 1, b as isize, -1.0);
         }
     }
-    (q, rout)
+}
+
+/// `c[i, j] += alpha * sum_p a[i, p] b[p, j]` for `m x n` / `m x k` / `k x n` matrices, element `(i, j)` of each at
+/// `x + i * rs + j * cs`.
+///
+/// # Safety
+/// Every element named must be in bounds, and `c` must not overlap `a` or `b`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_add(m: usize, n: usize, k: usize, c: *mut f64, c_rs: isize, c_cs: isize, a: *const f64, a_rs: isize, a_cs: isize, b: *const f64, b_rs: isize, b_cs: isize, alpha: f64) {
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    #[cfg(feature = "fast-gemm")]
+    unsafe {
+        // threads pay off from about 4M products
+        let par = if crate::hot::in_parallel() || m * n * k < 1 << 22 { ::gemm::Parallelism::None } else { crate::gemm::parallelism() };
+        ::gemm::gemm(m, n, k, c, c_cs, c_rs, true, a, a_cs, a_rs, b, b_cs, b_rs, 1.0, alpha, false, false, false, par);
+    }
+    #[cfg(not(feature = "fast-gemm"))]
+    unsafe {
+        for j in 0..n as isize {
+            for i in 0..m as isize {
+                let s: f64 = (0..k as isize).map(|p| *a.offset(i * a_rs + p * a_cs) * *b.offset(p * b_rs + j * b_cs)).sum();
+                *c.offset(i * c_rs + j * c_cs) += alpha * s;
+            }
+        }
+    }
+}
+
+/// Applies `H = I - tau v v^T` (`v` = `[1, tail]`, acting on rows `j..`) to each column (length `m`) of `cols`.
+fn reflect(cols: &mut [f64], m: usize, tail: &[f64], tau: f64, j: usize) {
+    let apply = |_: usize, col: &mut [f64]| {
+        let t = tau * (col[j] + crate::vecf64::dot(tail, &col[j + 1..]));
+        col[j] -= t;
+        crate::vecf64::axpy(&mut col[j + 1..], -t, tail);
+    };
+    // below this the hand-off to other threads costs more than the reflections
+    if cols.len() / m.max(1) * (tail.len() + 1) >= 1 << 15 {
+        crate::hot::for_chunks_mut(cols, m, apply);
+    } else {
+        cols.chunks_mut(m.max(1)).enumerate().for_each(|(c, col)| apply(c, col));
+    }
 }
 
 impl Tensor {
+    /// `qr` mode "r": `R` alone (`[..., min(m, n), n]`), without forming `Q` (forward-only, real).
+    pub fn qr_r(&self) -> Result<Tensor> {
+        let (batch, m, n) = mats(self, "qr")?;
+        let a = self.to_vec::<f64>()?;
+        let mut rs = Vec::with_capacity(batch.iter().product::<usize>() * m.min(n) * n);
+        for i in 0..batch.iter().product() {
+            rs.extend_from_slice(&householder_r(&a[i * m * n..(i + 1) * m * n], m, n, None).0);
+        }
+        let mut shape = batch;
+        shape.extend([m.min(n), n]);
+        finish_vec(rs, &shape, self)
+    }
+
+    /// The least-squares solution of `self X = b` (`[..., m, n]` with `m >= n`, `b` `[..., m, nr]` of the same batch) as
+    /// `R^-1 Q^T b`, or `None` unless `||R||_F ||R^-1||_F < 1 / rcond` for every matrix: that bounds `cond_2(A)` from above, so
+    /// an SVD solve cutting singular values below `rcond * s_max` would keep them all and give the same solution.
+    pub fn lstsq_qr(&self, b: &Tensor, rcond: f64) -> Result<Option<Tensor>> {
+        let (batch, m, n) = mats(self, "lstsq")?;
+        let real = matches!(self.dtype(), crate::dtype::DType::F32 | crate::dtype::DType::F64);
+        if !real || b.dtype() != self.dtype() || m < n || n == 0 || b.ndim() != self.ndim() || b.shape()[..batch.len()] != batch[..] || b.shape()[batch.len()] != m {
+            return Ok(None);
+        }
+        let nr = b.shape()[b.ndim() - 1];
+        let (a, bv) = (self.to_vec::<f64>()?, b.to_vec::<f64>()?);
+        let mut x = vec![0.0; batch.iter().product::<usize>() * n * nr];
+        let mut rinv = scratch(n * n);
+        for i in 0..batch.iter().product() {
+            let (r, qtb) = householder_r(&a[i * m * n..(i + 1) * m * n], m, n, Some((&bv[i * m * nr..(i + 1) * m * nr], nr)));
+            if (0..n).any(|d| r[d * n + d] == 0.0) {
+                return Ok(None);
+            }
+            rinv.fill(0.0);
+            (0..n).for_each(|d| rinv[d * n + d] = 1.0);
+            crate::linalg::trsm_rows(&r, n, &mut rinv, n, false, false);
+            let cond_f = (crate::vecf64::dot(&r, &r) * crate::vecf64::dot(&rinv, &rinv)).sqrt();
+            if !(cond_f * rcond < 1.0) {
+                return Ok(None); // (NaN too)
+            }
+            let xi = &mut x[i * n * nr..(i + 1) * n * nr];
+            xi.copy_from_slice(&qtb[..n * nr]);
+            crate::linalg::trsm_rows(&r, n, xi, nr, false, false);
+        }
+        crate::pool::give_typed(rinv);
+        let mut shape = batch;
+        shape.extend([n, nr]);
+        Ok(Some(finish_vec(x, &shape, self)?))
+    }
+
     /// `qr` for any `[..., m, n]` shape: `mode` reduced (`complete == false`) or complete, computed with
     /// LAPACK-convention Householder reflections (forward-only).
     pub fn qr_householder(&self, complete: bool) -> Result<(Tensor, Tensor)> {
@@ -637,18 +888,25 @@ impl Tensor {
         let a = self.to_vec::<f64>()?;
         let count: usize = batch.iter().product();
         let (qc, rr) = if complete { (m, m) } else { (k, k) };
-        let mut qs = Vec::with_capacity(count * m * qc);
-        let mut rs = Vec::with_capacity(count * rr * n);
-        for i in 0..count {
-            let (q, r) = householder_qr(&a[i * m * n..(i + 1) * m * n], m, n, complete);
-            qs.extend(q);
-            rs.extend(r);
-        }
+        let (qs, rs) = if count == 1 {
+            householder_qr(&a, m, n, complete) // one matrix: its buffers are the outputs (no gathering copy)
+        } else {
+            let mut qs = Vec::with_capacity(count * m * qc);
+            let mut rs = Vec::with_capacity(count * rr * n);
+            for i in 0..count {
+                let (q, r) = householder_qr(&a[i * m * n..(i + 1) * m * n], m, n, complete);
+                qs.extend_from_slice(&q);
+                rs.extend_from_slice(&r);
+                crate::pool::give_typed(q);
+            }
+            (qs, rs)
+        };
+        crate::pool::give_typed(a);
         let mut qshape = batch.clone();
         qshape.extend([m, qc]);
         let mut rshape = batch.clone();
         rshape.extend([rr, n]);
-        Ok((finish(&qs, &qshape, self)?, finish(&rs, &rshape, self)?))
+        Ok((finish_vec(qs, &qshape, self)?, finish_vec(rs, &rshape, self)?))
     }
 }
 

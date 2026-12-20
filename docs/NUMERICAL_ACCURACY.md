@@ -54,13 +54,13 @@ the mode; `Highest` figures for them are just below the table. Inputs are in
 | sigmoid | 1.00 | 2.46 | 2.46 | 0.307 | 0.506 | 1.65 | >=1.5x |
 | gelu | 7.55e+05 | 1.69e+07 | 22.32 | 2 960 | 2.68e+06 | 905 | >=2x |
 | erf | 0.998 | 1.12 | 1.13 | 0.283 | 0.284 | 1.00 | tie (floor) |
-| ln | 1.01 | 1.32 | 1.30 | 0.358 | 0.360 | 1.01 | tie (floor) |
+| ln | 1.08 | 1.32 | 1.22 | 0.358 | 0.361 | 1.01 | tie (floor) |
 | sqrt | 1.000 | 1.000 | 1.00 | 0.360 | 0.360 | 1.00 | tie (floor) |
 | conv2d_16ch | 2.06 | 5.56 | 2.69 | 0.218 | 0.336 | 1.54 | >=1.5x |
 | conv2d_64ch | 1.09 | 4.97 | 4.58 | 0.124 | 0.331 | 2.67 | >=2x |
 | cumsum_1M | 0.727 | 0.727 | 1.00 | 0.196 | 0.196 | 1.00 | tie (floor) |
-| sin | 1.000 | 1.09 | 1.09 | 0.325 | 0.329 | 1.01 | tie (floor) |
-| cos | 1.000 | 1.09 | 1.09 | 0.325 | 0.329 | 1.01 | tie (floor) |
+| sin | 1.12 | 1.08 | 0.97 | 0.326 | 0.329 | 1.01 | tie (floor) |
+| cos | 1.12 | 1.09 | 0.97 | 0.326 | 0.329 | 1.01 | tie (floor) |
 | log1p | 1.00 | 1.04 | 1.04 | 0.360 | 0.360 | 1.00 | tie (floor) |
 | expm1 | 0.999 | 1.38 | 1.38 | 0.359 | 0.359 | 1.00 | tie (floor) |
 | softplus | 0.999 | 2.00 | 2.00 | 0.323 | 0.389 | 1.20 | better |
@@ -228,7 +228,9 @@ five-term Abramowitz-Stegun erfc (102 us vs the reference library's ~109 us; sti
 | mean / mean over axes | the kernel divides its f64 accumulator once (`ReduceOp::Mean`), so the mean is rounded a single time instead of once for the sum and again for the division |
 | axis-0 sum | f64 accumulator rows (`add_f32_into_f64`) instead of a running f32 row; column blocks sized so every core has work |
 | layer_norm (fused) | mean carried as `hi + lo`, so `x - mean` is centred exactly even with a large offset; variance in f64 |
-| batch_norm / group_norm / var / std / LayerNorm / BatchNorm layers | `Tensor::centered_by_mean`: `x - mean_hi` followed by `- mean(x - mean_hi)`, a constant correction term (gradients unchanged) |
+| group_norm (fused, float32 on the host) | as layer_norm: each row's mean carried as `hi + lo`, the squares of the exactly centred values summed over eight lanes |
+| batch_norm (fused, float32 training mode) | per-channel mean accumulated in f64, then a second pass over `x - mean` for the variance (no cancellation) |
+| batch_norm / group_norm in other dtypes or on a GPU, var / std | `Tensor::centered_by_mean`: `x - mean_hi` followed by `- mean(x - mean_hi)`, a constant correction term (gradients unchanged) |
 | softmax | `x - max` error recovered with TwoSum and folded into the exponent (`e = e0 + e0*err`) |
 | log_softmax | `ln_1p` of the tail sum when one logit dominates (avoids `1 + 1e-6` rounding) |
 | exp pair (inside sigmoid / silu / tanh) | `x = (8k + j) ln2/8 + r`, `|r| <= ln2/16`, with a three-part Cody-Waite `ln2` (only the last, tiny product is rounded, and `rl` recovers it); `2^(j/8)` as hi/lo pairs from an in-register table; `e^r = 1 + rh + q` where only `q` (< 0.001) is a rounded polynomial. Returns `hi + lo` good to ~0.003 ulp (unit-tested; the earlier table-free pair was ~0.03 ulp with a third more instructions) |

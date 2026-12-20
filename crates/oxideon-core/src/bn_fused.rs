@@ -9,7 +9,6 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::{is_grad_enabled, Tensor};
-use rayon::prelude::*;
 use std::sync::Arc;
 
 /// Sum of a slice with eight independent f32 lanes (vectorises), widened to f64 across slices.
@@ -68,6 +67,22 @@ fn with_f32<R>(t: &Tensor, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
     Ok(f(&v[range]))
 }
 
+/// Channels handled by one task: a few dozen tasks, each reading a contiguous run of every row (a task per channel walked
+/// `[N, C]` data with a stride of `C`, a cache miss per value).
+fn channel_block(c: usize) -> usize {
+    (c / 64).clamp(1, 256)
+}
+
+/// `f(k, &mut acc[k], values)` for channel `lo + k` of every row, row after row, so memory is read in order.
+fn per_channel_rows(x: &[f32], n: usize, c: usize, s: usize, lo: usize, acc: &mut [f64], f: impl Fn(usize, &mut f64, &[f32])) {
+    for i in 0..n {
+        let row = &x[(i * c + lo) * s..(i * c + lo + acc.len()) * s];
+        for (k, (t, v)) in acc.iter_mut().zip(row.chunks_exact(s)).enumerate() {
+            f(k, t, v);
+        }
+    }
+}
+
 /// A float32 buffer of `len` elements with arbitrary contents (pooled when a warm one exists).
 fn scratch(len: usize) -> Vec<f32> {
     crate::pool::take_f32(len).unwrap_or_else(|| vec![0.0f32; len])
@@ -113,24 +128,36 @@ impl Tensor {
         let xd = x.detach().contiguous()?;
         let mut out = scratch(numel);
         // per channel: mean, biased variance (two passes, so no cancellation), then the normalised output
+        let block = channel_block(c);
         let stats: Vec<(f32, f32)> = with_f32(&xd, |xv| {
-            let stats: Vec<(f32, f32)> = (0..c)
-                .into_par_iter()
-                .map(|ch| {
-                    let tot: f64 = (0..n).map(|i| sum32(&xv[(i * c + ch) * s..(i * c + ch + 1) * s])).sum();
-                    let mean = (tot / m) as f32;
-                    let ss: f64 = (0..n).map(|i| sumsq_centered32(&xv[(i * c + ch) * s..(i * c + ch + 1) * s], mean)).sum();
-                    (mean, (ss / m) as f32)
-                })
-                .collect();
+            let mut stats = vec![(0.0f32, 0.0f32); c];
+            crate::hot::for_chunks_mut(&mut stats, block, |b, st| {
+                let lo = b * block;
+                let mut tot = vec![0.0f64; st.len()];
+                per_channel_rows(xv, n, c, s, lo, &mut tot, |_, t, v| *t += sum32(v));
+                let mean: Vec<f32> = tot.iter().map(|&t| (t / m) as f32).collect();
+                let mut ss = vec![0.0f64; st.len()];
+                per_channel_rows(xv, n, c, s, lo, &mut ss, |k, t, v| *t += sumsq_centered32(v, mean[k]));
+                for ((o, &mu), &q) in st.iter_mut().zip(&mean).zip(&ss) {
+                    *o = (mu, (q / m) as f32);
+                }
+            });
             let rstd: Vec<f32> = stats.iter().map(|&(_, v)| 1.0 / (v + eps as f32).sqrt()).collect();
-            out.par_chunks_mut(c * s).zip(xv.par_chunks(c * s)).for_each(|(o, xi)| {
+            let scale: Vec<f32> = (0..c).map(|ch| rstd[ch] * wv.as_ref().map_or(1.0, |w| w[ch])).collect();
+            let shift: Vec<f32> = bv.clone().unwrap_or_else(|| vec![0.0; c]);
+            let mu: Vec<f32> = stats.iter().map(|&(mu, _)| mu).collect();
+            crate::hot::for_chunks_mut(&mut out, c * s, |i, o| {
+                let xi = &xv[i * c * s..][..o.len()];
+                if s == 1 {
+                    // one value per channel: straight down the row (a per-channel sub-slice each cost more than the math)
+                    for ((((d, &v), &m), &k), &b) in o.iter_mut().zip(xi).zip(&mu).zip(&scale).zip(&shift) {
+                        *d = (v - m) * k + b;
+                    }
+                    return;
+                }
                 for ch in 0..c {
-                    let scale = rstd[ch] * wv.as_ref().map_or(1.0, |w| w[ch]);
-                    let shift = bv.as_ref().map_or(0.0, |b| b[ch]);
-                    let mu = stats[ch].0;
                     for (d, &v) in o[ch * s..(ch + 1) * s].iter_mut().zip(&xi[ch * s..(ch + 1) * s]) {
-                        *d = (v - mu) * scale + shift;
+                        *d = (v - mu[ch]) * scale[ch] + shift[ch];
                     }
                 }
             });
@@ -165,7 +192,7 @@ impl Tensor {
                 let y2 = crate::nn::functional_ext::batch_norm(&x_c, None, None, w_c.as_ref(), b_c.as_ref(), true, 0.0, eps)?;
                 let wrt: Vec<usize> = (0..ins.len()).filter(|&i| ins[i].requires_grad()).collect();
                 let wrt_t: Vec<Tensor> = wrt.iter().map(|&i| ins[i].clone()).collect();
-                let gs = crate::tensor::grad(&[y2], &wrt_t, Some(&[up.clone()]), true)?;
+                let gs = crate::tensor::grad(&[y2], &wrt_t, Some(std::slice::from_ref(up)), true)?;
                 let mut res: Vec<Option<Tensor>> = vec![None; ins.len()];
                 for (k, &i) in wrt.iter().enumerate() {
                     res[i] = gs[k].clone();
@@ -176,23 +203,29 @@ impl Tensor {
             let mut dx = scratch(numel);
             let sums: Vec<(f64, f64)> = with_f32(&xd, |xv| {
                 with_f32(up, |dy| {
-                    let sums: Vec<(f64, f64)> = (0..c)
-                        .into_par_iter()
-                        .map(|ch| {
-                            let mut t = (0.0f64, 0.0f64);
-                            for i in 0..n {
+                    let mut sums = vec![(0.0f64, 0.0f64); c];
+                    crate::hot::for_chunks_mut(&mut sums, block, |bk, t| {
+                        let lo = bk * block;
+                        for i in 0..n {
+                            for (k, t) in t.iter_mut().enumerate() {
+                                let ch = lo + k;
                                 let r = (i * c + ch) * s..(i * c + ch + 1) * s;
-                                let (a, b) = sum_dy_dyx32(&dy[r.clone()], &xv[r], mean[ch]);
+                                let (a, b) = if s == 1 {
+                                    let g = dy[r.start] as f64;
+                                    (g, g * ((xv[r.start] - mean[ch]) as f64))
+                                } else {
+                                    sum_dy_dyx32(&dy[r.clone()], &xv[r], mean[ch])
+                                };
                                 t.0 += a;
                                 t.1 += b;
                             }
-                            t
-                        })
-                        .collect();
+                        }
+                    });
                     // per channel: mean(dy) and mean(dy * xhat), with xhat = (x - mean) * rstd
                     let (mdy, mdyx): (Vec<f32>, Vec<f32>) =
                         sums.iter().enumerate().map(|(ch, &(a, b))| ((a / m) as f32, (b * rstd[ch] as f64 / m) as f32)).unzip();
-                    dx.par_chunks_mut(c * s).zip(xv.par_chunks(c * s)).zip(dy.par_chunks(c * s)).for_each(|((o, xi), di)| {
+                    crate::hot::for_chunks_mut(&mut dx, c * s, |i, o| {
+                        let (xi, di) = (&xv[i * c * s..][..o.len()], &dy[i * c * s..][..o.len()]);
                         for ch in 0..c {
                             let k = rstd[ch] * wv.as_ref().map_or(1.0, |w| w[ch]);
                             let (mu, r, a, b) = (mean[ch], rstd[ch], mdy[ch], mdyx[ch]);

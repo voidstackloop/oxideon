@@ -21,3 +21,8 @@ a.out
 *.tmp.*
 *.bak.tmp
 examples/browser_demo/pkg/
+
+# Local build directory and profiler output
+/target-alt/
+/p.out
+/prof.out

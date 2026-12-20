@@ -264,7 +264,12 @@ fn argmax_windows<T: Copy + PartialOrd + Send + Sync>(
     #[cfg(feature = "rayon")]
     {
         use rayon::prelude::*;
-        idx.par_chunks_mut(n_out).enumerate().for_each(|(p, out)| body(p, out));
+        // small inputs stay on this thread: waking the pool cost 10x the scan itself
+        if data.len() >= 1 << 15 {
+            idx.par_chunks_mut(n_out).enumerate().for_each(|(p, out)| body(p, out));
+        } else {
+            idx.chunks_mut(n_out).enumerate().for_each(|(p, out)| body(p, out));
+        }
     }
     #[cfg(not(feature = "rayon"))]
     for (p, out) in idx.chunks_mut(n_out).enumerate() {
@@ -348,6 +353,19 @@ pub fn max_pool_nd_with_indices(
             return Ok((values, idx.reshape(&full)?));
         }
     }
+    // non-overlapping unpadded windows over host f32 data (the usual `max_pool(2)`): the winners are found straight from the
+    // image, with no window table to build
+    if stride == kernel
+        && padding.iter().all(|&p| p == 0)
+        && dilation.iter().all(|&d| d == 1)
+        && n_out > 0
+        && (0..nd).all(|d| out[d] * kernel[d] <= spatial[d])
+        && x.dtype() == DType::F32
+        && x.device().is_cpu()
+        && let Some(r) = max_pool_tiles_f32(x, nd, kernel, &out, &spatial)?
+    {
+        return Ok(r);
+    }
     let windows = (0..n_out)
         .map(|o| {
             let coord = unravel(o, &out);
@@ -368,6 +386,65 @@ pub fn max_pool_nd_with_indices(
         })
         .collect();
     pool_by_windows(x, nd, &out, windows)
+}
+
+/// [`max_pool_nd_with_indices`] for non-overlapping unpadded windows (`stride == kernel`) over contiguous host f32 data: the
+/// first maximum of each window in row-major order (a NaN wins, the last one), found without a window table, then the values
+/// as a differentiable gather of the indices. `None` when `x` is not contiguous host f32 data.
+fn max_pool_tiles_f32(x: &Tensor, nd: usize, kernel: &[usize], out: &[usize], spatial: &[usize]) -> Result<Option<(Tensor, Tensor)>> {
+    let shape = x.shape().to_vec();
+    let lead = &shape[..shape.len() - nd];
+    let planes: usize = lead.iter().product();
+    let plane_len: usize = spatial.iter().product();
+    let n_out: usize = out.iter().product();
+    if plane_len > u32::MAX as usize {
+        return Ok(None);
+    }
+    // three extents whatever `nd` is (leading ones are 1)
+    let (mut k, mut o, mut sp) = ([1usize; 3], [1usize; 3], [1usize; 3]);
+    for d in 0..nd {
+        (k[3 - nd + d], o[3 - nd + d], sp[3 - nd + d]) = (kernel[d], out[d], spatial[d]);
+    }
+    let mut idx = crate::pool::take::<i64>(planes * n_out).unwrap_or_else(|| vec![0i64; planes * n_out]);
+    if idx.len() != planes * n_out {
+        idx = vec![0i64; planes * n_out];
+    }
+    {
+        let Some(guard) = x.storage().cpu_ref().ok() else { return Ok(None) };
+        let CpuStorage::F32(v) = &*guard else { return Ok(None) };
+        let Some(r) = x.layout().contiguous_range_in(v.len()) else { return Ok(None) };
+        let data = &v[r];
+        crate::hot::for_chunks_mut(&mut idx, n_out, |p, dst| {
+            let src = &data[p * plane_len..(p + 1) * plane_len];
+            let mut at_out = 0usize;
+            for o0 in 0..o[0] {
+                for o1 in 0..o[1] {
+                    for o2 in 0..o[2] {
+                        let first = (o0 * k[0] * sp[1] + o1 * k[1]) * sp[2] + o2 * k[2];
+                        let (mut at, mut best) = (first, src[first]);
+                        for f0 in 0..k[0] {
+                            for f1 in 0..k[1] {
+                                let row = first + (f0 * sp[1] + f1) * sp[2];
+                                for (f2, &val) in src[row..row + k[2]].iter().enumerate() {
+                                    if val > best || val.is_nan() {
+                                        best = val;
+                                        at = row + f2;
+                                    }
+                                }
+                            }
+                        }
+                        dst[at_out] = at as i64;
+                        at_out += 1;
+                    }
+                }
+            }
+        });
+    }
+    let mut full = lead.to_vec();
+    full.extend_from_slice(out);
+    let indices = Tensor::from_storage(crate::backend::Storage::new_cpu(CpuStorage::I64(idx)), crate::layout::Layout::contiguous(vec![planes, n_out]));
+    let values = x.reshape(&[planes, plane_len])?.gather(1, &indices)?.reshape(&full)?;
+    Ok(Some((values, indices.reshape(&full)?)))
 }
 
 /// Adaptive max pooling over the last `output_size.len()` (1 to 3) dimensions with the indices of the maxima, like
@@ -459,6 +536,16 @@ impl FlatWindows {
     }
 }
 
+/// [`crate::hot::for_chunks_mut`], on this thread when the whole job (`work` element operations) is small: waking the
+/// workers cost more than the loop (a 4 x 8 x 8 average pool took 6x the reference's time).
+fn planes_mut<T: Send>(dst: &mut [T], chunk: usize, work: usize, f: impl Fn(usize, &mut [T]) + Sync + Send) {
+    if work >= 1 << 15 {
+        crate::hot::for_chunks_mut(dst, chunk, f);
+    } else {
+        dst.chunks_mut(chunk.max(1)).enumerate().for_each(|(i, d)| f(i, d));
+    }
+}
+
 /// Sums every window of every plane (accumulated in f64, as the reference CPU kernels do for f32) and scales it by
 /// `inv_div[o]`. Planes run in parallel.
 fn window_means<T: Copy + Into<f64> + Send + Sync, O: Copy + Send + Sync>(
@@ -480,21 +567,16 @@ fn window_means<T: Copy + Into<f64> + Send + Sync, O: Copy + Send + Sync>(
             *slot = cast(acc * inv_div[o]);
         }
     };
-    #[cfg(feature = "rayon")]
-    {
-        use rayon::prelude::*;
-        out.par_chunks_mut(n_out).enumerate().for_each(|(p, dst)| body(p, dst));
-    }
-    #[cfg(not(feature = "rayon"))]
-    for (p, dst) in out.chunks_mut(n_out).enumerate() {
-        body(p, dst);
-    }
+    // planes on the warm workers (a rayon task per plane woke the pool for every few microseconds of work)
+    let work = out.len() / n_out.max(1) * w.flat.len();
+    planes_mut(out, n_out.max(1), work, body);
 }
 
 /// The backward of [`window_means`]: every window spreads `g[o] * inv_div[o]` over its elements. Each plane writes only its
 /// own slice of `dx`, so planes run in parallel without atomics.
-fn window_means_backward<T: Copy + Send + Sync>(
-    g: &[f64],
+#[allow(clippy::too_many_arguments)]
+fn window_means_backward<G: Copy + Into<f64> + Send + Sync, T: Copy + Send + Sync>(
+    g: &[G],
     plane_len: usize,
     w: &FlatWindows,
     inv_div: &[f64],
@@ -508,22 +590,15 @@ fn window_means_backward<T: Copy + Send + Sync>(
         dst.fill(zero);
         let gp = &g[plane * n_out..(plane + 1) * n_out];
         for o in 0..n_out {
-            let v = cast(gp[o] * inv_div[o]);
+            let v = cast(gp[o].into() * inv_div[o]);
             for &f in w.get(o) {
                 let s = &mut dst[f as usize];
                 *s = add(*s, v);
             }
         }
     };
-    #[cfg(feature = "rayon")]
-    {
-        use rayon::prelude::*;
-        dx.par_chunks_mut(plane_len).enumerate().for_each(|(p, dst)| body(p, dst));
-    }
-    #[cfg(not(feature = "rayon"))]
-    for (p, dst) in dx.chunks_mut(plane_len).enumerate() {
-        body(p, dst);
-    }
+    let work = dx.len() / plane_len.max(1) * w.flat.len();
+    planes_mut(dx, plane_len.max(1), work, body);
 }
 
 /// Average of every window over the last `nd` dimensions of `x` (`[*lead, *spatial]` -> `[*lead, *out_shape]`), each
@@ -594,8 +669,10 @@ fn mean_by_windows(x: &Tensor, nd: usize, out_shape: &[usize], w: FlatWindows, i
     }
     let (w, inv_div, dev) = (std::sync::Arc::new(w), std::sync::Arc::new(inv_div), x.device());
     Ok(Tensor::from_op(value.storage().clone(), value.layout().clone(), "mean_by_windows", vec![x.clone()], move |g| {
-        let gv = g.to_vec::<f64>()?;
         let dx = if dtype == DType::F32 {
+            // the gradient read as f32 (each product is still formed in f64 and rounded once, as before): a broadcast
+            // `sum` gradient was widened to a fresh f64 copy on one thread first
+            let gv = g.to_vec::<f32>()?;
             // a pooled buffer (every plane fills its slice first) handed over without another copy
             let len = planes * plane_len;
             let mut dx: Vec<f32> = crate::pool::take::<f32>(len).unwrap_or_default();
@@ -609,6 +686,7 @@ fn mean_by_windows(x: &Tensor, nd: usize, out_shape: &[usize], w: FlatWindows, i
                 Tensor::from_slice_on(&dx, &shape, &dev)?
             }
         } else {
+            let gv = g.to_vec::<f64>()?;
             let mut dx = vec![0.0f64; planes * plane_len];
             window_means_backward(&gv, plane_len, &w, &inv_div, &mut dx, 0.0, |a| a, |a, b| a + b);
             Tensor::from_slice_on(&dx, &shape, &dev)?.to_dtype(dtype)?
@@ -652,6 +730,37 @@ pub fn avg_pool_nd(
         (0..nd).map(|d| pooled_len(spatial[d], kernel[d], stride[d], padding[d], 1, ceil_mode)).collect::<Result<_>>()?;
     let n_out: usize = out.iter().product();
     let plane_len: usize = spatial.iter().product();
+    // the common pooling (1-D to 3-D, kernel == stride, no padding, every window inside, host f32): tiles read straight from the
+    // image, with no window table to build
+    if padding.iter().all(|&p| p == 0)
+        && stride == kernel
+        && n_out > 0
+        && plane_len > 0
+        && (0..nd).all(|d| out[d] * kernel[d] <= spatial[d])
+        && x.dtype() == DType::F32
+        && x.device().is_cpu()
+    {
+        let div = divisor_override.map_or(kernel.iter().product::<usize>() as f64, |v| v as f64);
+        if let Some(t) = avg_pool_tiles_f32(x, nd, kernel, &out, &spatial, 1.0 / div)? {
+            return Ok(t);
+        }
+    }
+    // any other host f32 pooling (stride 1, padding, ceil_mode): the same sums accumulated a window row at a time, which
+    // vectorizes and needs no per-element window table (stride-1 3x3 pooling was 4x the reference, (5, 1) 14x)
+    if n_out > 0 && plane_len > 0 && x.dtype() == DType::F32 && x.device().is_cpu() {
+        let dims = std::array::from_fn(|d| {
+            (d + nd).checked_sub(3).map_or(PoolDim { out: 1, sp: 1, k: 1, s: 1, p: 0 }, |d| PoolDim {
+                out: out[d],
+                sp: spatial[d],
+                k: kernel[d],
+                s: stride[d],
+                p: padding[d],
+            })
+        });
+        if let Some(t) = avg_pool_rows_f32(x, nd, dims, count_include_pad, divisor_override)? {
+            return Ok(t);
+        }
+    }
     let mut inv_div = Vec::with_capacity(n_out);
     let w = FlatWindows::new(n_out, plane_len, |o, flat| {
         let coord = unravel(o, &out);
@@ -688,6 +797,270 @@ pub fn avg_pool_nd(
     mean_by_windows(x, nd, &out, w, inv_div)
 }
 
+/// One spatial dimension of a pooling: output and input extent, kernel, stride, padding.
+#[derive(Clone, Copy)]
+struct PoolDim {
+    out: usize,
+    sp: usize,
+    k: usize,
+    s: usize,
+    p: usize,
+}
+
+impl PoolDim {
+    /// The input positions window `o` covers: `[lo, hi)`.
+    fn window(&self, o: usize) -> (usize, usize) {
+        let lo = (o * self.s).saturating_sub(self.p);
+        (lo, (o * self.s + self.k).saturating_sub(self.p).min(self.sp).max(lo))
+    }
+
+    /// The length of window `o` clipped to the padded extent (the `count_include_pad` divisor).
+    fn padded_len(&self, o: usize) -> usize {
+        let start = (o * self.s) as isize - self.p as isize;
+        ((start + self.k as isize).min((self.sp + self.p) as isize) - start).max(0) as usize
+    }
+
+    /// The outputs `[lo, hi)` whose window has a tap `f` inside the input (at `o * s + f - p`).
+    fn outputs(&self, f: usize) -> (usize, usize) {
+        let lo = self.p.saturating_sub(f).div_ceil(self.s);
+        (lo, (self.sp + self.p).saturating_sub(f).div_ceil(self.s).min(self.out).max(lo))
+    }
+}
+
+/// [`avg_pool_nd`] for overlapping or padded windows over host f32 data (1-D to 3-D, missing leading dimensions have extent
+/// 1): each window is summed in f64 in row-major order, a whole output row at a time. `None` when `x` is not contiguous.
+fn avg_pool_rows_f32(
+    x: &Tensor,
+    nd: usize,
+    d: [PoolDim; 3],
+    count_include_pad: bool,
+    divisor_override: Option<i64>,
+) -> Result<Option<Tensor>> {
+    let shape = x.shape().to_vec();
+    let (plane_len, n_out, ow) = (d[0].sp * d[1].sp * d[2].sp, d[0].out * d[1].out * d[2].out, d[2].out);
+    let planes: usize = shape[..shape.len() - nd].iter().product();
+    let mut full = shape[..shape.len() - nd].to_vec();
+    full.extend_from_slice(&[d[0].out, d[1].out, d[2].out][3 - nd..]);
+    let len = planes * n_out;
+    // the divisor's inverse per output position (the same for every plane)
+    let count = |dim: &PoolDim, o: usize| {
+        if count_include_pad {
+            dim.padded_len(o)
+        } else {
+            let (lo, hi) = dim.window(o);
+            hi - lo
+        }
+    };
+    let mut inv = Vec::with_capacity(n_out);
+    for o0 in 0..d[0].out {
+        for o1 in 0..d[1].out {
+            let c01 = count(&d[0], o0) * count(&d[1], o1);
+            inv.extend((0..ow).map(|o2| match divisor_override {
+                Some(v) => 1.0 / v as f64,
+                // an empty window (possible only with ceil_mode) averages to 0/0 = NaN in the reference too
+                None => 1.0 / (c01 * count(&d[2], o2)) as f64,
+            }));
+        }
+    }
+    // (start of the input row, taps along the last dimension) for every window row of output row (o0, o1)
+    let rows_of = move |o0: usize, o1: usize| {
+        let ((l0, h0), (l1, h1)) = (d[0].window(o0), d[1].window(o1));
+        (l0..h0).flat_map(move |i0| (l1..h1).map(move |i1| (i0 * d[1].sp + i1) * d[2].sp))
+    };
+    // the first input position that tap `f` of the last dimension reads (at output `lo`), with its outputs
+    let tap = move |f: usize| {
+        let (lo, hi) = d[2].outputs(f);
+        (lo, hi, (lo * d[2].s + f).wrapping_sub(d[2].p))
+    };
+    let taps = d[2].k.min(d[2].sp + d[2].p);
+    let mut o32: Vec<f32> = crate::pool::take::<f32>(len).unwrap_or_default();
+    if o32.len() != len {
+        o32 = vec![0.0f32; len];
+    }
+    {
+        let Some(guard) = x.storage().cpu_ref().ok() else { return Ok(None) };
+        let CpuStorage::F32(v) = &*guard else { return Ok(None) };
+        let Some(r) = x.layout().contiguous_range_in(v.len()) else { return Ok(None) };
+        let data = &v[r];
+        // a few hundred outputs per task, across planes (a batch of one plane still uses every worker)
+        let block = 512usize.div_ceil(ow).max(1) * ow;
+        let work = len.saturating_mul(d[0].k.min(d[0].sp) * d[1].k.min(d[1].sp) * taps);
+        planes_mut(&mut o32, block, work, |b, dst| {
+            let mut acc = vec![0.0f64; ow];
+            for (j, out_row) in dst.chunks_mut(ow).enumerate() {
+                let row = b * (block / ow) + j;
+                let (plane, at) = (row / (d[0].out * d[1].out), row % (d[0].out * d[1].out));
+                let src = &data[plane * plane_len..(plane + 1) * plane_len];
+                acc.iter_mut().for_each(|a| *a = 0.0);
+                for start in rows_of(at / d[1].out, at % d[1].out) {
+                    let line = &src[start..start + d[2].sp];
+                    for f in 0..taps {
+                        let (lo, hi, first) = tap(f);
+                        if lo >= hi {
+                            continue;
+                        }
+                        if d[2].s == 1 {
+                            for (a, &v) in acc[lo..hi].iter_mut().zip(&line[first..]) {
+                                *a += f64::from(v);
+                            }
+                        } else {
+                            for (a, &v) in acc[lo..hi].iter_mut().zip(line[first..].iter().step_by(d[2].s)) {
+                                *a += f64::from(v);
+                            }
+                        }
+                    }
+                }
+                for ((o, a), i) in out_row.iter_mut().zip(&acc).zip(&inv[at * ow..(at + 1) * ow]) {
+                    *o = (a * i) as f32;
+                }
+            }
+        });
+    }
+    let value = Tensor::from_storage(Storage::new_cpu(CpuStorage::F32(o32)), crate::layout::Layout::contiguous(full));
+    if !(crate::tensor::is_grad_enabled() && x.requires_grad()) {
+        return Ok(Some(value));
+    }
+    Ok(Some(Tensor::from_op(value.storage().clone(), value.layout().clone(), "mean_by_windows", vec![x.clone()], move |g| {
+        let total = planes * plane_len;
+        let mut dx: Vec<f32> = crate::pool::take::<f32>(total).unwrap_or_default();
+        if dx.len() != total {
+            dx = vec![0.0f32; total];
+        }
+        let body = |gv: &[f32], dx: &mut [f32]| planes_mut(dx, plane_len, total, |p, dst| {
+            let gp = &gv[p * n_out..(p + 1) * n_out];
+            dst.fill(0.0);
+            let mut share = vec![0.0f32; ow];
+            for o0 in 0..d[0].out {
+                for o1 in 0..d[1].out {
+                    let at = (o0 * d[1].out + o1) * ow;
+                    for ((v, &g), i) in share.iter_mut().zip(&gp[at..at + ow]).zip(&inv[at..at + ow]) {
+                        *v = (f64::from(g) * i) as f32;
+                    }
+                    for start in rows_of(o0, o1) {
+                        let line = &mut dst[start..start + d[2].sp];
+                        // taps from the last, so each input element receives its outputs in output order
+                        for f in (0..taps).rev() {
+                            let (lo, hi, first) = tap(f);
+                            if lo >= hi {
+                                continue;
+                            }
+                            if d[2].s == 1 {
+                                for (a, &v) in line[first..].iter_mut().zip(&share[lo..hi]) {
+                                    *a += v;
+                                }
+                            } else {
+                                for (a, &v) in line[first..].iter_mut().step_by(d[2].s).zip(&share[lo..hi]) {
+                                    *a += v;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        if crate::ops::with_f32_any(g, |gv| body(gv, &mut dx))?.is_none() {
+            body(&g.to_vec::<f32>()?, &mut dx);
+        }
+        Ok(vec![Some(Tensor::from_storage(Storage::new_cpu(CpuStorage::F32(dx)), crate::layout::Layout::contiguous(shape.clone())))])
+    })))
+}
+
+/// [`avg_pool_nd`] for non-overlapping unpadded windows (1-D to 3-D) over host f32 data: each window's elements are summed in
+/// f64 in row-major order and scaled by `inv` (the values of the general window table), and the backward spreads `g * inv` over
+/// each window (cells past the last window stay 0). `None` when `x` is not a contiguous host f32 tensor.
+fn avg_pool_tiles_f32(x: &Tensor, nd: usize, kernel: &[usize], out_dims: &[usize], spatial: &[usize], inv: f64) -> Result<Option<Tensor>> {
+    // three extents whatever `nd` is (leading ones are 1)
+    let (mut k, mut out, mut sp) = ([1usize; 3], [1usize; 3], [1usize; 3]);
+    for d in 0..nd {
+        (k[3 - nd + d], out[3 - nd + d], sp[3 - nd + d]) = (kernel[d], out_dims[d], spatial[d]);
+    }
+    let shape = x.shape().to_vec();
+    let (plane_len, n_out) = (sp[0] * sp[1] * sp[2], out[0] * out[1] * out[2]);
+    let planes: usize = shape[..shape.len() - nd].iter().product();
+    let mut full = shape[..shape.len() - nd].to_vec();
+    full.extend_from_slice(out_dims);
+    let len = planes * n_out;
+    let mut o32: Vec<f32> = crate::pool::take::<f32>(len).unwrap_or_default();
+    if o32.len() != len {
+        o32 = vec![0.0f32; len];
+    }
+    {
+        let Some(guard) = x.storage().cpu_ref().ok() else { return Ok(None) };
+        let CpuStorage::F32(v) = &*guard else { return Ok(None) };
+        let Some(r) = x.layout().contiguous_range_in(v.len()) else { return Ok(None) };
+        let data = &v[r];
+        planes_mut(&mut o32, n_out, planes * plane_len, |p, dst| {
+            let src = &data[p * plane_len..(p + 1) * plane_len];
+            let mut acc = vec![0.0f64; out[2]];
+            for o0 in 0..out[0] {
+                for o1 in 0..out[1] {
+                    acc.iter_mut().for_each(|a| *a = 0.0);
+                    for f0 in 0..k[0] {
+                        for f1 in 0..k[1] {
+                            let row = &src[((o0 * k[0] + f0) * sp[1] + o1 * k[1] + f1) * sp[2]..][..out[2] * k[2]];
+                            if k[2] >= 4 {
+                                // each window's run read whole (the same additions in the same order): the loop below
+                                // reads every k-th element, 1.6x the reference's time for 8 x 8 windows
+                                for (a, win) in acc.iter_mut().zip(row.chunks_exact(k[2])) {
+                                    for &v in win {
+                                        *a += f64::from(v);
+                                    }
+                                }
+                                continue;
+                            }
+                            for f2 in 0..k[2] {
+                                for (a, win) in acc.iter_mut().zip(row.chunks_exact(k[2])) {
+                                    *a += f64::from(win[f2]);
+                                }
+                            }
+                        }
+                    }
+                    let at = (o0 * out[1] + o1) * out[2];
+                    for (d, a) in dst[at..at + out[2]].iter_mut().zip(&acc) {
+                        *d = (a * inv) as f32;
+                    }
+                }
+            }
+        });
+    }
+    let value = Tensor::from_storage(Storage::new_cpu(CpuStorage::F32(o32)), crate::layout::Layout::contiguous(full));
+    if !(crate::tensor::is_grad_enabled() && x.requires_grad()) {
+        return Ok(Some(value));
+    }
+    Ok(Some(Tensor::from_op(value.storage().clone(), value.layout().clone(), "mean_by_windows", vec![x.clone()], move |g| {
+        let total = planes * plane_len;
+        let mut dx: Vec<f32> = crate::pool::take::<f32>(total).unwrap_or_default();
+        if dx.len() != total {
+            dx = vec![0.0f32; total];
+        }
+        let body = |gv: &[f32], dx: &mut [f32]| planes_mut(dx, plane_len, total, |p, dst| {
+            let gp = &gv[p * n_out..(p + 1) * n_out];
+            dst.fill(0.0);
+            for o0 in 0..out[0] {
+                for o1 in 0..out[1] {
+                    // the first row of the window block is formed once, the block's other rows copy it
+                    let first = (o0 * k[0] * sp[1] + o1 * k[1]) * sp[2];
+                    for o2 in 0..out[2] {
+                        let v = (f64::from(gp[(o0 * out[1] + o1) * out[2] + o2]) * inv) as f32;
+                        dst[first + o2 * k[2]..first + (o2 + 1) * k[2]].fill(v);
+                    }
+                    for f0 in 0..k[0] {
+                        for f1 in 0..k[1] {
+                            if f0 + f1 > 0 {
+                                dst.copy_within(first..first + out[2] * k[2], first + (f0 * sp[1] + f1) * sp[2]);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        if crate::ops::with_f32_any(g, |gv| body(gv, &mut dx))?.is_none() {
+            body(&g.to_vec::<f32>()?, &mut dx);
+        }
+        Ok(vec![Some(Tensor::from_storage(Storage::new_cpu(CpuStorage::F32(dx)), crate::layout::Layout::contiguous(shape.clone())))])
+    })))
+}
+
 /// Adaptive average pooling over the last `output_size.len()` (1 to 3) dimensions: output position `o` of a dimension of
 /// length `L` averages `[floor(o L / out), ceil((o + 1) L / out))`.
 pub fn adaptive_avg_pool_nd(x: &Tensor, output_size: &[usize]) -> Result<Tensor> {
@@ -708,6 +1081,19 @@ pub fn adaptive_avg_pool_nd(x: &Tensor, output_size: &[usize]) -> Result<Tensor>
     let spatial: Vec<usize> = x.shape()[x.ndim() - nd..].to_vec();
     let n_out: usize = output_size.iter().product();
     let plane_len: usize = spatial.iter().product();
+    // global average pooling (every output size 1, the classifier head of most CNNs) is the mean over the trailing dimensions,
+    // which the reduction kernel reads as contiguous rows (through the window table it was a gather of every element, 2.4x
+    // the reference's time)
+    if n_out == 1 && plane_len > 0 && x.dtype().is_floating_point() && x.device().is_cpu() {
+        let axes: Vec<isize> = (x.ndim() - nd..x.ndim()).map(|a| a as isize).collect();
+        return x.mean_axes(&axes, true);
+    }
+    // integer factors (area downsampling by 2, 4, ...): every window is a whole tile, which `avg_pool`'s kernel reads
+    // straight from the image (the window table gathered it element by element: 8x slower)
+    if plane_len > 0 && x.dtype() == DType::F32 && x.device().is_cpu() && (0..nd).all(|d| spatial[d] % output_size[d] == 0) {
+        let tile: Vec<usize> = (0..nd).map(|d| spatial[d] / output_size[d]).collect();
+        return avg_pool_nd(x, &tile, &tile, &vec![0; nd], false, true, None);
+    }
     let mut inv_div = Vec::with_capacity(n_out);
     let w = FlatWindows::new(n_out, plane_len, |o, flat| {
         let coord = unravel(o, output_size);
@@ -736,6 +1122,92 @@ mod tests {
 
     fn vals(t: &Tensor) -> Vec<f64> {
         t.to_vec::<f64>().unwrap()
+    }
+
+    #[test]
+    fn avg_pool2d_tiles_match_naive_windows_and_backward() {
+        // [2, 3, 7, 9] with 2 x 3 windows: the last row and no column are left over
+        let (n, c, h, w, kh, kw) = (2usize, 3usize, 7usize, 9usize, 2usize, 3usize);
+        let data: Vec<f32> = (0..n * c * h * w).map(|i| ((i * 37 % 101) as f32) * 0.173 - 4.0).collect();
+        let x = Tensor::from_slice(&data, &[n, c, h, w]).unwrap().requires_grad_(true);
+        let y = avg_pool_nd(&x, &[kh, kw], &[kh, kw], &[0, 0], false, true, None).unwrap();
+        let (oh, ow) = (h / kh, w / kw);
+        assert_eq!(y.shape(), &[n, c, oh, ow]);
+        let inv = 1.0 / (kh * kw) as f64;
+        let mut want = Vec::new();
+        for p in 0..n * c {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let mut acc = 0.0f64;
+                    for ky in 0..kh {
+                        for kx in 0..kw {
+                            acc += f64::from(data[p * h * w + (oy * kh + ky) * w + ox * kw + kx]);
+                        }
+                    }
+                    want.push((acc * inv) as f32);
+                }
+            }
+        }
+        assert_eq!(y.to_vec::<f32>().unwrap(), want);
+        let weights: Vec<f32> = (0..want.len()).map(|i| 1.0 + i as f32 * 0.25).collect();
+        let g = Tensor::from_slice(&weights, &[n, c, oh, ow]).unwrap();
+        y.mul(&g).unwrap().sum().unwrap().backward().unwrap();
+        let dx = x.grad().unwrap().to_vec::<f32>().unwrap();
+        let mut want_dx = vec![0.0f32; data.len()];
+        for p in 0..n * c {
+            for yy in 0..h {
+                for xx in 0..w {
+                    if yy / kh < oh && xx / kw < ow {
+                        want_dx[p * h * w + yy * w + xx] = (f64::from(weights[p * oh * ow + (yy / kh) * ow + xx / kw]) * inv) as f32;
+                    }
+                }
+            }
+        }
+        assert_eq!(dx, want_dx);
+    }
+
+    #[test]
+    fn max_pool_tiles_match_naive_windows_nan_and_ties() {
+        // [2, 3, 5, 7, 6] with 2 x 3 x 2 windows (the last depth, two columns and no row left over), ties and NaNs included
+        let (planes, d, h, w, k) = (6usize, 5usize, 7usize, 6usize, (2usize, 3usize, 2usize));
+        let mut data: Vec<f32> = (0..planes * d * h * w).map(|i| ((i * 37 % 11) as f32) - 5.0).collect();
+        data[40] = f32::NAN;
+        data[41] = f32::NAN;
+        let x = Tensor::from_slice(&data, &[2, 3, d, h, w]).unwrap().requires_grad_(true);
+        let (vals, idx) = max_pool_nd_with_indices(&x, &[k.0, k.1, k.2], &[k.0, k.1, k.2], &[0, 0, 0], &[1, 1, 1], false).unwrap();
+        let (od, oh, ow) = (d / k.0, h / k.1, w / k.2);
+        assert_eq!(vals.shape(), &[2, 3, od, oh, ow]);
+        let (iv, vv) = (idx.to_vec::<i64>().unwrap(), vals.to_vec::<f32>().unwrap());
+        let mut n = 0;
+        for p in 0..planes {
+            for a in 0..od {
+                for b in 0..oh {
+                    for c in 0..ow {
+                        let (mut at, mut best) = (usize::MAX, f32::NEG_INFINITY);
+                        let mut first = true;
+                        for fa in 0..k.0 {
+                            for fb in 0..k.1 {
+                                for fc in 0..k.2 {
+                                    let f = ((a * k.0 + fa) * h + b * k.1 + fb) * w + c * k.2 + fc;
+                                    let v = data[p * d * h * w + f];
+                                    if first || v > best || v.is_nan() {
+                                        best = v;
+                                        at = f;
+                                        first = false;
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(iv[n], at as i64, "index of window {n}");
+                        assert!(vv[n] == best || (vv[n].is_nan() && best.is_nan()));
+                        n += 1;
+                    }
+                }
+            }
+        }
+        vals.sum().unwrap().backward().unwrap();
+        let g = x.grad().unwrap().to_vec::<f32>().unwrap();
+        assert_eq!(g.iter().sum::<f32>() as usize, planes * od * oh * ow);
     }
 
     #[test]
@@ -855,6 +1327,8 @@ mod max_pool_nd_tests {
 struct DwGeom {
     n: usize,
     c: usize,
+    /// Input channels of one group (1 for depthwise) and output channels of one group.
+    ci: usize,
     mult: usize,
     h: usize,
     w: usize,
@@ -868,6 +1342,10 @@ struct DwGeom {
 }
 
 impl DwGeom {
+    fn oc_n(&self) -> usize {
+        self.c / self.ci * self.mult
+    }
+
     /// Output columns `ow` whose input column `ow * sw - pw + kj * dw` lies inside `[0, W)`, as a range.
     fn col_range(&self, kj: usize) -> std::ops::Range<usize> {
         let off = (kj * self.d.1) as isize - self.p.1 as isize; // iw = ow * sw + off
@@ -888,55 +1366,323 @@ impl DwGeom {
     }
 }
 
-trait DwElem: Copy + Default + Send + Sync + std::ops::Add<Output = Self> + std::ops::Mul<Output = Self> + std::ops::AddAssign + 'static {}
-impl DwElem for f32 {}
-impl DwElem for f64 {}
-
-/// `y[n, oc] = sum_{ki,kj} w[oc, ki, kj] * x[n, oc / mult, ...] (+ b[oc])`, one output plane per task.
-fn dw_forward<T: DwElem>(x: &[T], wt: &[T], b: Option<&[T]>, g: DwGeom) -> Vec<T> {
-    let (plane_in, plane_out, oc_n) = (g.h * g.w, g.oh * g.ow, g.c * g.mult);
-    let total = g.n * oc_n * plane_out;
-    let mut out = crate::pool::take::<T>(total).unwrap_or_else(|| vec![T::default(); total]);
-    let ranges: Vec<_> = (0..g.kw).map(|kj| g.col_range(kj)).collect();
-    let plane = |idx: usize, dst: &mut [T]| {
-        let (ni, oc) = (idx / oc_n, idx % oc_n);
-        let src = &x[(ni * g.c + oc / g.mult) * plane_in..][..plane_in];
-        let wk = &wt[oc * g.kh * g.kw..][..g.kh * g.kw];
-        dst.fill(b.map_or(T::default(), |b| b[oc]));
-        for oh in 0..g.oh {
-            let row = &mut dst[oh * g.ow..(oh + 1) * g.ow];
-            for ki in 0..g.kh {
-                let Some(ih) = g.in_row(oh, ki) else { continue };
-                let srow = &src[ih * g.w..(ih + 1) * g.w];
-                for kj in 0..g.kw {
-                    let wv = wk[ki * g.kw + kj];
-                    let r = ranges[kj].clone();
-                    if r.is_empty() {
-                        continue;
-                    }
-                    if g.s.1 == 1 {
-                        let c0 = g.in_col(r.start, kj);
-                        for (o, &v) in row[r.clone()].iter_mut().zip(&srow[c0..c0 + r.len()]) {
-                            *o += wv * v;
-                        }
-                    } else {
-                        for owi in r {
-                            row[owi] += wv * srow[g.in_col(owi, kj)];
-                        }
+trait DwElem: Copy + Default + Send + Sync + std::ops::Add<Output = Self> + std::ops::Mul<Output = Self> + std::ops::AddAssign + 'static {
+    /// Whether [`DwElem::add_interior`] has a block kernel for this element type.
+    const BLOCKS: bool = false;
+    /// Adds every tap to the output columns `inner` (each of which all `kw` taps reach, stride 1) of one plane with a
+    /// dedicated kernel; `false` when there is none, and the caller then goes tap by tap.
+    fn add_interior(_src: &[Self], _wk: &[Self], _dst: &mut [Self], _g: &DwGeom, _inner: std::ops::Range<usize>) -> bool {
+        false
+    }
+    /// The weight gradient of one channel, `sum(gy * x shifted by the tap)` over its planes, with a dedicated kernel for
+    /// stride 1 and rows already padded (`g.p.1 == 0`); `false` when there is none.
+    fn weight_taps(_gy: &[&[Self]], _x: &[&[Self]], _g: &DwGeom, _dwk: &mut [Self]) -> bool {
+        false
+    }
+}
+impl DwElem for f32 {
+    const BLOCKS: bool = cfg!(target_arch = "x86_64");
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn add_interior(src: &[f32], wk: &[f32], dst: &mut [f32], g: &DwGeom, inner: std::ops::Range<usize>) -> bool {
+        if !is_x86_feature_detected!("avx2") {
+            return false;
+        }
+        // SAFETY: AVX2 was detected; the kernel checks the extents
+        unsafe {
+            match (g.kh, g.kw) {
+                (3, 3) => dw_interior_f32_avx2::<3, 3>(src, wk, dst, g, inner),
+                (5, 5) => dw_interior_f32_avx2::<5, 5>(src, wk, dst, g, inner),
+                (7, 7) => dw_interior_f32_avx2::<7, 7>(src, wk, dst, g, inner),
+                _ => dw_interior_f32_avx2::<0, 0>(src, wk, dst, g, inner),
+            }
+        };
+        true
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn weight_taps(gy: &[&[f32]], x: &[&[f32]], g: &DwGeom, dwk: &mut [f32]) -> bool {
+        if !is_x86_feature_detected!("avx2") {
+            return false;
+        }
+        for (ki, row) in dwk.chunks_mut(g.kw).enumerate() {
+            for (m, out) in row.chunks_mut(4).enumerate() {
+                // SAFETY: AVX2 was detected; the kernel checks the extents
+                unsafe {
+                    match out.len() {
+                        4 => dw_weight_taps_f32_avx2::<4>(gy, x, g, ki, 4 * m, out),
+                        3 => dw_weight_taps_f32_avx2::<3>(gy, x, g, ki, 4 * m, out),
+                        2 => dw_weight_taps_f32_avx2::<2>(gy, x, g, ki, 4 * m, out),
+                        _ => dw_weight_taps_f32_avx2::<1>(gy, x, g, ki, 4 * m, out),
                     }
                 }
             }
         }
+        true
+    }
+}
+impl DwElem for f64 {}
+
+/// `M` neighbouring taps (from column `kj0`) of kernel row `ki` of [`DwElem::weight_taps`], the running sums in registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dw_weight_taps_f32_avx2<const M: usize>(gy: &[&[f32]], x: &[&[f32]], g: &DwGeom, ki: usize, kj0: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (n, step) = (g.ow, g.d.1);
+    assert!(g.p.1 == 0 && out.len() == M && (kj0 + M - 1) * step + n <= g.w);
+    let mask = _mm256_cmpgt_epi32(_mm256_set1_epi32((n % 8) as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    let mut acc = [_mm256_setzero_ps(); M];
+    for (gp, src) in gy.iter().zip(x) {
+        assert!(gp.len() >= g.oh * g.ow && src.len() >= g.h * g.w);
+        for oh in 0..g.oh {
+            let Some(ih) = g.in_row(oh, ki) else { continue };
+            // SAFETY: row `oh` of the gradient and row `ih` of the input are inside their planes (asserted above), and every
+            // tap column `(kj0 + m) * step + i` with `i < n` is below `w`; masked lanes are not read
+            unsafe {
+                let gr = gp.as_ptr().add(oh * n);
+                let sr = src.as_ptr().add(ih * g.w + kj0 * step);
+                let mut i = 0;
+                while i + 8 <= n {
+                    let gv = _mm256_loadu_ps(gr.add(i));
+                    for (m, a) in acc.iter_mut().enumerate() {
+                        *a = _mm256_add_ps(*a, _mm256_mul_ps(gv, _mm256_loadu_ps(sr.add(i + m * step))));
+                    }
+                    i += 8;
+                }
+                if i < n {
+                    let gv = _mm256_maskload_ps(gr.add(i), mask);
+                    for (m, a) in acc.iter_mut().enumerate() {
+                        *a = _mm256_add_ps(*a, _mm256_mul_ps(gv, _mm256_maskload_ps(sr.wrapping_add(i + m * step), mask)));
+                    }
+                }
+            }
+        }
+    }
+    for (o, a) in out.iter_mut().zip(acc) {
+        let mut v = [0.0f32; 8];
+        // SAFETY: `v` holds eight floats
+        unsafe { _mm256_storeu_ps(v.as_mut_ptr(), a) };
+        *o = ((v[0] + v[4]) + (v[1] + v[5])) + ((v[2] + v[6]) + (v[3] + v[7]));
+    }
+}
+
+/// [`DwElem::add_interior`] for `f32`: 32 (then 8, then the remaining) columns of an output row are held in registers
+/// while all `kh * kw` taps are added in `ki`, `kj` order, with one load and store of the output instead of one per tap
+/// (a loop per tap ran at 15 GMAC/s per core). Multiply then add, not fused, so the sums round as the tap-by-tap loop
+/// does. `KH`, `KW` fix the common kernel sizes at compile time so the tap loops unroll; 0 reads them from `g`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dw_interior_f32_avx2<const KH: usize, const KW: usize>(src: &[f32], wk: &[f32], dst: &mut [f32], g: &DwGeom, inner: std::ops::Range<usize>) {
+    use std::arch::x86_64::*;
+    let (kh, kw) = (if KH == 0 { g.kh } else { KH }, if KW == 0 { g.kw } else { KW });
+    let (n, first, step) = (inner.len(), g.in_col(inner.start, 0), g.d.1);
+    assert!((kh, kw) == (g.kh, g.kw) && n > 0 && first + (kw - 1) * step + n <= g.w && inner.end <= g.ow);
+    assert!(src.len() >= g.h * g.w && wk.len() >= kh * kw && dst.len() >= g.oh * g.ow);
+    let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    for oh in 0..g.oh {
+        // the kernel rows `k0..k1` that fall inside the image for this output row
+        let top = oh * g.s.0;
+        let k0 = g.p.0.saturating_sub(top).div_ceil(g.d.0).min(kh);
+        let k1 = (g.h + g.p.0).saturating_sub(top).div_ceil(g.d.0).clamp(k0, kh);
+        let whole = KH != 0 && k0 == 0 && k1 == KH;
+        // SAFETY (whole body): `inner.end <= ow`; every tap column `first + kj * step + i` with `i < n` is below `w` by
+        // the assertion above; for `ki` in `k0..k1` the input row `top + ki * d - p` is inside `0..h`
+        let out = unsafe { dst.as_mut_ptr().add(oh * g.ow + inner.start) };
+        macro_rules! taps {
+            ($from:expr, $to:expr, $w:ident, $row:ident, $add:block) => {
+                for ki in $from..$to {
+                    let base = unsafe { src.as_ptr().add((top + ki * g.d.0 - g.p.0) * g.w + first) };
+                    for kj in 0..kw {
+                        let $w = _mm256_set1_ps(unsafe { *wk.get_unchecked(ki * kw + kj) });
+                        let $row = unsafe { base.add(kj * step) };
+                        $add
+                    }
+                }
+            };
+        }
+        // a whole kernel takes the constant bounds, the rows next to the border the computed ones
+        macro_rules! all_taps {
+            ($w:ident, $row:ident, $add:block) => {
+                if whole {
+                    taps!(0, KH, $w, $row, $add);
+                } else {
+                    taps!(k0, k1, $w, $row, $add);
+                }
+            };
+        }
+        let mut i = 0;
+        while i + 32 <= n {
+            let [mut v0, mut v1, mut v2, mut v3] = unsafe {
+                [_mm256_loadu_ps(out.add(i)), _mm256_loadu_ps(out.add(i + 8)), _mm256_loadu_ps(out.add(i + 16)), _mm256_loadu_ps(out.add(i + 24))]
+            };
+            all_taps!(w, row, {
+                unsafe {
+                    v0 = _mm256_add_ps(v0, _mm256_mul_ps(w, _mm256_loadu_ps(row.add(i))));
+                    v1 = _mm256_add_ps(v1, _mm256_mul_ps(w, _mm256_loadu_ps(row.add(i + 8))));
+                    v2 = _mm256_add_ps(v2, _mm256_mul_ps(w, _mm256_loadu_ps(row.add(i + 16))));
+                    v3 = _mm256_add_ps(v3, _mm256_mul_ps(w, _mm256_loadu_ps(row.add(i + 24))));
+                }
+            });
+            unsafe {
+                _mm256_storeu_ps(out.add(i), v0);
+                _mm256_storeu_ps(out.add(i + 8), v1);
+                _mm256_storeu_ps(out.add(i + 16), v2);
+                _mm256_storeu_ps(out.add(i + 24), v3);
+            }
+            i += 32;
+        }
+        while i + 8 <= n {
+            let mut v = unsafe { _mm256_loadu_ps(out.add(i)) };
+            all_taps!(w, row, {
+                v = _mm256_add_ps(v, _mm256_mul_ps(w, unsafe { _mm256_loadu_ps(row.add(i)) }));
+            });
+            unsafe { _mm256_storeu_ps(out.add(i), v) };
+            i += 8;
+        }
+        if i < n {
+            // masked lanes are neither read nor written
+            let mask = _mm256_cmpgt_epi32(_mm256_set1_epi32((n - i) as i32), lanes);
+            let mut v = unsafe { _mm256_maskload_ps(out.add(i), mask) };
+            all_taps!(w, row, {
+                v = _mm256_add_ps(v, _mm256_mul_ps(w, unsafe { _mm256_maskload_ps(row.add(i), mask) }));
+            });
+            unsafe { _mm256_maskstore_ps(out.add(i), mask, v) };
+        }
+    }
+}
+
+/// `y[n, oc] = sum_{i,ki,kj} w[oc, i, ki, kj] * x[n, (oc / mult) * ci + i, ...] (+ b[oc])`, one output plane per task.
+fn dw_forward<T: DwElem>(x: &[T], wt: &[T], b: Option<&[T]>, g: DwGeom) -> Vec<T> {
+    let (plane_in, plane_out, oc_n, kk) = (g.h * g.w, g.oh * g.ow, g.oc_n(), g.kh * g.kw);
+    let total = g.n * oc_n * plane_out;
+    let mut out = crate::pool::take::<T>(total).unwrap_or_else(|| vec![T::default(); total]);
+    // a horizontal stride: the stride-1 kernel over every column, then every `s`-th kept (2x the multiplies at stride 2,
+    // eight at a time; the strided loop went one at a time and took 7x the reference's time)
+    let every = (T::BLOCKS && g.s.1 > 1 && g.s.1 <= 4 && g.ow > 0).then(|| DwGeom { ow: (g.ow - 1) * g.s.1 + 1, s: (g.s.0, 1), ..g });
+    let run = every.unwrap_or(g);
+    let ranges: Vec<_> = (0..run.kw).map(|kj| run.col_range(kj)).collect();
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = is_x86_feature_detected!("avx2");
+    let plane = |idx: usize, out: &mut [T]| {
+        let mut full = if every.is_some() { vec![T::default(); run.oh * run.ow] } else { Vec::new() };
+        let dst: &mut [T] = if every.is_some() { &mut full } else { &mut *out };
+        let (ni, oc) = (idx / oc_n, idx % oc_n);
+        dst.fill(b.map_or(T::default(), |b| b[oc]));
+        for i in 0..g.ci {
+            let src = &x[(ni * g.c + oc / g.mult * g.ci + i) * plane_in..][..plane_in];
+            let wk = &wt[(oc * g.ci + i) * kk..][..kk];
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // SAFETY: AVX2 was detected. The same operations in the same order as the baseline build (no fused
+                // multiply-add is enabled), on 256-bit lanes.
+                unsafe { dw_plane_avx2(src, wk, dst, &run, &ranges) };
+                continue;
+            }
+            dw_plane(src, wk, dst, &run, &ranges);
+        }
+        if every.is_some() {
+            for (to, from) in out.chunks_mut(g.ow).zip(full.chunks(run.ow)) {
+                for (o, &v) in to.iter_mut().zip(from.iter().step_by(g.s.1)) {
+                    *o = v;
+                }
+            }
+        }
     };
-    use rayon::prelude::*;
     if plane_out > 0 {
-        out.par_chunks_mut(plane_out).enumerate().for_each(|(i, d)| plane(i, d));
+        crate::hot::for_chunks_mut(&mut out, plane_out, plane);
     }
     out
 }
 
-/// Input gradient: each input plane gathers from its `mult` output planes (the transposed correlation).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dw_plane_avx2<T: DwElem>(src: &[T], wk: &[T], dst: &mut [T], g: &DwGeom, ranges: &[std::ops::Range<usize>]) {
+    dw_plane(src, wk, dst, g, ranges)
+}
+
+#[inline(always)]
+fn dw_plane<T: DwElem>(src: &[T], wk: &[T], dst: &mut [T], g: &DwGeom, ranges: &[std::ops::Range<usize>]) {
+    // stride 1: the block kernel, on rows padded with zeros so every tap reaches every output column (done tap by tap, the
+    // columns next to the border took as long as all the others). Each element sums its taps in the same order either way.
+    if T::BLOCKS && g.s.1 == 1 && g.ow > 0 {
+        if g.p.1 == 0 {
+            if T::add_interior(src, wk, dst, g, 0..g.ow) {
+                return;
+            }
+        } else {
+            let wide = DwGeom { w: g.w + 2 * g.p.1, p: (g.p.0, 0), ..*g };
+            let mut padded = vec![T::default(); g.h * wide.w];
+            for (to, from) in padded.chunks_mut(wide.w).zip(src.chunks(g.w)) {
+                to[g.p.1..][..g.w].copy_from_slice(from);
+            }
+            if T::add_interior(&padded, wk, dst, &wide, 0..g.ow) {
+                return;
+            }
+        }
+    }
+    for oh in 0..g.oh {
+        let row = &mut dst[oh * g.ow..(oh + 1) * g.ow];
+        for ki in 0..g.kh {
+            let Some(ih) = g.in_row(oh, ki) else { continue };
+            let srow = &src[ih * g.w..(ih + 1) * g.w];
+            for kj in 0..g.kw {
+                let wv = wk[ki * g.kw + kj];
+                let r = ranges[kj].clone();
+                if r.is_empty() {
+                    continue;
+                }
+                if g.s.1 == 1 {
+                    let c0 = g.in_col(r.start, kj);
+                    for (o, &v) in row[r.clone()].iter_mut().zip(&srow[c0..c0 + r.len()]) {
+                        *o += wv * v;
+                    }
+                } else {
+                    for owi in r {
+                        row[owi] += wv * srow[g.in_col(owi, kj)];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Input gradient: each input plane gathers from its group's `mult` output planes (the transposed correlation).
 fn dw_grad_input<T: DwElem>(gy: &[T], wt: &[T], g: DwGeom) -> Vec<T> {
+    // the gradient is itself a grouped convolution of the output gradient (zeros spread between its elements for a stride)
+    // with the kernel turned half a circle (the channel roles within a group swapped) and padding `d (k - 1) - p`, so it
+    // runs on the forward kernel
+    let reach = (g.d.0 * (g.kh - 1), g.d.1 * (g.kw - 1));
+    let kk = g.kh * g.kw;
+    let spread = T::BLOCKS && g.s.0 <= g.kh && g.s.1 <= g.kw && g.s.0 * g.s.1 <= 4;
+    if (g.s == (1, 1) || spread) && g.p.0 <= reach.0 && g.p.1 <= reach.1 && g.oh > 0 && g.ow > 0 {
+        let mut flipped = Vec::with_capacity(wt.len());
+        for ic in 0..g.c {
+            for m in 0..g.mult {
+                let at = ((ic / g.ci * g.mult + m) * g.ci + ic % g.ci) * kk;
+                flipped.extend(wt[at..][..kk].iter().rev().copied());
+            }
+        }
+        let p = (reach.0 - g.p.0, reach.1 - g.p.1);
+        let mut back = DwGeom { c: g.oc_n(), ci: g.mult, mult: g.ci, h: g.oh, w: g.ow, oh: g.h, ow: g.w, p, s: (1, 1), ..g };
+        if g.s == (1, 1) {
+            return dw_forward(gy, &flipped, None, back);
+        }
+        // (the last `< s` input rows / columns that no window reaches get the zeros at the far edge)
+        (back.h, back.w) = (g.h + 2 * g.p.0 - reach.0, g.w + 2 * g.p.1 - reach.1);
+        // a pooled buffer: a fresh multi-MB one page-faulted on every call (10x the convolution itself)
+        let len = g.n * g.oc_n() * back.h * back.w;
+        let mut wide = crate::pool::take::<T>(len).unwrap_or_else(|| vec![T::default(); len]);
+        wide.fill(T::default());
+        for (to, from) in wide.chunks_mut(back.h * back.w).zip(gy.chunks(g.oh * g.ow)) {
+            for (oh, row) in from.chunks(g.ow).enumerate() {
+                for (ow, &v) in row.iter().enumerate() {
+                    to[oh * g.s.0 * back.w + ow * g.s.1] = v;
+                }
+            }
+        }
+        let dx = dw_forward(&wide, &flipped, None, back);
+        crate::pool::give_typed(wide);
+        return dx;
+    }
     let (plane_in, plane_out) = (g.h * g.w, g.oh * g.ow);
     let total = g.n * g.c * plane_in;
     let mut dx = crate::pool::take::<T>(total).unwrap_or_else(|| vec![T::default(); total]);
@@ -945,9 +1691,9 @@ fn dw_grad_input<T: DwElem>(gy: &[T], wt: &[T], g: DwGeom) -> Vec<T> {
         let (ni, ic) = (idx / g.c, idx % g.c);
         dst.fill(T::default());
         for m in 0..g.mult {
-            let oc = ic * g.mult + m;
-            let gp = &gy[(ni * g.c * g.mult + oc) * plane_out..][..plane_out];
-            let wk = &wt[oc * g.kh * g.kw..][..g.kh * g.kw];
+            let oc = ic / g.ci * g.mult + m;
+            let gp = &gy[(ni * g.oc_n() + oc) * plane_out..][..plane_out];
+            let wk = &wt[(oc * g.ci + ic % g.ci) * kk..][..kk];
             for oh in 0..g.oh {
                 let grow = &gp[oh * g.ow..(oh + 1) * g.ow];
                 for ki in 0..g.kh {
@@ -974,50 +1720,126 @@ fn dw_grad_input<T: DwElem>(gy: &[T], wt: &[T], g: DwGeom) -> Vec<T> {
             }
         }
     };
-    use rayon::prelude::*;
+    use crate::rayon::prelude::*;
     if plane_in > 0 {
         dx.par_chunks_mut(plane_in).enumerate().for_each(|(i, d)| plane(i, d));
     }
     dx
 }
 
-/// Weight and bias gradients: one task per output channel, summing over the batch.
+/// Weight and bias gradients: one task per output channel, summing over the batch. With stride 1 each kernel tap adds its
+/// products into a row of `ow` lane sums over every row and image, summed once at the end: the compiler vectorizes that
+/// (a dot product per row, a chain of dependent additions, did not; 3x3 depthwise on 8 x 32 x 56 x 56 took 1.3x the
+/// reference's time).
 fn dw_grad_weight<T: DwElem>(gy: &[T], x: &[T], g: DwGeom, want_bias: bool) -> (Vec<T>, Vec<T>) {
-    let (plane_in, plane_out, oc_n, kk) = (g.h * g.w, g.oh * g.ow, g.c * g.mult, g.kh * g.kw);
+    let (plane_in, plane_out, oc_n, kk) = (g.h * g.w, g.oh * g.ow, g.oc_n(), g.kh * g.kw);
     let ranges: Vec<_> = (0..g.kw).map(|kj| g.col_range(kj)).collect();
-    use rayon::prelude::*;
+    use crate::rayon::prelude::*;
     let per: Vec<(Vec<T>, T)> = (0..oc_n)
         .into_par_iter()
         .map(|oc| {
-            let mut dwk = vec![T::default(); kk];
+            let mut dwk = vec![T::default(); kk * g.ci];
             let mut db = T::default();
-            for ni in 0..g.n {
-                let gp = &gy[(ni * oc_n + oc) * plane_out..][..plane_out];
-                let src = &x[(ni * g.c + oc / g.mult) * plane_in..][..plane_in];
-                if want_bias {
-                    for &v in gp {
-                        db += v;
+            for (i, dwk) in dwk.chunks_mut(kk).enumerate() {
+                let ic = oc / g.mult * g.ci + i;
+                // the bias gradient sums the output gradient once, not once per input channel
+                let want_bias = want_bias && i == 0;
+                if T::BLOCKS && g.s.1 <= g.kw.min(4) && g.ow > 0 {
+                    // a horizontal stride: zeros spread between the output gradient's columns, then the stride-1 kernel
+                    let full_ow = (g.ow - 1) * g.s.1 + 1;
+                    // the channel's planes, the input rows padded with zeros so that every tap reaches every column
+                    let wide = DwGeom { w: g.w + 2 * g.p.1, p: (g.p.0, 0), ow: full_ow, s: (g.s.0, 1), ..g };
+                    let wide_len = g.h * wide.w;
+                    let mut padded = vec![T::default(); g.n * wide_len];
+                    for ni in 0..g.n {
+                        let src = &x[(ni * g.c + ic) * plane_in..][..plane_in];
+                        for (to, from) in padded[ni * wide_len..][..wide_len].chunks_mut(wide.w).zip(src.chunks(g.w)) {
+                            to[g.p.1..][..g.w].copy_from_slice(from);
+                        }
+                    }
+                    let own: Vec<&[T]> = (0..g.n).map(|ni| &gy[(ni * oc_n + oc) * plane_out..][..plane_out]).collect();
+                    let mut spread = Vec::new();
+                    if g.s.1 > 1 {
+                        spread = vec![T::default(); g.n * g.oh * full_ow];
+                        for (to, from) in spread.chunks_mut(full_ow).zip(own.iter().flat_map(|p| p.chunks(g.ow))) {
+                            for (ow, &v) in from.iter().enumerate() {
+                                to[ow * g.s.1] = v;
+                            }
+                        }
+                    }
+                    let gys: Vec<&[T]> = if g.s.1 > 1 { spread.chunks(g.oh * full_ow).collect() } else { own };
+                    let xs: Vec<&[T]> = padded.chunks(wide_len.max(1)).collect();
+                    if T::weight_taps(&gys, &xs, &wide, dwk) {
+                        if want_bias {
+                            for &v in gys.iter().flat_map(|p| p.iter()) {
+                                db += v;
+                            }
+                        }
+                        continue;
                     }
                 }
-                for oh in 0..g.oh {
-                    let grow = &gp[oh * g.ow..(oh + 1) * g.ow];
-                    for ki in 0..g.kh {
-                        let Some(ih) = g.in_row(oh, ki) else { continue };
-                        let srow = &src[ih * g.w..(ih + 1) * g.w];
-                        for kj in 0..g.kw {
-                            let r = ranges[kj].clone();
-                            let mut acc = T::default();
-                            if g.s.1 == 1 && !r.is_empty() {
-                                let c0 = g.in_col(r.start, kj);
-                                for (&gv, &xv) in grow[r.clone()].iter().zip(&srow[c0..c0 + r.len()]) {
-                                    acc += gv * xv;
-                                }
-                            } else {
-                                for owi in r {
-                                    acc += grow[owi] * srow[g.in_col(owi, kj)];
+                if g.s.1 == 1 {
+                    let mut lanes = vec![T::default(); kk * g.ow];
+                    for ni in 0..g.n {
+                        let gp = &gy[(ni * oc_n + oc) * plane_out..][..plane_out];
+                        let src = &x[(ni * g.c + ic) * plane_in..][..plane_in];
+                        if want_bias {
+                            for &v in gp {
+                                db += v;
+                            }
+                        }
+                        for oh in 0..g.oh {
+                            let grow = &gp[oh * g.ow..(oh + 1) * g.ow];
+                            for ki in 0..g.kh {
+                                let Some(ih) = g.in_row(oh, ki) else { continue };
+                                let srow = &src[ih * g.w..(ih + 1) * g.w];
+                                for kj in 0..g.kw {
+                                    let r = ranges[kj].clone();
+                                    if r.is_empty() {
+                                        continue;
+                                    }
+                                    let c0 = g.in_col(r.start, kj);
+                                    let lane = &mut lanes[(ki * g.kw + kj) * g.ow..][r.clone()];
+                                    for ((a, &gv), &xv) in lane.iter_mut().zip(&grow[r.clone()]).zip(&srow[c0..c0 + r.len()]) {
+                                        *a += gv * xv;
+                                    }
                                 }
                             }
-                            dwk[ki * g.kw + kj] += acc;
+                        }
+                    }
+                    for (d, lane) in dwk.iter_mut().zip(lanes.chunks(g.ow.max(1))) {
+                        *d = lane.iter().fold(T::default(), |s, &v| s + v);
+                    }
+                    continue;
+                }
+                for ni in 0..g.n {
+                    let gp = &gy[(ni * oc_n + oc) * plane_out..][..plane_out];
+                    let src = &x[(ni * g.c + ic) * plane_in..][..plane_in];
+                    if want_bias {
+                        for &v in gp {
+                            db += v;
+                        }
+                    }
+                    for oh in 0..g.oh {
+                        let grow = &gp[oh * g.ow..(oh + 1) * g.ow];
+                        for ki in 0..g.kh {
+                            let Some(ih) = g.in_row(oh, ki) else { continue };
+                            let srow = &src[ih * g.w..(ih + 1) * g.w];
+                            for kj in 0..g.kw {
+                                let r = ranges[kj].clone();
+                                let mut acc = T::default();
+                                if g.s.1 == 1 && !r.is_empty() {
+                                    let c0 = g.in_col(r.start, kj);
+                                    for (&gv, &xv) in grow[r.clone()].iter().zip(&srow[c0..c0 + r.len()]) {
+                                        acc += gv * xv;
+                                    }
+                                } else {
+                                    for owi in r {
+                                        acc += grow[owi] * srow[g.in_col(owi, kj)];
+                                    }
+                                }
+                                dwk[ki * g.kw + kj] += acc;
+                            }
                         }
                     }
                 }
@@ -1025,7 +1847,7 @@ fn dw_grad_weight<T: DwElem>(gy: &[T], x: &[T], g: DwGeom, want_bias: bool) -> (
             (dwk, db)
         })
         .collect();
-    let mut dw = Vec::with_capacity(oc_n * kk);
+    let mut dw = Vec::with_capacity(oc_n * g.ci * kk);
     let mut db = Vec::with_capacity(oc_n);
     for (k, b) in per {
         dw.extend_from_slice(&k);
@@ -1034,8 +1856,8 @@ fn dw_grad_weight<T: DwElem>(gy: &[T], x: &[T], g: DwGeom, want_bias: bool) -> (
     (dw, db)
 }
 
-/// Direct depthwise 2-D convolution (`groups == C_in`, `C_out = mult * C_in`) for host `f32` / `f64`: one pass per
-/// output plane instead of `C_in` separate convolutions and a concatenation, with a closed-form backward (a recorded
+/// Direct grouped 2-D convolution (depthwise, or a few input channels per group) for host `f32` / `f64`: one pass per
+/// output plane instead of one convolution per group and a concatenation, with a closed-form backward (a recorded
 /// group-loop form when a graph is recorded, so higher-order gradients stay exact). `None` when not applicable.
 pub(crate) fn depthwise_conv2d(
     x: &Tensor,
@@ -1044,6 +1866,7 @@ pub(crate) fn depthwise_conv2d(
     stride: (usize, usize),
     padding: (usize, usize),
     dilation: (usize, usize),
+    groups: usize,
 ) -> Result<Option<Tensor>> {
     let dtype = x.dtype();
     if !matches!(dtype, DType::F32 | DType::F64)
@@ -1054,7 +1877,7 @@ pub(crate) fn depthwise_conv2d(
         || bias.is_some_and(|b| !b.device().is_cpu())
         || x.ndim() != 4
         || weight.ndim() != 4
-        || weight.shape()[1] != 1
+        || groups == 0
         || stride.0 == 0
         || stride.1 == 0
         || dilation.0 == 0
@@ -1064,7 +1887,8 @@ pub(crate) fn depthwise_conv2d(
     }
     let (n, c, h, w) = (x.shape()[0], x.shape()[1], x.shape()[2], x.shape()[3]);
     let (oc_n, kh, kw) = (weight.shape()[0], weight.shape()[2], weight.shape()[3]);
-    if c == 0 || oc_n % c != 0 || kh == 0 || kw == 0 {
+    let ci = weight.shape()[1];
+    if c == 0 || ci == 0 || ci.checked_mul(groups) != Some(c) || oc_n % groups != 0 || kh == 0 || kw == 0 {
         return Ok(None);
     }
     let span = |len: usize, p: usize, d: usize, k: usize, s: usize| -> Option<usize> {
@@ -1074,7 +1898,7 @@ pub(crate) fn depthwise_conv2d(
     let (Some(oh), Some(ow)) = (span(h, padding.0, dilation.0, kh, stride.0), span(w, padding.1, dilation.1, kw, stride.1)) else {
         return Ok(None);
     };
-    let geom = DwGeom { n, c, mult: oc_n / c, h, w, kh, kw, oh, ow, s: stride, p: padding, d: dilation };
+    let geom = DwGeom { n, c, ci, mult: oc_n / groups, h, w, kh, kw, oh, ow, s: stride, p: padding, d: dilation };
     let (xc, wc) = (x.contiguous()?, weight.contiguous()?);
     let bc = bias.map(|b| b.contiguous()).transpose()?;
     macro_rules! data {
@@ -1124,7 +1948,7 @@ pub(crate) fn depthwise_conv2d(
         move |g| {
             if crate::tensor::is_grad_enabled() {
                 // a recorded graph: differentiate the group-loop form so second-order gradients are exact
-                let y = xs.conv2d_grouped_loop(&ws, bs.as_ref(), stride, padding, dilation, xs.shape()[1])?;
+                let y = xs.conv2d_grouped_loop(&ws, bs.as_ref(), stride, padding, dilation, groups)?;
                 let mut all = vec![xs.clone(), ws.clone()];
                 if let Some(b) = &bs {
                     all.push(b.clone());
@@ -1133,7 +1957,7 @@ pub(crate) fn depthwise_conv2d(
                 let mut got = if wrt.is_empty() {
                     Vec::new()
                 } else {
-                    crate::tensor::grad(&[y], &wrt, Some(&[g.clone()]), true)?
+                    crate::tensor::grad(&[y], &wrt, Some(std::slice::from_ref(g)), true)?
                 }
                 .into_iter();
                 return all.iter().map(|t| Ok(if t.requires_grad() { got.next().flatten() } else { None })).collect();
@@ -1158,14 +1982,13 @@ pub(crate) fn depthwise_conv2d(
                         return Err(Error::Msg("depthwise_conv2d backward: dtype changed".into()));
                     };
                     let (gv, xv, wv) = (&gv[gr], &xv[xr], &wv[wr]);
-                    let dx = dw_grad_input(gv, wv, geom);
-                    let (dwv, dbv) = dw_grad_weight(gv, xv, geom, has_bias);
-                    let mut out = vec![
-                        Some(own(CpuStorage::$variant(dx), vec![geom.n, geom.c, geom.h, geom.w])),
-                        Some(own(CpuStorage::$variant(dwv), vec![geom.c * geom.mult, 1, geom.kh, geom.kw])),
-                    ];
+                    // only the gradients something asks for (a network's first layer needs no input gradient)
+                    let dx = xs.requires_grad().then(|| own(CpuStorage::$variant(dw_grad_input(gv, wv, geom)), vec![geom.n, geom.c, geom.h, geom.w]));
+                    let want_b = bs.as_ref().is_some_and(Tensor::requires_grad);
+                    let (dwv, dbv) = if ws.requires_grad() || want_b { dw_grad_weight(gv, xv, geom, want_b) } else { (Vec::new(), Vec::new()) };
+                    let mut out = vec![dx, ws.requires_grad().then(|| own(CpuStorage::$variant(dwv), vec![geom.oc_n(), geom.ci, geom.kh, geom.kw]))];
                     if has_bias {
-                        out.push(Some(own(CpuStorage::$variant(dbv), vec![geom.c * geom.mult])));
+                        out.push(want_b.then(|| own(CpuStorage::$variant(dbv), vec![geom.oc_n()])));
                     }
                     out
                 }};

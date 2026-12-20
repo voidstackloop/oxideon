@@ -15,7 +15,7 @@
 [![PyPI](https://img.shields.io/pypi/v/oxideon.svg)](https://pypi.org/project/oxideon/)
 [![crates.io](https://img.shields.io/crates/v/oxideon.svg)](https://crates.io/crates/oxideon)
 [![Python](https://img.shields.io/badge/python-3.9%20%E2%80%93%203.13%20(abi3)-blue.svg)](pyproject.toml)
-[![Rust](https://img.shields.io/badge/rust-2024%20(1.85%2B)-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-2024%20(1.88%2B)-orange.svg)](https://www.rust-lang.org)
 [![Clippy](https://img.shields.io/badge/clippy-0%20warnings-brightgreen.svg)]()
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
@@ -50,7 +50,7 @@ pip install oxideon        # prebuilt wheels: Linux (x86_64, aarch64), macOS (In
 ```
 
 One wheel serves every supported Python version (the extension is `abi3`). On other platforms `pip` builds from the source
-distribution, which needs a Rust toolchain (1.85+).
+distribution, which needs a Rust toolchain (1.88+).
 
 ### Build from source (Python + Rust)
 

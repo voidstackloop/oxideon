@@ -163,6 +163,8 @@ impl Module for Linear {
                 y2.layout().clone(),
                 true,
                 Some(crate::tensor::Node {
+                    view: None,
+                    edits: crate::backend::edit_count(),
                     op: "linear",
                     inputs,
                     backward,
@@ -1032,6 +1034,10 @@ impl Module for LayerNorm {
             let b_saved = self.bias.clone();
             let eps = self.eps;
             let backward: crate::tensor::BackwardFn = Box::new(move |g: &Tensor| {
+                // the fused kernel reads `g` as contiguous rows: a view (the stride-0 gradient of a `.sum()` loss) is copied once
+                // rather than sent to the composed form below
+                let gc = if !crate::tensor::is_grad_enabled() && !g.is_contiguous() { Some(g.contiguous()?) } else { None };
+                let g = gc.as_ref().unwrap_or(g);
                 if !crate::tensor::is_grad_enabled()
                     && let Some((dx_s, dw_s, db_s)) = x_saved.storage().try_layer_norm_bwd_f32(
                         x_saved.layout(),
@@ -1086,6 +1092,8 @@ impl Module for LayerNorm {
                 out_layout,
                 true,
                 Some(crate::tensor::Node {
+                    view: None,
+                    edits: crate::backend::edit_count(),
                     op: "layer_norm",
                     inputs: vec![input.clone(), self.weight.clone(), self.bias.clone()],
                     backward,
@@ -1363,6 +1371,15 @@ impl Embedding {
         })
     }
 
+    /// A table over an existing `[num_embeddings, embedding_dim]` weight, left as it is (no initial values are drawn).
+    pub fn from_weight(weight: Tensor) -> Result<Self> {
+        if weight.ndim() != 2 {
+            return Err(Error::Msg("Embedding weight must be 2D [num_embeddings, embedding_dim]".into()));
+        }
+        let (num_embeddings, embedding_dim) = (weight.shape()[0], weight.shape()[1]);
+        Ok(Self { weight, num_embeddings, embedding_dim })
+    }
+
     pub fn num_embeddings(&self) -> usize {
         self.num_embeddings
     }
@@ -1535,6 +1552,10 @@ impl Module for Dropout {
             if let Some(mask) = crate::backend::Storage::cuda_bernoulli_mask(&input.device(), input.dtype(), n, key, f64::from(keep), 1.0 / f64::from(keep))? {
                 return input.mul(&Tensor::from_storage(mask, crate::layout::Layout::contiguous(input.shape().to_vec())));
             }
+        }
+        // contiguous float32 / float64 on the host: one parallel pass (the mask is drawn by element index, not in sequence)
+        if let Some(out) = input.dropout_host(f64::from(self.p))? {
+            return Ok(out);
         }
         let mask_data: Vec<f32> = rng::with_rng(|r| {
             (0..n)

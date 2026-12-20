@@ -12,6 +12,7 @@ import json
 import os
 import pickle
 import tempfile
+import weakref
 
 from .oxideon import (
     Tensor,
@@ -34,6 +35,7 @@ _SAFE_GLOBALS = frozenset({
     ("numpy._core.multiarray", "_reconstruct"), ("numpy.core.multiarray", "_reconstruct"),
     ("numpy._core.multiarray", "scalar"), ("numpy.core.multiarray", "scalar"),
     ("oxideon.serialization", "_reconstruct_tensor"), ("oxideon", "_reconstruct_tensor"),
+    ("oxideon.serialization", "_shared_tensor"),
 })
 
 
@@ -81,10 +83,45 @@ def _device_tag(t) -> Optional[str]:
     return "wgpu" if kind.startswith("wgpu") else None
 
 
+class _TensorRecord:
+    """One underlying tensor inside a pickle. A native layer hands out a new Python object on every `.weight`, so a
+    model pickled with its optimizer (or with tied weights) came back with separate copies; every wrapper of one tensor
+    now reduces to the same record, which `pickle` writes once. It reads the data when it is written."""
+
+    __slots__ = ("tensor", "__weakref__")
+
+    def __init__(self, tensor):
+        self.tensor = tensor  # keeps the identity below from being reused while the record lives
+
+    def fields(self):
+        t = self.tensor
+        return [t.detach().numpy(), bool(t.requires_grad), str(t.dtype), _device_tag(t)]
+
+    def __reduce__(self):
+        return (list, (self.fields(),))
+
+
+_RECORDS: "weakref.WeakValueDictionary[int, _TensorRecord]" = weakref.WeakValueDictionary()
+
+
+def _shared_tensor(record):
+    """The tensor of a pickled record, built once and then reused by everything that referred to it."""
+    if isinstance(record, _TensorRecord):  # `copy.copy` passes the record itself
+        record = record.fields()
+    if len(record) == 4:
+        record.append(_reconstruct_tensor(*record))
+    return record[4]
+
+
 def _tensor_reduce(self):
     """Pickle support that keeps the exact dtype (the native reduction stored float16 / bfloat16 as float32) and the
     device: copy.deepcopy / copy.copy / pickle of a CUDA or wgpu tensor gave a CPU tensor, so a deep-copied GPU model
     (swa_utils.AveragedModel, EMA copies, target networks) lived on the CPU and failed beside the original."""
+    if self.requires_grad:  # parameters: shared references must survive (state dicts hold detached tensors)
+        record = _RECORDS.get(self._identity())
+        if record is None:
+            record = _RECORDS[self._identity()] = _TensorRecord(self)
+        return (_shared_tensor, (record,))
     args = (self.detach().numpy(), bool(self.requires_grad), str(self.dtype))
     dev = _device_tag(self)
     return (_reconstruct_tensor, args + ((dev,) if dev else ()))

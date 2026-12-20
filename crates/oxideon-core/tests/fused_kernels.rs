@@ -98,3 +98,137 @@ fn vectorizable_exp_sigmoid_and_gelu_stay_within_a_few_ulp_of_the_f64_results() 
         }
     }
 }
+
+#[test]
+fn host_dropout_keeps_its_share_and_the_backward_uses_the_same_mask() {
+    let x = img(&[64, 1000], 2.0);
+    for p in [0.1f64, 0.5, 0.9] {
+        oxideon_core::rng::manual_seed(7);
+        let xr = x.detach().requires_grad_(true);
+        let y = xr.dropout_host(p).unwrap().unwrap();
+        let (xv, yv) = (x.to_vec::<f32>().unwrap(), y.to_vec::<f32>().unwrap());
+        let scale = (1.0 / (1.0 - p)) as f32;
+        let kept = yv.iter().filter(|v| **v != 0.0).count() as f64 / yv.len() as f64;
+        assert!((kept - (1.0 - p)).abs() < 0.01, "p {p}: kept {kept}");
+        assert!(xv.iter().zip(&yv).all(|(a, b)| *b == 0.0 || *b == a * scale), "p {p}: kept values are x / (1 - p)");
+        y.sum().unwrap().backward().unwrap();
+        let gv = xr.grad().unwrap().to_vec::<f32>().unwrap();
+        assert!(gv.iter().zip(&yv).all(|(g, y)| *g == if *y == 0.0 { 0.0 } else { scale }), "p {p}: backward mask");
+        // the same seed gives the same mask whatever the number of threads (the generator is per thread: seed it there)
+        let again = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap().install(|| {
+            oxideon_core::rng::manual_seed(7);
+            x.dropout_host(p).unwrap().unwrap().to_vec::<f32>().unwrap()
+        });
+        assert_eq!(again, yv, "p {p}: reproducible");
+    }
+    // float64 takes the same mask for the same key
+    oxideon_core::rng::manual_seed(7);
+    let y64 = x.to_dtype(DType::F64).unwrap().dropout_host(0.1).unwrap().unwrap().to_vec::<f64>().unwrap();
+    oxideon_core::rng::manual_seed(7);
+    let y32 = x.dropout_host(0.1).unwrap().unwrap().to_vec::<f32>().unwrap();
+    assert!(y64.iter().zip(&y32).all(|(a, b)| (*a == 0.0) == (*b == 0.0)));
+}
+
+/// The host layer norm keeps only row statistics and recomputes y_hat in a one-pass backward that skips the gradients nobody
+/// asked for. Values and all three gradients must match the f64 composed form, for a `.sum()` loss (a stride-0 gradient) and a
+/// weighted one, in one row block and in several, with rows shorter than, equal to, and not a multiple of the 8 summing lanes.
+/// A frozen weight, bias or input gets no gradient and leaves the others' bits alone, and the bits do not depend on the
+/// thread count.
+#[test]
+fn host_layer_norm_backward_matches_the_composed_form() {
+    use oxideon_core::nn::functional_ext::layer_norm;
+    // the output and the (input, weight, bias) gradients; `need` says which of the three require one
+    let grads = |dt: DType, rows: usize, d: usize, weighted: bool, need: [bool; 3]| {
+        let leaf = |t: Tensor, rg: bool| t.to_dtype(dt).unwrap().requires_grad_(rg);
+        // a common offset, which the mean kept as hi + lo must survive
+        let x = leaf(img(&[rows, d], 1.0).add_scalar(40.0).unwrap(), need[0]);
+        let (w, b) = (leaf(img(&[d], 2.0), need[1]), leaf(img(&[d], 3.0), need[2]));
+        let y = layer_norm(&x, &[d], Some(&w), Some(&b), 1e-5).unwrap();
+        let loss = if weighted { y.mul(&img(&[rows, d], 4.0).to_dtype(dt).unwrap()).unwrap() } else { y.clone() };
+        loss.sum().unwrap().backward().unwrap();
+        (y, [x.grad(), w.grad(), b.grad()])
+    };
+    for (rows, d) in [(3, 5), (300, 40), (2000, 21)] {
+        for weighted in [false, true] {
+            let what = format!("{rows}x{d} weighted {weighted}");
+            let ((y32, g32), (y64, g64)) = (grads(DType::F32, rows, d, weighted, [true; 3]), grads(DType::F64, rows, d, weighted, [true; 3]));
+            close(&what, &y32, &y64, 1e-5);
+            for (k, (a, b)) in g32.iter().zip(&g64).enumerate() {
+                close(&format!("{what}: gradient {k}"), a.as_ref().unwrap(), b.as_ref().unwrap(), 1e-4);
+            }
+            for need in [[true, false, false], [false, true, true], [false, true, false]] {
+                let (_, g) = grads(DType::F32, rows, d, weighted, need);
+                for k in 0..3 {
+                    match (need[k], &g[k]) {
+                        (true, Some(t)) => close(&format!("{what}: gradient {k} with {need:?}"), t, g32[k].as_ref().unwrap(), 0.0),
+                        (false, None) => {}
+                        (n, t) => panic!("{what}: gradient {k} with {need:?}: wanted {n}, got {}", t.is_some()),
+                    }
+                }
+            }
+        }
+    }
+    let bits = |threads: usize| {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| grads(DType::F32, 2000, 21, true, [true; 3]).1.map(|t| t.unwrap().to_vec::<f32>().unwrap()))
+    };
+    assert_eq!(bits(1), bits(3));
+}
+
+/// The fused host group norm (one pass per (sample, group) row with the per-channel affine folded in, a one-pass backward)
+/// against the f64 composed form: values and the three gradients for a `.sum()` loss and a weighted one, instance norm (one
+/// channel per group), spatial sizes below, at and off the 8 summing lanes, a frozen weight and bias (no gradient, the
+/// input's bits unchanged), and the same bits on any thread count.
+#[test]
+fn host_group_norm_matches_the_composed_form() {
+    use oxideon_core::nn::functional_ext::group_norm;
+    let grads = |dt: DType, shape: &[usize], groups: usize, weighted: bool, need: [bool; 3]| {
+        let c = shape[1];
+        let leaf = |t: Tensor, rg: bool| t.to_dtype(dt).unwrap().requires_grad_(rg);
+        let x = leaf(img(shape, 1.0).add_scalar(25.0).unwrap(), need[0]);
+        let (w, b) = (leaf(img(&[c], 2.0), need[1]), leaf(img(&[c], 3.0), need[2]));
+        let y = group_norm(&x, groups, Some(&w), Some(&b), 1e-5).unwrap();
+        let loss = if weighted { y.mul(&img(shape, 4.0).to_dtype(dt).unwrap()).unwrap() } else { y.clone() };
+        loss.sum().unwrap().backward().unwrap();
+        (y, [x.grad(), w.grad(), b.grad()])
+    };
+    for (shape, groups) in [(vec![2usize, 6, 5, 3], 3usize), (vec![3, 8, 4, 4], 8), (vec![4, 16, 11, 9], 4), (vec![5, 6], 2)] {
+        for weighted in [false, true] {
+            let what = format!("{shape:?} groups {groups} weighted {weighted}");
+            let ((y32, g32), (y64, g64)) = (grads(DType::F32, &shape, groups, weighted, [true; 3]), grads(DType::F64, &shape, groups, weighted, [true; 3]));
+            close(&what, &y32, &y64, 1e-5);
+            for (k, (a, b)) in g32.iter().zip(&g64).enumerate() {
+                close(&format!("{what}: gradient {k}"), a.as_ref().unwrap(), b.as_ref().unwrap(), 2e-4);
+            }
+            let (_, g) = grads(DType::F32, &shape, groups, weighted, [true, false, false]);
+            assert!(g[1].is_none() && g[2].is_none(), "{what}: a frozen weight or bias got a gradient");
+            close(&format!("{what}: input gradient with frozen weight"), g[0].as_ref().unwrap(), g32[0].as_ref().unwrap(), 0.0);
+        }
+    }
+    let bits = |threads: usize| {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| grads(DType::F32, &[6, 16, 20, 20], 4, true, [true; 3]).1.map(|t| t.unwrap().to_vec::<f32>().unwrap()))
+    };
+    assert_eq!(bits(1), bits(3));
+}
+
+/// Global average pooling (output size 1) takes the plain mean over the trailing dimensions: one value per plane, the
+/// gradient spread evenly, for 1-, 2- and 3-d pooling.
+#[test]
+fn global_adaptive_average_pooling_is_the_plane_mean() {
+    use oxideon_core::nn::conv_ext::adaptive_avg_pool_nd;
+    for nd in 1..=3usize {
+        let mut shape = vec![2usize, 3];
+        shape.extend([4, 5, 6][..nd].iter());
+        let plane: usize = shape[2..].iter().product();
+        let x = img(&shape, 1.0).requires_grad_(true);
+        let y = adaptive_avg_pool_nd(&x, &vec![1; nd]).unwrap();
+        let mut want_shape = vec![2, 3];
+        want_shape.extend(vec![1; nd]);
+        assert_eq!(y.shape(), want_shape.as_slice(), "{nd}-d shape");
+        let xv = x.to_vec::<f64>().unwrap();
+        let want: Vec<f64> = xv.chunks(plane).map(|p| p.iter().sum::<f64>() / plane as f64).collect();
+        let got = y.to_vec::<f64>().unwrap();
+        assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{nd}-d values {got:?} vs {want:?}");
+        y.sum().unwrap().backward().unwrap();
+        assert!(x.grad().unwrap().to_vec::<f64>().unwrap().iter().all(|&g| (g - 1.0 / plane as f64).abs() < 1e-7), "{nd}-d gradient");
+    }
+}

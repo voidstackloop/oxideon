@@ -96,9 +96,18 @@ def _new_methods() -> None:
         return tuple(self.shape) == tuple(other.shape) and bool((self == other).all().item())
     _attach("equal", equal)
 
+    def hardshrink(self, lambd: float = 0.5):
+        """`x` where `|x| > lambd`, else 0 (NaN stays NaN), through the fused `F.hardshrink` kernel."""
+        from .functional import hardshrink as _hardshrink
+        return _hardshrink(self, lambd)
+    hardshrink.__qualname__ = "Tensor.hardshrink"
+    setattr(_Tensor, "hardshrink", hardshrink)  # replaces the composed native method (it zeroed NaN)
+
     def reciprocal(self):
         """`1 / self` (as a float tensor for integer input; complex input stays complex, it was cast to real)."""
-        x = self if _is_float(self) or str(self.dtype) in ("c64", "c128") else self.float()
+        if _is_float(self):
+            return self.recip()  # the native kernel directly (`1.0 / x` went through the scalar-promotion wrappers)
+        x = self if str(self.dtype) in ("c64", "c128") else self.float()
         return 1.0 / x
     _attach("reciprocal", reciprocal)
 
@@ -118,6 +127,8 @@ def _new_methods() -> None:
                 # the native exact integer kernel (numpy round trip was 18x the reference); a zero divisor raises
                 try:
                     b = other if isinstance(other, _Tensor) else _t(np.array(other, dtype=_np_dtype(self)))
+                    if str(b.dtype) != str(self.dtype):  # int8 / int16 travel as int32 through NumPy
+                        b = b.to_dtype(str(self.dtype))
                 except OverflowError:  # a scalar outside the dtype: the numpy path below
                     b = None
                 if b is not None:
@@ -138,6 +149,8 @@ def _new_methods() -> None:
             if not _is_float(a):
                 a = a.to_dtype("f32")
             b = _t(np.full((), b, dtype=_np(a).dtype))
+            if str(b.dtype) != str(a.dtype):  # float16 / bfloat16 travel as float32 through NumPy
+                b = b.to_dtype(str(a.dtype))
         elif str(a.dtype) != str(b.dtype):
             a, b = _promote_pair(a, b)
         return a._floor_divide(b)
@@ -278,6 +291,8 @@ def _run_inplace(self: _Tensor, name: str, compute: Callable[..., Any], *args: A
             "the update but its base's does not, so gradients computed through the base are wrong. Write through the "
             "base instead (`y[:, 1] = y[:, 1] * 2` is differentiable) if the base is used afterwards.", stacklevel=3)
     src = self._inplace_snapshot() if graph else self
+    if graph:  # `y.mul_(y)`: the operand must be the previous value too, not the buffer about to be overwritten
+        args = tuple(src if a is self else a for a in args)
     return _write(self, compute(src, *args, **kwargs), name, graph)
 
 
@@ -380,7 +395,7 @@ def _is_scalar(v: Any) -> bool:
 def _scalar_operands() -> None:
     """Native binary methods only take tensors; this wrapper also accepts a Python number (`x.add(2)`, `x.maximum(0.5)`)."""
     names = ("add", "sub", "mul", "div", "atan2", "hypot", "fmod", "remainder", "maximum", "minimum", "copysign", "xlogy",
-             "fmax", "fmin", "heaviside", "logaddexp", "logaddexp2", "ldexp", "nextafter")
+             "fmax", "fmin", "heaviside", "logaddexp", "logaddexp2", "ldexp", "nextafter", "floor_divide")
     for name in names:
         orig = getattr(_Tensor, name, None)
         if orig is None or getattr(orig, "_scalar_ok", False):
@@ -395,6 +410,8 @@ def _scalar_operands() -> None:
                         dt = np.float32
                         self = self.to_dtype("f32")
                     other = _from_numpy(np.full((), other, dtype=dt))
+                    if str(other.dtype) != str(self.dtype):  # bfloat16 / int8 / int16 have no matching NumPy dtype
+                        other = other.to_dtype(str(self.dtype))
                 return _orig(self, other, *a, **k)
             return wrapped
 
@@ -678,6 +695,14 @@ def _torch_signatures() -> None:
                     return getattr(self, "maximum" if name == "max" else "minimum")(other)
                 if dim is None:
                     return orig(self)
+                if not self.requires_grad and self.ndim > 0 and self.numel() > 0:
+                    # one reduction: the values are read back at the extremal positions (a second pass over the whole tensor
+                    # was the cost of the values-plus-indices pair); NaN lands on the first NaN, as in the reduction
+                    idx = pick(self, dim, True)
+                    vals = self.gather(dim, idx)
+                    if not keepdim:
+                        idx, vals = idx.squeeze(dim), vals.squeeze(dim)
+                    return nt(vals, idx)
                 return nt(orig(self, dim=dim, keepdim=keepdim), pick(self, dim, keepdim))
             return method
         m = make(orig, pick, name, nt)
@@ -767,7 +792,7 @@ def _reductions() -> None:
             if dtype is not None:
                 from .primitives import _normalize_dtype
                 self = self.to_dtype(_normalize_dtype(dtype))
-            elif str(self.dtype) in ("bool", "u8", "i32"):
+            elif str(self.dtype) in ("bool", "u8", "i8", "i16", "i32"):
                 self = self.to_dtype("i64")  # integral and bool inputs accumulate in int64 (a uint8 product wrapped at 255)
             return orig(self, dim)
         method.__name__ = name
@@ -824,6 +849,11 @@ def _reductions() -> None:
             if self.ndim == 0:
                 return self.clone()
             m = self.detach()
+            trailing = sorted(ds) == list(range(self.ndim - len(ds), self.ndim))
+            if str(self.dtype) in ("f32", "f64") and (trailing if self.requires_grad else len(ds) > 1):
+                # one multi-axis reduction (an axis at a time re-read a full intermediate: 6x the reference); with a
+                # gradient over trailing axes it has a one-pass backward (the composed form below took six)
+                return (self.amax_axes if is_max else self.amin_axes)(ds, keepdim)
             native = _NATIVE_EXTREMA["max" if is_max else "min"]  # values only: `.max(d).values` also ran an argmax
             for d in reversed(ds):
                 m = native(m, dim=d, keepdim=True)
@@ -1010,6 +1040,27 @@ def _scalar_promote(t: _Tensor, other: Any) -> _Tensor:
     return t
 
 
+_WRAPS_INT_SCALAR = frozenset({
+    "__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__", "eq", "ne", "lt", "le", "gt", "ge",
+    "__and__", "__rand__", "__or__", "__ror__", "__xor__", "__rxor__", "bitwise_and", "bitwise_or", "bitwise_xor",
+    "__add__", "__radd__", "__sub__", "__rsub__", "__mul__", "__rmul__", "add", "sub", "mul",
+    "__floordiv__", "__rfloordiv__", "__mod__", "__rmod__", "floor_divide", "remainder", "fmod"})
+
+
+def _fit_int_scalar(t: _Tensor, other: Any, name: str) -> Tuple[_Tensor, Any]:
+    """An int scalar outside the dtype of the integer tensor `t` wraps into that dtype first, as in the reference library
+    (`uint8_tensor > -3` compares with 253, `uint8_tensor % 300` with 44). It used to saturate or raise OverflowError
+    (`x.add(-3)`, `x % 300`) depending on the path; true division and pow keep the scalar."""
+    dt = str(t.dtype)
+    if dt not in ("u8", "i8", "i16", "i32") or not isinstance(other, (int, np.integer)) or isinstance(other, bool):
+        return t, other
+    bits = int(dt[1:])
+    low = 0 if dt[0] == "u" else -(1 << (bits - 1))
+    if low <= other < low + (1 << bits) or name not in _WRAPS_INT_SCALAR:
+        return t, other
+    return t, (int(other) - low) % (1 << bits) + low
+
+
 def _promote_binary(a: Any, b: Any, floating: bool = False) -> Tuple[Any, Any]:
     """Both operands of a binary op in their common dtype (reference promotion: `_promote_pair` for two tensors,
     `_scalar_promote` for a tensor with a Python scalar); with `floating`, integer / bool tensors then go to float32.
@@ -1047,7 +1098,7 @@ def _scalar_promotion() -> None:
         if orig is None:
             continue
 
-        def op(self, other, _orig=orig):
+        def op(self, other, _orig=orig, _orig_name=name):
             if isinstance(other, (complex, np.complexfloating)):
                 # a complex Python scalar (it raised TypeError): complex64 unless the tensor is float64 / complex128
                 wide = str(self.dtype) in ("f64", "c128")
@@ -1057,6 +1108,7 @@ def _scalar_promotion() -> None:
             if isinstance(other, _Tensor):
                 self, other = _promote_pair(self, other)
                 return _orig(self, other)
+            self, other = _fit_int_scalar(self, other, _orig_name)
             return _orig(promote(self, other), other)
         op.__name__ = name
         setattr(_Tensor, name, op)
@@ -1070,6 +1122,8 @@ def _scalar_promotion() -> None:
             continue
 
         def meth(self, other, *a, _orig=orig, _name=name, **k):
+            if isinstance(self, _Tensor):
+                self, other = _fit_int_scalar(self, other, _name)
             self, other = _promote_binary(self, other, floating=_name in _FLOAT_RESULT)
             return _orig(self, other, *a, **k)
         setattr(_Tensor, name, _keep_native_sig(meth, orig))
@@ -1107,6 +1161,57 @@ def _scalar_promotion() -> None:
 
 
 _scalar_promotion()
+
+
+def _overwrite_inplace_ops() -> None:
+    """`zero_`, `fill_`, `masked_fill_` and `copy_` of a tensor inside the autograd graph: the overwritten elements no longer
+    depend on their old history, so they get a zero gradient (the plain `assign` kept the old graph, and `y.zero_()` still
+    passed the whole gradient on to the tensor `y` came from). The result is `masked_fill` over an all-true mask, whose
+    backward is exactly that; tensors outside the graph keep the plain write."""
+    def in_graph(self: _Tensor) -> bool:
+        return _is_grad_enabled() and self.requires_grad and not self.is_leaf
+
+    def everywhere(self: _Tensor) -> _Tensor:
+        from .primitives import ones_like
+        return ones_like(self.detach(), dtype="bool")
+
+    for name, value_of in (("zero_", lambda: 0.0), ("fill_", None)):
+        old = getattr(_Tensor, name)
+
+        def method(self, *args, _old=old, _name=name, _value_of=value_of):
+            if in_graph(self) and _is_float(self):
+                v = _value_of() if _value_of is not None else float(args[0])
+                return _run_inplace(self, _name, lambda src: src.masked_fill(everywhere(src), v))
+            return _old(self, *args)
+        method.__name__, method.__qualname__ = name, f"Tensor.{name}"
+        setattr(_Tensor, name, method)
+
+    old_mf = _Tensor.masked_fill_
+
+    def masked_fill_(self, mask, value):
+        if in_graph(self) and _is_float(self) and isinstance(value, (int, float, np.number)):
+            return _run_inplace(self, "masked_fill_", lambda src: src.masked_fill(mask, value))
+        return old_mf(self, mask, value)
+    masked_fill_.__qualname__ = "Tensor.masked_fill_"
+    _Tensor.masked_fill_ = masked_fill_
+
+    old_copy = _Tensor.copy_
+
+    def copy_(self, src):
+        """The source's gradient flows into `self`'s new node, the old history gets zeros (as `x.copy_(y)` in the reference)."""
+        if isinstance(src, _Tensor) and _is_float(self) and _is_grad_enabled() and not (self.is_leaf and self.requires_grad) \
+                and (src.requires_grad or self.requires_grad):
+            if tuple(src.shape) != tuple(self.shape):
+                src = src.expand(list(self.shape))
+            old = self._inplace_snapshot() if self.requires_grad else self.detach()
+            return _write(self, old.masked_fill(everywhere(old), 0.0) + src.to(device=self.device, dtype=self.dtype),
+                          "copy_", graph=True)
+        return old_copy(self, src)
+    copy_.__qualname__ = "Tensor.copy_"
+    _Tensor.copy_ = copy_
+
+
+_overwrite_inplace_ops()
 
 
 def _index_put_reduce_methods() -> None:
@@ -1162,6 +1267,10 @@ def _index_put_reduce_methods() -> None:
     _inplace("scatter_reduce_", lambda self, dim, index, src, reduce, *, include_self=True:
              self.scatter_reduce(dim, index, src, reduce, include_self=include_self))
     _inplace("put_", lambda self, index, source, accumulate=False: self.put(index, source, accumulate=accumulate))
+    # the in-place scatters (missing: `x.scatter_(1, idx, v)` raised AttributeError)
+    _inplace("scatter_", lambda self, dim, index, src=None, *, value=None, reduce=None:
+             self.scatter(dim, index, src, value=value, reduce=reduce))
+    _inplace("scatter_add_", lambda self, dim, index, src: self.scatter_add(dim, index, src))
 
 
 _index_put_reduce_methods()

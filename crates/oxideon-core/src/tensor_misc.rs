@@ -67,10 +67,11 @@ impl Tensor {
         if low >= high {
             return Err(Error::Msg(format!("randint: need low < high, got [{low}, {high})")));
         }
-        let n: usize = shape.iter().product();
+        let n = crate::limits::check_elements("tensor element count", shape)?;
         let span = (high - low) as usize;
-        let v: Vec<i64> = rng::with_rng(|r| (0..n).map(|_| low + r.below(span).unwrap_or(0) as i64).collect());
-        Tensor::from_slice(&v, shape)
+        let mut v = crate::layout::try_filled(n, 0i64)?;
+        rng::with_rng(|r| r.fill(&mut v, 1, |r| low + r.below(span).unwrap_or(0) as i64));
+        Tensor::from_vec(v, shape)
     }
 
     /// A random permutation of `0..n`, dtype `I64`.

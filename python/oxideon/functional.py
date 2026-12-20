@@ -10,6 +10,8 @@ linear projections, convolutions, pooling, normalization, spatial transformation
 embeddings, dropout, loss functions, and functional autograd transforms.
 """
 
+import functools
+import inspect
 import itertools
 import math
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
@@ -54,7 +56,8 @@ def _to_np(x: Any) -> np.ndarray:
 def _apply_reduction(loss: _Tensor, reduction: str, name: str) -> _Tensor:
     """Applies a standard loss reduction ('mean', 'sum', or 'none'), rejecting unknown modes loudly."""
     if reduction == "mean":
-        return loss.mean()
+        # an integer mean truncates (the mean of 1 and 2 came out as 1)
+        return (loss if "f" in str(loss.dtype) or "c" in str(loss.dtype) else loss.to("f32")).mean()
     if reduction == "sum":
         return loss.sum()
     if reduction == "none":
@@ -114,11 +117,48 @@ def _wrap(arr: np.ndarray, like: Optional[_Tensor] = None) -> _Tensor:
 # Activations
 # ---------------------------------------------------------------------------
 
+def _inplace_flag(fn):
+    """Adds the reference's trailing `inplace=False` parameter: True writes the result into `input` (through the tensor
+    in-place path, so autograd records it) and returns `input`."""
+    sig = inspect.signature(fn)
+    n = len(sig.parameters)
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        inplace = kwargs.pop("inplace", False)
+        if len(args) > n:
+            inplace = args[n]
+            args = args[:n]
+        if not inplace:
+            return fn(*args, **kwargs)
+        from .tensor_methods import _run_inplace
+        x = args[0] if args else kwargs.pop("input")
+        rest = args[1:]
+        return _run_inplace(x, fn.__name__ + "_", lambda src: fn(src, *rest, **kwargs))
+    wrapper.__signature__ = sig.replace(parameters=[*sig.parameters.values(), inspect.Parameter(
+        "inplace", inspect.Parameter.POSITIONAL_OR_KEYWORD, default=False, annotation=bool)])
+    return wrapper
+
+
+def _softmax_dim(dim: Optional[int], ndim: int) -> int:
+    """The reference's implicit softmax dimension (`dim=None`): 0 for 0-, 1- and 3-d inputs, else 1."""
+    return (0 if ndim in (0, 1, 3) else 1) if dim is None else dim
+
+
+def _cast_input(input: _Tensor, dtype: Any) -> _Tensor:
+    if dtype is None:
+        return input
+    from .primitives import _normalize_dtype
+    return input.to_dtype(_normalize_dtype(dtype))
+
+
+@_inplace_flag
 def relu(input: _Tensor) -> _Tensor:
     """Applies rectified linear unit function element-wise: max(0, x)."""
     return input.relu()
 
 
+@_inplace_flag
 def relu6(input: _Tensor) -> _Tensor:
     """Applies ReLU6 element-wise: min(max(0, x), 6)."""
     return hardtanh(input, 0.0, 6.0)
@@ -130,10 +170,21 @@ def gelu(input: _Tensor, approximate: str = "none") -> _Tensor:
         return input.gelu()
     if approximate == "tanh":
         c = math.sqrt(2.0 / math.pi)
-        return 0.5 * input * (1.0 + (c * (input + 0.044715 * input.pow(3.0))).tanh())
+
+        def value(x):
+            return 0.5 * x * (1.0 + (c * (x + 0.044715 * x.pow(3.0))).tanh())
+
+        from . import is_grad_enabled, no_grad
+        if str(input.dtype) == "f32" and str(input.device) == "cpu" and input.requires_grad and is_grad_enabled():
+            from .oxideon import _gelu_tanh_graph
+            with no_grad():
+                y = value(input)
+            return _gelu_tanh_graph(input, y)  # one native backward instead of the eight ops' own
+        return value(input)
     raise ValueError(f"gelu: approximate must be 'none' or 'tanh', got {approximate!r}")
 
 
+@_inplace_flag
 def silu(input: _Tensor) -> _Tensor:
     """Applies Sigmoid Linear Unit (SiLU / Swish) function element-wise: x * sigmoid(x)."""
     return input.silu()
@@ -149,6 +200,7 @@ def tanh(input: _Tensor) -> _Tensor:
     return input.tanh()
 
 
+@_inplace_flag
 def leaky_relu(input: _Tensor, negative_slope: float = 0.01) -> _Tensor:
     """Applies element-wise LeakyReLU function: max(0, x) + negative_slope * min(0, x)."""
     if hasattr(input, "leaky_relu"):  # one fused op (and one backward) instead of five
@@ -156,19 +208,23 @@ def leaky_relu(input: _Tensor, negative_slope: float = 0.01) -> _Tensor:
     return input.relu() - ((-input).relu() * float(negative_slope))
 
 
-def softmax(input: _Tensor, dim: int = -1) -> _Tensor:
-    """Applies Softmax function along specified dimension."""
-    return input.softmax(dim)
+def softmax(input: _Tensor, dim: Optional[int] = None, _stacklevel: int = 3, dtype: Any = None) -> _Tensor:
+    """Applies Softmax function along specified dimension (`dim=None`: the reference's implicit choice, see `_softmax_dim`;
+    `dtype` casts the input first)."""
+    input = _cast_input(input, dtype)
+    return input.softmax(_softmax_dim(dim, input.ndim))
 
 
-def log_softmax(input: _Tensor, dim: int = -1) -> _Tensor:
-    """Applies Log-Softmax function along specified dimension."""
-    return input.log_softmax(dim)
+def log_softmax(input: _Tensor, dim: Optional[int] = None, _stacklevel: int = 3, dtype: Any = None) -> _Tensor:
+    """Applies Log-Softmax function along specified dimension (`dim=None` and `dtype` as for `softmax`)."""
+    input = _cast_input(input, dtype)
+    return input.log_softmax(_softmax_dim(dim, input.ndim))
 
 
-def softmin(input: _Tensor, dim: int = -1) -> _Tensor:
-    """Applies Softmin function along specified dimension: softmax(-x, dim)."""
-    return (-input).softmax(dim)
+def softmin(input: _Tensor, dim: Optional[int] = None, _stacklevel: int = 3, dtype: Any = None) -> _Tensor:
+    """Applies Softmin function along specified dimension: softmax(-x, dim) (`dim=None` and `dtype` as for `softmax`)."""
+    input = _cast_input(input, dtype)
+    return (-input).softmax(_softmax_dim(dim, input.ndim))
 
 
 def softplus(input: _Tensor, beta: float = 1.0, threshold: float = 20.0) -> _Tensor:
@@ -187,6 +243,8 @@ def softplus(input: _Tensor, beta: float = 1.0, threshold: float = 20.0) -> _Ten
 
 def softsign(input: _Tensor) -> _Tensor:
     """Applies element-wise Softsign: x / (1 + |x|)."""
+    if str(input.dtype) in ("bool", "u8", "i8", "i16", "i32", "i64"):
+        input = input.to_dtype("f32")  # integer division gave zeros
     return input.softsign()
 
 
@@ -202,18 +260,36 @@ def glu(input: _Tensor, dim: int = -1) -> _Tensor:
     return a * b.sigmoid()
 
 
+def _fused_inference(input: _Tensor, kind: str, lambd: float = 0.0) -> Optional[_Tensor]:
+    """The one-pass native kernel for a CPU float32 input, else None. Softshrink and hardshrink have no native gradient and
+    are used only when none is needed."""
+    from . import is_grad_enabled
+    if str(input.dtype) != "f32" or (kind in ("softshrink", "hardshrink") and is_grad_enabled() and input.requires_grad):
+        return None
+    from .oxideon import _fused_activation
+    return _fused_activation(input, kind, float(lambd))
+
+
+@_inplace_flag
 def hardswish(input: _Tensor) -> _Tensor:
     """Applies element-wise Hardswish: x * relu6(x + 3) / 6. The gradient follows the reference library at the kinks:
     0 at x <= -3 and 1 at x >= 3 (the clamp form gave -0.5 at -3 and 1.5 at 3)."""
     input = _as_tensor(input)
+    fused = _fused_inference(input, "hardswish")
+    if fused is not None:
+        return fused
     mid = input * (input + 3.0) / 6.0
     return _ox_where(input <= -3.0, input * 0.0, _ox_where(input >= 3.0, input, mid))
 
 
+@_inplace_flag
 def hardsigmoid(input: _Tensor) -> _Tensor:
     """Applies element-wise Hardsigmoid: relu6(x + 3) / 6, with gradient 1/6 only strictly inside (-3, 3) as in the
     reference library (the clamp form also passed 1/6 at x = +-3)."""
     input = _as_tensor(input)
+    fused = _fused_inference(input, "hardsigmoid")
+    if fused is not None:
+        return fused
     # NaN fails both bound tests and stays on the linear branch (NaN, as the reference)
     return _ox_where((input <= -3.0) | (input >= 3.0), (input >= 3.0).to_dtype(input.dtype), input / 6.0 + 0.5)
 
@@ -223,6 +299,9 @@ def hardsigmoid(input: _Tensor) -> _Tensor:
 def hardshrink(input: _Tensor, lambd: float = 0.5) -> _Tensor:
     """Applies the Hard Shrinkage function element-wise."""
     input = _as_tensor(input)
+    fused = _fused_inference(input, "hardshrink", float(lambd))
+    if fused is not None:
+        return fused
     mask = (input.abs() > float(lambd)).to_dtype(input.dtype)
     return input * mask
 
@@ -231,10 +310,14 @@ def softshrink(input: _Tensor, lambd: float = 0.5) -> _Tensor:
     """Applies the Soft Shrinkage function element-wise."""
     input = _as_tensor(input)  # numpy input failed on `.to_dtype`
     lambd = float(lambd)
+    fused = _fused_inference(input, "softshrink", lambd)
+    if fused is not None:
+        return fused
     # select rather than mask-multiply: inf * 0 made +-inf inputs NaN; the dead zone is input * 0 so NaN stays NaN
     return _ox_where(input > lambd, input - lambd, _ox_where(input < -lambd, input + lambd, input * 0.0))
 
 
+@_inplace_flag
 def threshold(input: _Tensor, threshold: float, value: float) -> _Tensor:
     """Thresholds each element of the input Tensor."""
     val_t = _Tensor.full(input.shape, float(value), dtype=input.dtype, device=input.device)
@@ -244,40 +327,62 @@ def threshold(input: _Tensor, threshold: float, value: float) -> _Tensor:
 
 def logsigmoid(input: _Tensor) -> _Tensor:
     """Applies element-wise Log-Sigmoid: log(1 / (1 + exp(-x))) = -softplus(-x)."""
+    if str(input.dtype) == "f32":
+        return input.log_sigmoid()  # one native op
     return -softplus(-input)
 
 
+@_inplace_flag
 def hardtanh(input: _Tensor, min_val: float = -1.0, max_val: float = 1.0) -> _Tensor:
     """Applies element-wise Hardtanh: clamps to [min_val, max_val]. Unlike `clamp`, the gradient is 0 at the bounds
     themselves, as in the reference library's hardtanh / relu6 (a common case: relu6 of an exact 0)."""
     input = _as_tensor(input)
     if min_val > max_val:
         raise ValueError(f"hardtanh: min_val ({min_val}) cannot be greater than max_val ({max_val})")
+    if str(input.dtype) in ("f16", "bf16", "f32", "f64"):
+        return input.hardtanh(float(min_val), float(max_val))  # one native op (five composed ones were 4-6x the reference)
+    if str(input.dtype) in ("u8", "i8", "i16", "i32", "i64"):
+        # integers keep their dtype; the bounds are truncated toward zero and held to the dtype's range, as in the reference
+        i = np.iinfo({"u8": np.uint8, "i8": np.int8, "i16": np.int16, "i32": np.int32, "i64": np.int64}[str(input.dtype)])
+        return input.clamp(*(int(max(i.min, min(i.max, bound))) for bound in (min_val, max_val)))  # inf is a bound too
     inside = (input > float(min_val)) & (input < float(max_val))
     return _ox_where(inside, input, input.detach().clamp(float(min_val), float(max_val)))
 
 
+@_inplace_flag
 def elu(input: _Tensor, alpha: float = 1.0) -> _Tensor:
     """Applies element-wise ELU: max(0, x) + min(0, alpha * (exp(x) - 1))."""
     alpha_f = float(alpha)
+    fused = _fused_inference(input, "elu", alpha_f)  # one pass with an accurate expm1 (and its own gradient)
+    if fused is not None:
+        return fused
     return _ox_where(input > 0.0, input, alpha_f * (input.exp() - 1.0))
 
 
+@_inplace_flag
 def selu(input: _Tensor) -> _Tensor:
     """Applies element-wise Scaled Exponential Linear Unit (SELU)."""
+    fused = _fused_inference(input, "selu")
+    if fused is not None:
+        return fused
     scale = 1.0507009873554804934193349852946
     alpha = 1.6732632423543772848170429916717
     return scale * _ox_where(input > 0.0, input, alpha * (input.exp() - 1.0))
 
 
+@_inplace_flag
 def celu(input: _Tensor, alpha: float = 1.0) -> _Tensor:
     """Applies element-wise CELU: max(0, x) + min(0, alpha * (exp(x / alpha) - 1))."""
     alpha_f = float(alpha)
     if alpha_f == 0.0:
         raise ZeroDivisionError("celu: alpha cannot be 0")
+    fused = _fused_inference(input, "celu", alpha_f)
+    if fused is not None:
+        return fused
     return _ox_where(input > 0.0, input, alpha_f * ((input / alpha_f).exp() - 1.0))
 
 
+@_inplace_flag
 def mish(input: _Tensor) -> _Tensor:
     """Applies element-wise Mish: x * tanh(softplus(x))."""
     return input * (input.softplus().tanh())
@@ -288,6 +393,7 @@ def tanhshrink(input: _Tensor) -> _Tensor:
     return input - input.tanh()
 
 
+@_inplace_flag
 def rrelu(input: _Tensor, lower: float = 0.125, upper: float = 0.3333333333333333, training: bool = False) -> _Tensor:
     """Applies Randomized Leaky ReLU."""
     if lower > upper:
@@ -488,6 +594,7 @@ def _check_dropout_p(p: float, name: str) -> None:
         raise ValueError(f"{name}: dropout probability has to be between 0 and 1, but got {p}")
 
 
+@_inplace_flag
 def dropout(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
     """Randomly zeroes elements of the input tensor with probability p during training."""
     _check_dropout_p(p, "dropout")
@@ -501,6 +608,14 @@ def dropout(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
         from . import rand as _rand
         mask = (_rand(list(input.shape), device=input.device) < keep).to_dtype(str(input.dtype)) * (1.0 / keep)
         return input * mask
+    if isinstance(input, _Tensor) and str(input.dtype) in ("f32", "f64"):
+        # one parallel pass in Rust, the mask drawn from oxideon's generator (so `manual_seed` still reproduces it); the
+        # NumPy mask below took five passes over a float64 copy of the input's size
+        from . import oxideon as _native
+        fused = getattr(_native, "_dropout", None)  # absent from an extension built before it
+        res = fused(input, float(p)) if fused is not None else None
+        if res is not None:
+            return res
     dt = np.float64 if str(input.dtype) == "f64" else np.float32  # a float32 mask broke float64 inputs
     mask = ((np.random.rand(*list(input.shape)) > p) / keep).astype(dt)
     return input * _mask_like(_from_numpy(mask), input)
@@ -529,6 +644,7 @@ def _dropout_nd_mask(input: _Tensor, p: float, spatial_rank: int) -> _Tensor:
     return res
 
 
+@_inplace_flag
 def dropout1d(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
     """Randomly zero out entire channels along 1D features."""
     _check_dropout_p(p, "dropout1d")
@@ -541,6 +657,7 @@ def dropout1d(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
     return dropout(input, p, training)
 
 
+@_inplace_flag
 def dropout2d(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
     """Randomly zero out entire channels along 2D spatial features."""
     _check_dropout_p(p, "dropout2d")
@@ -553,6 +670,7 @@ def dropout2d(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
     return dropout(input, p, training)
 
 
+@_inplace_flag
 def dropout3d(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
     """Randomly zero out entire channels along 3D volumetric features."""
     _check_dropout_p(p, "dropout3d")
@@ -565,7 +683,8 @@ def dropout3d(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
     return dropout(input, p, training)
 
 
-def alpha_dropout(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
+@_inplace_flag
+def alpha_dropout(input: _Tensor, p: float = 0.5, training: bool = False) -> _Tensor:
     """Applies Alpha Dropout to preserve self-normalizing properties for SELU networks."""
     _check_dropout_p(p, "alpha_dropout")
     if not training or p <= 0.0:
@@ -588,7 +707,8 @@ def _alpha_dropout_with(input: _Tensor, p: float, a: float, b: float, alpha: flo
     return (input * mask + (1.0 - mask) * float(alpha)) * float(a) + float(b)
 
 
-def feature_alpha_dropout(input: _Tensor, p: float = 0.5, training: bool = True) -> _Tensor:
+@_inplace_flag
+def feature_alpha_dropout(input: _Tensor, p: float = 0.5, training: bool = False) -> _Tensor:
     """Randomly masks whole channels with alpha dropout."""
     # one draw per (batch, channel), broadcast over the spatial dimensions, like the reference (this masked single
     # elements: it was plain alpha_dropout)
@@ -926,6 +1046,25 @@ def max_pool3d(
     return _native_stack(vols, dim=2)
 
 
+def _fractional_starts(n: int, k: int, out: int, sample: Optional[float]) -> List[int]:
+    """Window starts of fractional pooling along one axis: evenly spaced, or the reference rule for a sample in [0, 1)."""
+    if sample is None:
+        return [int(i * (n - k) / (out - 1)) if out > 1 else 0 for i in range(out)]
+    if out == 1:
+        return [n - k]
+    a = (n - k) / (out - 1)
+    return [int((i + sample) * a) - int(sample * a) for i in range(out - 1)] + [n - k]
+
+
+def _fractional_per_plane(pool: Callable, x: _Tensor, n: int, c: int, return_indices: bool):
+    """`pool(plane, batch, channel)` for every single-channel plane of `x`, reassembled."""
+    parts = [[pool(x[i:i + 1, j:j + 1], i, j) for j in range(c)] for i in range(n)]
+    join = lambda pick: _native_cat([_native_cat([pick(p) for p in row], dim=1) for row in parts], dim=0)
+    if return_indices:
+        return join(lambda p: p[0]), join(lambda p: p[1])
+    return join(lambda p: p)
+
+
 def fractional_max_pool2d(
     input: _Tensor,
     kernel_size: Union[int, Tuple[int, int]],
@@ -952,8 +1091,15 @@ def fractional_max_pool2d(
     if oh <= 0 or ow <= 0:
         raise ValueError(f"output_size must be positive, got ({oh}, {ow})")
 
-    h_starts = [int(i * (h - kh) / (oh - 1)) if oh > 1 else 0 for i in range(oh)]
-    w_starts = [int(j * (w - kw) / (ow - 1)) if ow > 1 else 0 for j in range(ow)]
+    hs = ws = None
+    if _random_samples is not None:
+        s = np.broadcast_to(_to_np(_random_samples).astype(np.float64), (n, c, 2))
+        if (s != s[0, 0]).any():  # each (batch, channel) plane has its own windows
+            return _fractional_per_plane(lambda a, i, j: fractional_max_pool2d(
+                a, k, (oh, ow), None, return_indices, _from_numpy(s[i:i + 1, j:j + 1].copy())), x, n, c, return_indices)
+        ws, hs = float(s[0, 0, 0]), float(s[0, 0, 1])  # the first sample drives the width, as in the reference
+    h_starts = _fractional_starts(h, kh, oh, hs)
+    w_starts = _fractional_starts(w, kw, ow, ws)
 
     rows, irows = [], []
     for s_h in h_starts:
@@ -1000,9 +1146,16 @@ def fractional_max_pool3d(
     if od <= 0 or oh <= 0 or ow <= 0:
         raise ValueError(f"output_size must be positive, got ({od}, {oh}, {ow})")
 
-    d_starts = [int(i * (d - kd) / (od - 1)) if od > 1 else 0 for i in range(od)]
-    h_starts = [int(i * (h - kh) / (oh - 1)) if oh > 1 else 0 for i in range(oh)]
-    w_starts = [int(j * (w - kw) / (ow - 1)) if ow > 1 else 0 for j in range(ow)]
+    ds = hs = ws = None
+    if _random_samples is not None:
+        s = np.broadcast_to(_to_np(_random_samples).astype(np.float64), (n, c, 3))
+        if (s != s[0, 0]).any():
+            return _fractional_per_plane(lambda a, i, j: fractional_max_pool3d(
+                a, k, (od, oh, ow), None, return_indices, _from_numpy(s[i:i + 1, j:j + 1].copy())), x, n, c, return_indices)
+        ds, hs, ws = (float(v) for v in s[0, 0])
+    d_starts = _fractional_starts(d, kd, od, ds)
+    h_starts = _fractional_starts(h, kh, oh, hs)
+    w_starts = _fractional_starts(w, kw, ow, ws)
 
     vols, ivols = [], []
     for s_d in d_starts:
@@ -1449,6 +1602,12 @@ def batch_norm(
         shift = -_as_tensor(running_mean) * scale
         if bias is not None:
             shift = shift + _as_tensor(bias)
+        if (str(input.dtype) == "f32" and str(input.device) == "cpu"
+                and not (input.requires_grad or scale.requires_grad or shift.requires_grad)):
+            from .oxideon import _channel_affine
+            fused = _channel_affine(input, scale, shift)  # one pass over the input (None when the layout is not plain)
+            if fused is not None:
+                return fused
         return input * scale.reshape(bshape) + shift.reshape(bshape)
 
     norm_x = (input - mean_b) / (var_b + eps).sqrt()
@@ -1518,6 +1677,14 @@ def group_norm(
     n, c = shape[0], shape[1]
     if c % num_groups != 0:
         raise ValueError(f"Number of channels {c} must be divisible by num_groups {num_groups}")
+    from . import oxideon as _ext
+    native = getattr(_ext, "_group_norm", None)  # absent in an older compiled extension
+    if native is not None:
+        # one fused pass per (sample, group) row with the per-channel affine folded in, and a one-pass backward (the
+        # row norm plus separate scale and shift below made three passes forward and about six backward)
+        w = None if weight is None else _as_tensor(weight)
+        b = None if bias is None else _as_tensor(bias)
+        return native(input, int(num_groups), w, b, float(eps))
     # Native differentiable path.
     grouped = input.reshape([n, num_groups, -1])
     fused = _fused_row_norm()
@@ -1602,27 +1769,24 @@ def local_response_norm(input: _Tensor, size: int, alpha: float = 1e-4, beta: fl
     x = _as_tensor(input)
     if x.ndim < 3:
         raise ValueError(f"local_response_norm: input must have at least 3 dimensions, got {x.ndim}")
-    C = int(x.shape[1])
-    sq = x * x
-    sq_channels = [sq.narrow(1, c, 1) for c in range(C)]
-    scales = []
-    for c in range(C):
-        c_start = max(0, c - size // 2)
-        c_end = min(C - 1, c + (size - 1) // 2)
-        cur_sum = sq_channels[c_start]
-        for ci in range(c_start + 1, c_end + 1):
-            cur_sum = cur_sum + sq_channels[ci]
-        scale_c = (cur_sum * (alpha / size) + k).pow(beta)
-        scales.append(scale_c)
-    scale = _native_cat(scales, dim=1)
-    return x / scale
+    # one zero-padded pooling over the channel axis (the divisor is `size` at the edges too), not a Python loop over channels
+    sq = (x * x).reshape([int(x.shape[0]), 1, int(x.shape[1]), int(x.shape[2]), math.prod(x.shape[3:])])  # -1 fails when empty
+    sq = pad(sq, (0, 0, 0, 0, size // 2, (size - 1) // 2))
+    mean = avg_pool3d(sq, (size, 1, 1), stride=1).reshape(list(x.shape))
+    return x / (mean * alpha + k).pow(beta)
 
 
 def normalize(input: _Tensor, p: float = 2.0, dim: int = 1, eps: float = 1e-12, out: Optional[_Tensor] = None) -> _Tensor:
     """Performs L_p normalization of inputs over specified dimension."""
     x = _as_tensor(input)
-    norm = x.norm(p, dim=dim, keepdim=True).clamp(min=eps)
-    res = x / norm
+    if p == 2.0 and _is_real_float(x):
+        # in Rust: one pass in f64 for a host float32 last axis without a gradient (the norm, clamp and division were three
+        # tensor ops), else the same composite
+        from .oxideon import _normalize
+        res = _normalize(x, 2.0, int(dim), float(eps))
+    else:
+        norm = x.norm(p, dim=dim, keepdim=True).clamp(min=eps)
+        res = x / norm
     if out is not None:
         out.zero_()
         out.add_(res)
@@ -1662,29 +1826,21 @@ def pad(input: _Tensor, pad: Sequence[int], mode: str = "constant", value: float
     if num_pairs > ndim:
         raise ValueError(f"pad: padding length {len(pad)} exceeds tensor rank {ndim}")
     if str(cur.dtype) in ("f32", "f64") and any(v > 0 for v in pad):
-        # one native gather over the padded trailing dims (an index_select per dim gathered element by element);
-        # the maps hold each output position's source index, -1 for the constant
-        maps = []
+        # one native gather over the padded trailing dims (an index_select per dim gathered element by element), its
+        # source-index maps built natively from the amounts (outermost padded dim first)
+        pairs = []
         for i in range(num_pairs - 1, -1, -1):
             pl, pr = pad[2 * i], pad[2 * i + 1]
             n = int(cur.shape[ndim - 1 - i])
-            if mode == "constant":
-                m = [-1] * pl + list(range(n)) + [-1] * pr
-            elif mode == "replicate":
-                if n == 0 and (pl or pr):
-                    raise ValueError("pad: cannot replicate-pad an empty dimension")
-                m = [0] * pl + list(range(n)) + [n - 1] * pr
-            elif mode == "reflect":
-                if pl >= n or pr >= n:
-                    raise ValueError("pad: padding size cannot be greater than or equal to dimension size for reflect")
-                m = list(range(pl, 0, -1)) + list(range(n)) + list(range(n - 2, n - 2 - pr, -1))
-            else:  # circular
-                if n == 0 and (pl or pr):
-                    raise ValueError("pad: cannot circular-pad an empty dimension")
-                m = [j % n for j in range(-pl, n + pr)]
-            maps.append(m)
-        from .oxideon import _gather_trailing
-        y = _gather_trailing(cur, maps, float(value))
+            if mode == "replicate" and n == 0 and (pl or pr):
+                raise ValueError("pad: cannot replicate-pad an empty dimension")
+            if mode == "reflect" and (pl >= n or pr >= n):
+                raise ValueError("pad: padding size cannot be greater than or equal to dimension size for reflect")
+            if mode == "circular" and n == 0 and (pl or pr):
+                raise ValueError("pad: cannot circular-pad an empty dimension")
+            pairs.append((pl, pr))
+        from .oxideon import _pad_trailing
+        y = _pad_trailing(cur, pairs, mode, float(value))
         if y is not None:
             return y
     for i in range(num_pairs):
@@ -2279,6 +2435,21 @@ def embedding(
     `padding_idx` come back as stored but receive no gradient, `max_norm` rescales (in place) every referenced row
     whose `norm_type`-norm exceeds it, and `scale_grad_by_freq` divides each row's gradient by the number of times its
     index occurs in `input` (it was ignored)."""
+    if (isinstance(input, _Tensor) and isinstance(weight, _Tensor) and padding_idx is None and max_norm is None
+            and not scale_grad_by_freq and str(input.dtype) == "i64" and input.numel() > 0 and weight.ndim >= 1):
+        # an integer index tensor straight into the native row gather (no NumPy round trip: it cost more than the copy of
+        # 512 rows of 1024 floats); the table's own range check covers indices past the end, one minimum the negative ones
+        vocab = int(weight.shape[0])
+        lo = int(input.min().item())
+        if lo < 0:
+            raise IndexError(f"embedding: index out of range for a table of {vocab} rows (got {lo}..{int(input.max().item())})")
+        try:
+            res = weight.index_select(0, input.reshape([-1]))
+        except RuntimeError as e:
+            if "out of bounds" in str(e):
+                raise IndexError(f"embedding: index out of range for a table of {vocab} rows ({e})") from e
+            raise
+        return res.reshape([int(v) for v in input.shape] + [int(v) for v in weight.shape[1:]])
     idx_np = np.asarray(_to_np(input))
     if idx_np.dtype.kind == "f" and idx_np.size and not np.all(idx_np == np.floor(idx_np)):
         raise ValueError("embedding: indices must be integers")
@@ -2390,17 +2561,11 @@ def embedding_bag(
             cnt = np.maximum(np.bincount(bags, minlength=num_bags), 1).astype(np.float64)
             out = out / _wrap(cnt[:, None], like=weight)
         return out
-    # max: per (bag, column) gather of the first maximal row; empty bags read an appended zero row
-    vals = emb.detach().to_numpy()
-    k = vals.shape[0]
-    seg = np.full((num_bags, dim), -np.inf)
-    np.maximum.at(seg, bags, vals)
-    rows = np.where(vals == seg[bags], np.arange(k)[:, None], k)
-    first = np.full((num_bags, dim), k, dtype=np.int64)
-    np.minimum.at(first, bags, rows)
-    padded = _native_cat([emb, _wrap(np.zeros((1, dim)), like=weight)], 0)
-    flat = (first * dim + np.arange(dim)[None, :]).reshape(-1)
-    return padded.reshape([-1]).index_select(0, _from_numpy(_contig(flat))).reshape([num_bags, dim])
+    # max: a gather of each (bag, column)'s first maximal row (a NaN counts as the maximum); empty bags give zeros
+    from .oxideon import _bag_argmax
+    cnt = np.bincount(bags, minlength=num_bags)
+    out = emb.gather(0, _bag_argmax(emb.detach(), np.append(0, np.cumsum(cnt)).tolist()))
+    return out if cnt.all() else out.masked_fill(_from_numpy(_contig(cnt[:, None] == 0)).to(weight.device), 0.0)
 
 
 def one_hot(tensor: _Tensor, num_classes: int = -1) -> _Tensor:
@@ -2416,21 +2581,14 @@ def one_hot(tensor: _Tensor, num_classes: int = -1) -> _Tensor:
             raise ValueError("one_hot: cannot infer num_classes from an empty tensor (pass num_classes explicitly)")
         c = int(t.max().item()) + 1
     from .oxideon import _one_hot
-    if n and str(t.device).startswith("cuda"):
-        # the native CUDA path checks the range on the device itself (min / max): checking here as well cost two more
-        # GPU syncs per call
-        try:
-            return _one_hot(t, c)
-        except RuntimeError as e:
-            if "out of bounds" in str(e):
-                raise ValueError(f"one_hot: indices out of range [0, {c}) ({e})") from e
-            raise
-    if n:
-        lo, hi = int(t.min().item()), int(t.max().item())
-        if lo < 0 or hi >= c:
-            raise ValueError(f"one_hot: indices out of range [0, {c}) (got min {lo}, max {hi})")
-    # native int64 encoding (NumPy built a c x c identity and fancy-indexed it: 8 MB for 1024 classes)
-    return _one_hot(t, c)
+    # native int64 encoding, which checks the range itself on either device (a min and a max here first were two more
+    # passes, and two GPU syncs on CUDA)
+    try:
+        return _one_hot(t, c)
+    except RuntimeError as e:
+        if "out of bounds" in str(e):
+            raise ValueError(f"one_hot: indices out of range [0, {c}) ({e})") from e
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -2439,6 +2597,9 @@ def one_hot(tensor: _Tensor, num_classes: int = -1) -> _Tensor:
 
 def mse_loss(input: _Tensor, target: _Tensor, reduction: str = "mean") -> _Tensor:
     """Computes Mean Squared Error (MSE) loss with full autograd preservation across reduction modes."""
+    if (reduction == "mean" and isinstance(input, _Tensor) and isinstance(target, _Tensor) and input.dtype == target.dtype
+            and input.shape == target.shape and "f" in str(input.dtype)):
+        return _native_mse_loss(input, target)  # one fused pass on host f32 / f64 (the same composite elsewhere)
     diff = input - target
     loss = diff * diff
     return _apply_reduction(loss, reduction, "mse_loss")
@@ -2446,9 +2607,18 @@ def mse_loss(input: _Tensor, target: _Tensor, reduction: str = "mean") -> _Tenso
 
 def l1_loss(input: _Tensor, target: _Tensor, reduction: str = "mean") -> _Tensor:
     """Computes L1 (Mean Absolute Error) loss with full autograd preservation across reduction modes."""
+    if (reduction == "mean" and isinstance(input, _Tensor) and isinstance(target, _Tensor) and input.dtype == target.dtype
+            and input.shape == target.shape and "f" in str(input.dtype)):
+        return _native_l1_loss(input, target)  # one fused pass on host f32 / f64 (the same composite elsewhere)
     diff = input - target
     loss = diff.abs()
     return _apply_reduction(loss, reduction, "l1_loss")
+
+
+def _bad_class_index(target: _Tensor, ignore_index: int) -> bool:
+    """Whether `target` holds a negative class index other than `ignore_index`. One native `min` settles the usual case (no
+    negative entry); the three tensor ops and the NumPy round trip it replaced cost about as much as the loss itself."""
+    return int(target.min().item()) < 0 and bool(np.any(_to_np((target != int(ignore_index)) & (target < 0))))
 
 
 def cross_entropy(
@@ -2517,6 +2687,9 @@ def cross_entropy(
         return res.squeeze(0) if reduction == "none" else res
 
     # 3. K-D segmentation logits [N, C, d1, d2, ...]
+    if input.ndim > 2 and not tgt_is_float and label_smoothing == 0.0:
+        # class-axis log-softmax and a gather along it: no copy of the logits into a [N * d1 * d2, C] matrix
+        return nll_loss(log_softmax(input, 1), target, weight=weight, ignore_index=ignore_index, reduction=reduction)
     if input.ndim > 2:
         c = input.shape[1]
         perm = [0] + list(range(2, input.ndim)) + [1]
@@ -2548,16 +2721,16 @@ def cross_entropy(
     # the fused kernel is host-only: skipping it for device logits avoids a second validation read-back (each one waits for
     # the queued GPU work; cross_entropy on CUDA spent most of its time in them)
     host = str(input.device).startswith("cpu")
-    if (host and not tgt_is_float and weight is None and float(label_smoothing) == 0.0 and isinstance(target, _Tensor)
-            and target.ndim == 1 and target.shape[0] == input.shape[0]):
+    if (host and not tgt_is_float and (weight is None or isinstance(weight, _Tensor)) and float(label_smoothing) == 0.0
+            and isinstance(target, _Tensor) and target.ndim == 1 and target.shape[0] == input.shape[0]):
         from . import oxideon as _ext
         fused = getattr(_ext, "_cross_entropy_indices", None)  # absent in an older compiled extension
         if fused is not None:
-            if np.any(_to_np((target != int(ignore_index)) & (target < 0))):
+            if _bad_class_index(target, ignore_index):
                 raise ValueError("cross_entropy: class index must be >= 0 (unless equal to ignore_index)")
             # f32 host logits: log-sum-exp, the picked logit and the reduction in one pass, softmax - one_hot as the
-            # gradient (None: another dtype / device or a non-finite row, handled below)
-            out = fused(input, target, int(ignore_index), reduction)
+            # gradient (None: another dtype / device / weight, or a non-finite row, handled below)
+            out = fused(input, target, int(ignore_index), reduction, weight)
             if out is not None:
                 return out
     if (host and not tgt_is_float and weight is None and 0.0 < float(label_smoothing) and isinstance(target, _Tensor)
@@ -2565,7 +2738,7 @@ def cross_entropy(
         from . import oxideon as _ext
         fused = getattr(_ext, "_cross_entropy_indices", None)
         if fused is not None:
-            if np.any(_to_np((target != int(ignore_index)) & (target < 0))):
+            if _bad_class_index(target, ignore_index):
                 raise ValueError("cross_entropy: class index must be >= 0 (unless equal to ignore_index)")
             ce = fused(input, target, int(ignore_index), "none")
             if ce is not None:
@@ -2651,10 +2824,11 @@ def binary_cross_entropy_with_logits(
         return _native_bce_with_logits(input, target) * float(input.numel())
 
     if pos_weight is None:
-        loss = input.relu() - input * target + (-input.abs()).softplus()
+        from .oxideon import _bce_with_logits_elem
+        loss = _bce_with_logits_elem(input, target)
     else:
         log_weight = 1.0 + (pos_weight - 1.0) * target
-        loss = (1.0 - target) * input + log_weight * ((-input.abs()).softplus() + (-input).relu())
+        loss = (1.0 - target) * input + log_weight * (-input).softplus()
     if weight is not None:
         loss = loss * weight
     return _apply_reduction(loss, reduction, "binary_cross_entropy_with_logits")
@@ -2683,7 +2857,7 @@ def huber_loss(
     near = diff.clamp(0.0, d)  # see smooth_l1_loss: no inf * 0 in the unselected branch's gradient
     quad = 0.5 * (near * near)
     lin = d * (diff - 0.5 * d)
-    return _ox_where(diff <= d, quad, lin)
+    return _ox_where(diff < d, quad, lin)  # at `d` itself the linear branch: `clamp` has no gradient there
 
 
 def _kl_div_impl(
@@ -2758,6 +2932,12 @@ def nll_loss(
         raise ValueError(f"nll_loss: reduction must be 'mean', 'sum' or 'none', got {reduction!r}")
 
     if input.ndim == 2 and weight is None and reduction in ("mean", "sum"):
+        if isinstance(target, _Tensor) and target.ndim == 1 and str(target.dtype) == "i64" and str(input.dtype) == "f32":
+            # ignore_index skipped in the same native pass (scanning a numpy copy of the target for it was a third of the call)
+            from .oxideon import _nll_loss_nd
+            r = _nll_loss_nd(input, target, int(ignore_index), reduction == "mean")
+            if r is not None:
+                return r
         t_arr = target.to_numpy() if isinstance(target, _Tensor) else np.asarray(target)
         if not np.any(t_arr == int(ignore_index)):
             base = _native_nll_loss(input, target)
@@ -2775,7 +2955,20 @@ def nll_loss(
         res = nll_loss(input.unsqueeze(0), tgt_1d, weight=weight, ignore_index=ignore_index, reduction=reduction)
         return res.squeeze(0) if reduction == "none" else res
 
-    if input.ndim > 2:
+    if input.ndim >= 2:
+        # checked here: `gather` accepts a smaller index, so a short target gave the loss of part of the positions
+        got = list(target.shape) if isinstance(target, _Tensor) else list(np.shape(target))
+        want = [int(input.shape[0])] + [int(v) for v in input.shape[2:]]
+        if got != want:
+            raise RuntimeError(f"nll_loss: target shape {got} does not match input shape {list(input.shape)} (expected {want})")
+    if (input.ndim > 2 and weight is None and reduction in ("mean", "sum") and isinstance(target, _Tensor)
+            and str(target.dtype) == "i64" and str(input.dtype) == "f32"):
+        # one native pass over the positions (gather, ignore_index, mean / sum) with a scattering backward
+        from .oxideon import _nll_loss_nd
+        r = _nll_loss_nd(input, target, int(ignore_index), reduction == "mean")
+        if r is not None:
+            return r
+    if input.ndim > 2 and weight is not None:
         c = input.shape[1]
         perm = [0] + list(range(2, input.ndim)) + [1]
         inp_flat = input.permute(perm).reshape([-1, c])
@@ -2880,10 +3073,12 @@ def hinge_embedding_loss(
     reduce: Optional[bool] = None,
     reduction: str = "mean",
 ) -> _Tensor:
-    """Hinge embedding loss: x if y == 1 else max(0, margin - x)."""
+    """Hinge embedding loss: x where y != -1, plus max(0, margin - x) where y != 1 (the reference's formula, so a target
+    other than +-1 gets both terms)."""
     x, y = _as_tensor(input), _as_tensor(target)
     neg = (float(margin) - x).clamp_min(0.0)
-    loss = _ox_where(y > 0.0, x, neg)
+    zero = x.zeros_like()
+    loss = _ox_where(y != 1.0, neg, zero) + _ox_where(y != -1.0, x, zero)
     return _apply_reduction(loss, reduction, "hinge_embedding_loss")
 
 
@@ -2975,7 +3170,8 @@ def gaussian_nll_loss(
     reduction: str = "mean",
 ) -> _Tensor:
     """Gaussian negative log likelihood loss."""
-    var_clamped = var.clamp(eps, 1e12)
+    # the floor changes the value only; the gradient passes to `var` as if it were not there (the reference's rule)
+    var_clamped = var + (var.detach().clamp_min(eps) - var.detach())
     loss = 0.5 * (var_clamped.ln() + ((input - target).square() / var_clamped))
     if full:
         loss = loss + 0.5 * math.log(2.0 * math.pi)
@@ -3052,13 +3248,20 @@ def pairwise_distance(x1: _Tensor, x2: _Tensor, p: float = 2.0, eps: float = 1e-
     """Computes the batchwise pairwise distance between vectors v1, v2 using the p-norm."""
     # the reference library's ||x1 - x2 + eps||_p (a smoothed (sum |d|^p + eps^p)^(1/p) gave ~2x values and
     # very different gradients for near-identical vectors, e.g. TripletMarginLoss near convergence)
-    diff = (_as_tensor(x1) - _as_tensor(x2)) + float(eps)
+    a, b = _as_tensor(x1), _as_tensor(x2)
     p_val = float(p)
+    if p_val <= 0.0 and p_val != float("inf"):
+        raise ValueError(f"pairwise_distance: p must be > 0 or inf, got {p}")
+    if p_val == 2.0 and a.shape == b.shape and a.ndim > 0 and str(a.dtype) == "f32" and str(b.dtype) == "f32":
+        # one native pass for same-shape float32, gradient 0 at a zero distance as the norm's
+        from .oxideon import _pairwise_distance
+        return _pairwise_distance(a, b, 2.0, float(eps), bool(keepdim))
+    diff = (a - b) + float(eps)
     if p_val == float("inf"):
         return diff.abs().amax(dim=-1, keepdim=keepdim)
-    if p_val <= 0.0:
-        raise ValueError(f"pairwise_distance: p must be > 0 or inf, got {p}")
-    return diff.abs().pow(p_val).sum(dim=-1, keepdim=keepdim).pow(1.0 / p_val)
+    # the norm, whose backward is 0 at a zero distance as the reference's (sqrt of the summed squares, or the p-th root of
+    # the summed powers, sent inf * 0 = NaN into the gradient there)
+    return diff.norm(p_val, dim=-1, keepdim=keepdim)
 
 
 def pdist(input: _Tensor, p: float = 2.0) -> _Tensor:
@@ -3114,6 +3317,9 @@ def rms_norm(
     x = _as_tensor(input)
     eps_val = _finfo_eps(x.dtype) if eps is None else float(eps)
     norm_dims = 1 if isinstance(normalized_shape, int) else len(normalized_shape)
+    if norm_dims == 1 and str(x.dtype) == "f32":
+        from .oxideon import _rms_norm
+        return _rms_norm(x, None if weight is None else _as_tensor(weight), eps_val)
     if norm_dims == 1:
         variance = x.pow(2.0).mean(dim=-1, keepdim=True)
     else:

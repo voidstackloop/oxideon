@@ -1,4 +1,4 @@
-// The fused single-pass backward of tanh / sigmoid / exp / relu / square (CPU F32) must give the same gradients as the composed
+// The fused single-pass backward of tanh / sigmoid / exp / relu / square / silu / gelu (CPU F32) must give the same gradients as the composed
 // formulas, for contiguous and scalar-broadcast upstream gradients, below and above the parallel threshold, and a second
 // derivative taken with create_graph must still work (that path stays composed).
 use oxideon_core::{DType, Tensor, grad};
@@ -19,12 +19,14 @@ type Act = fn(&Tensor) -> Tensor;
 
 #[test]
 fn fused_backward_matches_the_f64_composed_path() {
-    let ops: [(&str, Act); 5] = [
+    let ops: [(&str, Act); 7] = [
         ("tanh", |t| t.tanh().unwrap()),
         ("sigmoid", |t| t.sigmoid().unwrap()),
         ("exp", |t| t.exp().unwrap()),
         ("relu", |t| t.relu().unwrap()),
         ("square", |t| t.square().unwrap()),
+        ("silu", |t| t.silu().unwrap()),
+        ("gelu", |t| t.gelu().unwrap()),
     ];
     for n in [37usize, 20_000, 70_001] {
         for (name, f) in ops {
@@ -53,4 +55,15 @@ fn second_derivatives_still_work() {
     let t = x.detach().tanh().unwrap();
     let want = t.mul_scalar(-2.0).unwrap().mul(&t.square().unwrap().neg().unwrap().add_scalar(1.0).unwrap()).unwrap();
     close(&gg, &want, 1e-5, "tanh second derivative");
+}
+
+#[test]
+fn fused_silu_backward_has_the_bits_of_the_composed_one() {
+    // the composed form runs while the backward pass is recorded (create_graph); the fused kernel must reproduce it exactly
+    let run = |create_graph: bool| {
+        let x = rnd(20_000, 3.0).requires_grad_(true);
+        let y = x.silu().unwrap().mul(&rnd(20_000, 4.0)).unwrap().sum().unwrap();
+        grad(&[y], std::slice::from_ref(&x), None, create_graph).unwrap().remove(0).unwrap().to_vec::<f32>().unwrap()
+    };
+    assert_eq!(run(false), run(true));
 }

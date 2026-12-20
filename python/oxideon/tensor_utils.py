@@ -178,8 +178,12 @@ def combinations(x: _Tensor, r: int = 2, with_replacement: bool = False) -> _Ten
         raise ValueError("r must be non-negative")
     if r == 0:
         return _t(np.empty((0,), dtype=_np(x).dtype))
-    pick = itertools.combinations_with_replacement if with_replacement else itertools.combinations
-    idx = np.array(list(pick(range(x.shape[0]), r)), dtype=np.int64).reshape(-1, r)
+    if r == 2:
+        # the same lexicographic pairs from index arrays (8 million Python tuples for 4096 values took over half a second)
+        idx = np.stack(np.triu_indices(int(x.shape[0]), 0 if with_replacement else 1), axis=1).astype(np.int64)
+    else:
+        pick = itertools.combinations_with_replacement if with_replacement else itertools.combinations
+        idx = np.array(list(pick(range(x.shape[0]), r)), dtype=np.int64).reshape(-1, r)
     if idx.shape[0] == 0 or r == 0:
         return _t(np.empty((0, r) if r else (0,), dtype=_np(x).dtype))
     from .oxideon import stack
@@ -196,6 +200,9 @@ def msort(x: _Tensor) -> _Tensor:
 
 def lerp(start: _Tensor, end: _Tensor, weight: Union[float, _Tensor]) -> _Tensor:
     """`start + weight * (end - start)`, evaluated from the nearer endpoint (so lerp(a, b, 1) is exactly b)."""
+    if not isinstance(weight, _Tensor) and isinstance(end, _Tensor) and str(start.dtype) == str(end.dtype) in ("f32", "f64") \
+            and list(start.shape) == list(end.shape):
+        return start._lerp(end, float(weight))  # native, one fused pass when no gradient is recorded
     diff = end - start
     if isinstance(weight, _Tensor):
         from .oxideon import where
@@ -227,30 +234,49 @@ def lcm(a: _Tensor, b: _Tensor) -> _Tensor:
     return _gcd_lcm(*_bcast2(a, b), True)
 
 
+def _needs_grad(*ts: Any) -> bool:
+    from . import is_grad_enabled
+    return is_grad_enabled() and any(getattr(t, "requires_grad", False) for t in ts)
+
+
 def ldexp(x: _Tensor, other: Union[_Tensor, int]) -> _Tensor:
-    """`x * 2 ** other`, exact for floating-point `x`. Computed in Rust; no graph."""
+    """`x * 2 ** other`, exact for floating-point `x` (differentiable when an input requires grad, as `x * 2 ** other`)."""
     from .oxideon import _ldexp
     xt, et = _bcast2(x, other)
-    e = _np(et)
-    if np.issubdtype(e.dtype, np.floating) and not np.all(np.isfinite(e) & (e == np.round(e))):
-        # a non-integer exponent: the reference library's x * 2**other (the integer kernel truncated it, 2**0.5 -> 1)
-        xv = _np(xt)
-        return _t((xv * np.exp2(e)).astype(xv.dtype if np.issubdtype(xv.dtype, np.floating) else np.float32))
-    return _ldexp(xt, et.double() if et.dtype != "f64" else et)
+    if str(xt.dtype) in ("f16", "bf16"):  # computed in f32, the result keeps the half dtype
+        return ldexp(xt.to_dtype("f32"), et).to_dtype(str(xt.dtype))
+    if _needs_grad(xt, et) and str(xt.dtype) in ("f32", "f64"):
+        return xt * et.to(xt.dtype).exp2()
+    # the kernel reads f32 pairs in place: an integer exponent fits f32 (past 2**24 it saturates either way)
+    if str(xt.dtype) == "f32" and str(et.dtype) != "f64":
+        return _ldexp(xt, et if str(et.dtype) == "f32" else et.to_dtype("f32"))
+    return _ldexp(xt, et if str(et.dtype) == "f64" else et.double())
 
 
 def frexp(x: _Tensor) -> Tuple[_Tensor, _Tensor]:
     """Splits `x` into a mantissa in [0.5, 1) (with the sign of `x`) and an int32 exponent, so that x = mantissa * 2**exponent.
-    Computed in Rust."""
+    Computed in Rust; the mantissa is differentiable (`x * 2 ** -exponent`)."""
     from .oxideon import _frexp
-    return tuple(_frexp(x))
+    m, e = tuple(_frexp(x))
+    if _needs_grad(x) and str(x.dtype) in ("f32", "f64"):
+        k = (-e).to(x.dtype)
+        half = (k * 0.5).floor()  # 2 ** -e itself overflows for a subnormal x
+        m = x * half.exp2() * (k - half).exp2()
+    return m, e
 
 
 def nextafter(x: _Tensor, other: _Tensor) -> _Tensor:
-    """The next representable floating-point value after `x` towards `other`. Computed in Rust; no graph."""
+    """The next representable floating-point value after `x` towards `other`. Computed in Rust; the gradient is 1 for `x`
+    where `x != other` (0 where they are equal) and 0 for `other`, as the reference library."""
     from .oxideon import _nextafter
     xt, ot = _bcast2(x, other)
-    return _nextafter(xt, ot)
+    r = _nextafter(xt, ot)
+    if _needs_grad(xt, ot) and str(xt.dtype) in ("f32", "f64"):
+        keep = xt.isfinite().logical_not().logical_or(xt == ot.detach()).logical_not()  # finite and not yet at `other`
+        link = (xt - xt.detach()).masked_fill(keep.logical_not(), 0.0)
+        zero = (ot - ot.detach()).masked_fill(ot.isfinite().logical_not(), 0.0) * 0.0
+        r = r + link + zero
+    return r
 
 
 def sgn(x: _Tensor) -> _Tensor:
@@ -271,8 +297,8 @@ def negative(x: _Tensor) -> _Tensor:
 
 
 def trunc(x: _Tensor) -> _Tensor:
-    """Rounds towards zero."""
-    return x.trunc()
+    """Rounds towards zero (integers are returned as they are, in their own dtype)."""
+    return x.clone() if str(x.dtype) in ("u8", "i8", "i16", "i32", "i64") else x.trunc()
 
 
 fix = trunc
@@ -290,6 +316,8 @@ def square(x: _Tensor) -> _Tensor:
 
 def addcmul(input: _Tensor, tensor1: _Tensor, tensor2: _Tensor, *, value: float = 1.0) -> _Tensor:
     """`input + value * tensor1 * tensor2`."""
+    if all(isinstance(t, _Tensor) for t in (input, tensor1, tensor2)) and str(input.dtype) == str(tensor1.dtype) == str(tensor2.dtype) in ("f32", "f64"):
+        return input.addcmul(tensor1, tensor2, value=float(value))  # native, one fused pass when no gradient is recorded
     return input + (tensor1 * tensor2) * value
 
 
@@ -336,6 +364,12 @@ def vander(x: _Tensor, N: Optional[int] = None, increasing: bool = False) -> _Te
         raise RuntimeError(f"vander: a {int(x.shape[0])} x {n} result is above the limit of {1 << 31} elements")
     if int(x.shape[0]) == 0:
         return _t(np.empty((0, n), dtype=_np(x).dtype))
+    from . import is_grad_enabled
+    if n > 1 and str(x.dtype) in ("f32", "f64") and not (is_grad_enabled() and x.requires_grad):
+        # one broadcast power over the whole matrix (a tensor per column cost 10x the reference for a square matrix)
+        exps = np.arange(n) if increasing else np.arange(n - 1, -1, -1)
+        e = _t(exps.astype(np.float32 if str(x.dtype) == "f32" else np.float64)).to(x.device)
+        return x.reshape([-1, 1]) ** e.reshape([1, n])
     from .oxideon import stack
     powers = [x ** p for p in (range(n) if increasing else range(n - 1, -1, -1))]
     return stack(powers, 1) if powers else _t(np.empty((x.shape[0], 0), dtype=_np(x).dtype))
@@ -361,12 +395,16 @@ def isfinite(x: _Tensor) -> _Tensor:
 
 def isposinf(x: _Tensor) -> _Tensor:
     """True where `x` is +inf."""
+    if str(x.dtype) in ("f32", "f64"):
+        return x == float("inf")  # the vectorized compare kernel (the class kernel was 3x slower)
     from .oxideon import _float_class
     return _float_class(x, "posinf")
 
 
 def isneginf(x: _Tensor) -> _Tensor:
     """True where `x` is -inf."""
+    if str(x.dtype) in ("f32", "f64"):
+        return x == float("-inf")  # the vectorized compare kernel (the class kernel was 3x slower)
     from .oxideon import _float_class
     return _float_class(x, "neginf")
 
@@ -427,14 +465,24 @@ def logsumexp(x: _Tensor, dim: Union[int, Sequence[int], None] = None, keepdim: 
     """`log(sum(exp(x)))` over `dim` (all dimensions by default), without overflow."""
     nd = len(x.shape)
     dims = _dims(dim, nd)
+    input_shape = list(x.shape)
+    if str(x.dtype) in ("bool", "u8", "i8", "i16", "i32", "i64"):
+        x = x.to_dtype("f32")  # integers give a float32 result
     if any(int(x.shape[d]) == 0 for d in dims):
         # the log of an empty sum is -inf (the max-shift raised "cannot reduce over an empty dimension")
-        shape = [1 if i in dims else int(s) for i, s in enumerate(x.shape)] if keepdim else             [int(s) for i, s in enumerate(x.shape) if i not in dims]
-        dt = _np(x).dtype if _np(x).dtype in (np.float32, np.float64) else np.float32
-        return _t(np.full(tuple(shape), -np.inf, dtype=dt))
+        # `sum + -inf` keeps a (zero) gradient
+        return x.sum(list(dims), keepdim) + float("-inf")
     if str(x.dtype) in ("f32", "f64"):
         # native per dim (a fused row pass for the last dim); the composite below remains for other dtypes
         from .oxideon import _logsumexp
+        if len(dims) > 1:
+            # several dims: one fused pass over them flattened into the last axis, not one pass per dim
+            keep = [d for d in range(nd) if d not in dims]
+            if dims[0] != nd - len(dims):
+                x = x.permute(keep + dims)
+            flat = x.reshape([x.shape[i] for i in range(len(keep))] + [math.prod(x.shape[len(keep):])])
+            out = _logsumexp(flat, -1, False)
+            return out.reshape([1 if d in dims else s for d, s in enumerate(input_shape)]) if keepdim else out
         out = x
         for d in reversed(dims):
             out = _logsumexp(out, d, True)
@@ -443,7 +491,7 @@ def logsumexp(x: _Tensor, dim: Union[int, Sequence[int], None] = None, keepdim: 
     for d in reversed(dims):
         m = (out.real if str(out.dtype).startswith("c") else out).max(d, keepdim=True).values.detach()
         from .oxideon import where
-        m = where(m.isfinite(), m, _t(np.zeros(tuple(m.shape), dtype=_np(m).dtype)))  # an infinite max would give inf - inf
+        m = where(m.isfinite(), m, m.zeros_like())  # an infinite max would give inf - inf
         out = ((out - m).exp().sum(d, keepdim=True)).log() + m
     return out if keepdim else _squeeze_dims(out, _dims(dim, nd))
 
@@ -529,8 +577,11 @@ def renorm(x: _Tensor, p: float, dim: int, maxnorm: float) -> _Tensor:
     norms = x.abs().pow(float(p))
     for i in reversed(other):
         norms = norms.sum(i, keepdim=True)
-    norms = norms.pow(1.0 / p)
     from .oxideon import where
+    # the root of a zero sum has an infinite slope, and the zero gradient of the unused `where` branch times it was NaN:
+    # an all-zero sub-tensor gave a NaN gradient for the whole row (the reference leaves it as is)
+    nonzero = norms > 0
+    norms = where(nonzero, where(nonzero, norms, norms * 0 + 1).pow(1.0 / p), norms * 0)
     scale = where(norms > maxnorm, maxnorm / (norms + 1e-7), norms * 0 + 1)
     return x * scale
 
@@ -591,10 +642,10 @@ def matrix_exp(x: _Tensor) -> _Tensor:
     return linalg.matrix_exp(x)
 
 
-def pinverse(x: _Tensor, rcond: float = 1e-15) -> _Tensor:
-    """The Moore-Penrose pseudo-inverse."""
+def pinverse(x: _Tensor, rcond: Optional[float] = None) -> _Tensor:
+    """The Moore-Penrose pseudo-inverse; singular values at or below `rcond` times the largest are dropped (default: eps * max(m, n))."""
     from . import linalg
-    return linalg.pinv(x)
+    return linalg.pinv(x) if rcond is None else linalg.pinv(x, atol=0.0, rtol=float(rcond))
 
 
 def cholesky_solve(b: _Tensor, L: _Tensor, upper: bool = False) -> _Tensor:

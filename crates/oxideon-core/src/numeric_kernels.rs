@@ -53,47 +53,70 @@ pub fn gcd_lcm(a: &Tensor, b: &Tensor, lcm: bool) -> Result<Tensor> {
 /// Splits each element into a mantissa in [0.5, 1) (with the sign of x) and an `i32` exponent: x = m * 2^e
 /// (`frexp(0) == (0, 0)`; inf and NaN keep their value with exponent 0).
 pub fn frexp(x: &Tensor) -> Result<(Tensor, Tensor)> {
-    let v = x.to_vec::<f64>()?;
-    let mut m = Vec::with_capacity(v.len());
-    let mut e = Vec::with_capacity(v.len());
-    for &val in &v {
-        if val == 0.0 || !val.is_finite() {
-            m.push(val);
-            e.push(0i32);
-            continue;
-        }
-        let mut exp = val.abs().log2().floor() as i32 + 1;
-        let mut mant = val / 2f64.powi(exp);
-        // correct rounding at the edges of the range
-        while mant.abs() >= 1.0 {
-            mant /= 2.0;
-            exp += 1;
-        }
-        while mant.abs() < 0.5 {
-            mant *= 2.0;
-            exp -= 1;
-        }
-        m.push(mant);
-        e.push(exp);
+    if x.dtype() == DType::F32
+        && x.device().is_cpu()
+        && let Some(pair) = frexp_f32(x)?
+    {
+        return Ok(pair);
     }
+    let v = x.to_vec::<f64>()?;
+    // the exact split of `libm::frexp` on the warm workers (a serial `log2` / `powi` with correction loops was 33x the reference)
+    let mut pairs = vec![(0.0f64, 0i32); v.len()];
+    crate::hot::for_chunks_mut(&mut pairs, 8192, |ci, o| {
+        for (d, &val) in o.iter_mut().zip(&v[ci * 8192..]) {
+            *d = if val == 0.0 || !val.is_finite() { (val, 0) } else { libm::frexp(val) };
+        }
+    });
+    let (m, e): (Vec<f64>, Vec<i32>) = pairs.into_iter().unzip();
     let dt = if x.dtype().is_floating_point() { x.dtype() } else { DType::F32 };
     Ok((Tensor::from_slice_on(&m, x.shape(), &x.device())?.to_dtype(dt)?, Tensor::from_slice_on(&e, x.shape(), &x.device())?))
 }
 
-/// `x * 2^e` element-wise, exact while the result is representable (`e` is rounded to an integer).
+/// [`frexp`] of host f32 data in place of the f64 round trip: the exponent and mantissa read straight from the bits.
+fn frexp_f32(x: &Tensor) -> Result<Option<(Tensor, Tensor)>> {
+    const CHUNK: usize = 1 << 14;
+    let n = x.numel();
+    let (mut m, mut e) = (vec![0.0f32; n], vec![0i32; n]);
+    let ran = crate::ops::with_f32_any(x, |src| {
+        crate::hot::for_chunks_mut(&mut m, CHUNK, |ci, o| {
+            for (d, &v) in o.iter_mut().zip(&src[ci * CHUNK..]) {
+                *d = libm::frexpf(v).0;
+                if !v.is_finite() {
+                    *d = v;
+                }
+            }
+        });
+        crate::hot::for_chunks_mut(&mut e, CHUNK, |ci, o| {
+            for (d, &v) in o.iter_mut().zip(&src[ci * CHUNK..]) {
+                *d = if v.is_finite() { libm::frexpf(v).1 } else { 0 };
+            }
+        });
+    })?;
+    if ran.is_none() {
+        return Ok(None);
+    }
+    let cpu = |s| Tensor::from_storage(crate::backend::Storage::new_cpu(s), crate::layout::Layout::contiguous(x.shape().to_vec()));
+    Ok(Some((cpu(crate::backend::cpu::CpuStorage::F32(m)), cpu(crate::backend::cpu::CpuStorage::I32(e)))))
+}
+
+/// `a * 2^b` in f64; an integer `b` is applied exactly.
+fn ldexp_f64(a: f64, b: f64) -> f64 {
+    if b != b.round() || !b.is_finite() {
+        return a * b.exp2(); // a fraction, an infinity or NaN: the reference's `a * 2 ** b`
+    }
+    // apply the power in two halves so 2^b itself cannot overflow while the product is finite
+    let b = b.clamp(-2200.0, 2200.0) as i32;
+    a * 2f64.powi(b / 2) * 2f64.powi(b - b / 2)
+}
+
+/// `x * 2^e` element-wise, exact while the result is representable.
 pub fn ldexp(x: &Tensor, e: &Tensor) -> Result<Tensor> {
     same_shape(x, e, "ldexp")?;
+    if let Some(s) = crate::ops::host_zip_f64(x, e, &ldexp_f64)? {
+        return Ok(Tensor::from_storage(s, crate::layout::Layout::contiguous(x.shape().to_vec())));
+    }
     let (v, k) = (x.to_vec::<f64>()?, e.to_vec::<f64>()?);
-    let out: Vec<f64> = v
-        .iter()
-        .zip(&k)
-        .map(|(&a, &b)| {
-            // apply the power in two halves so 2^b itself cannot overflow while the product is finite
-            let b = b.round().clamp(-2200.0, 2200.0) as i32;
-            let (h1, h2) = (b / 2, b - b / 2);
-            a * 2f64.powi(h1) * 2f64.powi(h2)
-        })
-        .collect();
+    let out: Vec<f64> = v.iter().zip(&k).map(|(&a, &b)| ldexp_f64(a, b)).collect();
     let dt = if x.dtype().is_floating_point() { x.dtype() } else { DType::F32 };
     Tensor::from_slice_on(&out, x.shape(), &x.device())?.to_dtype(dt)
 }
@@ -140,7 +163,12 @@ pub fn nextafter(x: &Tensor, other: &Tensor) -> Result<Tensor> {
             Tensor::from_slice_on(&out, x.shape(), &x.device())
         }
         DType::F32 => {
-            let (a, b) = (x.to_vec::<f32>()?, other.to_dtype(DType::F32)?.to_vec::<f32>()?);
+            // host tensors: the parallel pair map (f32 -> f64 -> f32 is exact, and NaN stays NaN)
+            let o = other.to_dtype(DType::F32)?;
+            if let Some(st) = crate::ops::host_zip_f64(x, &o, &|p, q| f64::from(next_f32(p as f32, q as f32)))? {
+                return Ok(Tensor::from_storage(st, crate::layout::Layout::contiguous(x.shape().to_vec())));
+            }
+            let (a, b) = (x.to_vec::<f32>()?, o.to_vec::<f32>()?);
             let out: Vec<f32> = a.iter().zip(&b).map(|(&p, &q)| next_f32(p, q)).collect();
             Tensor::from_slice_on(&out, x.shape(), &x.device())
         }
@@ -151,6 +179,28 @@ pub fn nextafter(x: &Tensor, other: &Tensor) -> Result<Tensor> {
 /// Element-wise float classification as a `bool` tensor: `"signbit"` (sign bit set, including -0.0 and -inf),
 /// `"posinf"` or `"neginf"`.
 pub fn float_class(x: &Tensor, what: &str) -> Result<Tensor> {
+    // host f32: classified straight from the data in parallel (an f64 copy and a serial map were 8x the reference)
+    if x.dtype() == DType::F32 && x.device().is_cpu() {
+        let f: Option<fn(f32) -> bool> = match what {
+            "signbit" => Some(|a| a.is_sign_negative()),
+            "posinf" => Some(|a| a == f32::INFINITY),
+            "neginf" => Some(|a| a == f32::NEG_INFINITY),
+            _ => None,
+        };
+        if let Some(f) = f {
+            let mut out = vec![false; x.numel()];
+            let ran = crate::ops::with_f32_any(x, |src| {
+                crate::hot::for_chunks_mut(&mut out, 1 << 15, |ci, o| {
+                    for (d, &v) in o.iter_mut().zip(&src[ci << 15..]) {
+                        *d = f(v);
+                    }
+                });
+            })?;
+            if ran.is_some() {
+                return Tensor::from_slice_on(&out, x.shape(), &x.device());
+            }
+        }
+    }
     let v = x.to_vec::<f64>()?;
     let out: Vec<bool> = match what {
         "signbit" => v.iter().map(|a| a.is_sign_negative()).collect(),

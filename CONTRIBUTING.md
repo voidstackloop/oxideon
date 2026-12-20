@@ -5,7 +5,7 @@ Thanks for your interest in contributing to **Oxideon**! Every kind of contribut
 ## Getting Started
 
 ### Prerequisites
-- **Rust** `1.85.0` or newer (`edition = "2024"`)
+- **Rust** `1.88.0` or newer (`edition = "2024"`)
 - **Python** `3.9+` with a virtual environment (`numpy`, `pytest`, `maturin`) if testing Python bindings
 
 ### 1. Run Rust Tests & Lints

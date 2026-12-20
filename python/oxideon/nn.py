@@ -106,6 +106,7 @@ margin_ranking_loss = functional.margin_ranking_loss
 hinge_embedding_loss = functional.hinge_embedding_loss
 soft_margin_loss = functional.soft_margin_loss
 from . import init
+sys.modules["oxideon.nn.init"] = init  # `import oxideon.nn.init as init`
 
 F = functional
 
@@ -1323,8 +1324,8 @@ class BCEWithLogitsLoss(_Loss):
 
 
 class HuberLoss(_Loss):
-    """Huber loss as a module (`delta`, `reduction` 'mean'/'sum'/'none')."""
-    def __init__(self, delta=1.0, reduction="mean"):
+    """Huber loss as a module (`reduction` 'mean'/'sum'/'none', `delta`: the reference's argument order)."""
+    def __init__(self, reduction="mean", delta=1.0):
         super().__init__(reduction=reduction)
         self.delta = delta
 
@@ -1567,6 +1568,23 @@ def _apply_factory_kwargs(module, device=None, dtype=None) -> None:
     """Honour the reference library's `device=` / `dtype=` constructor keywords (they used to be accepted and ignored)."""
     if dtype is not None or device is not None:
         module.to(device=device, dtype=dtype)
+
+
+def _takes_factory_kwargs(cls):
+    """Adds the reference library's keyword-only `device=` / `dtype=` to a constructor that builds its parameters itself."""
+    import functools, inspect
+    init = cls.__init__
+
+    @functools.wraps(init)
+    def __init__(self, *args, device=None, dtype=None, **kwargs):
+        init(self, *args, **kwargs)
+        _apply_factory_kwargs(self, device, dtype)
+
+    sig = inspect.signature(init)
+    extra = [inspect.Parameter(k, inspect.Parameter.KEYWORD_ONLY, default=None) for k in ("device", "dtype")]
+    __init__.__signature__ = sig.replace(parameters=list(sig.parameters.values()) + extra)
+    cls.__init__ = __init__
+    return cls
 
 
 class LazyLinear(Module):
@@ -1880,6 +1898,7 @@ class GLU(Module):
         return F.glu(input, dim=self.dim)
 
 
+@_takes_factory_kwargs
 class PReLU(Module):
     """Applies Parametric ReLU."""
     def __init__(self, num_parameters: int = 1, init: float = 0.25):
@@ -2031,8 +2050,9 @@ class MultiheadAttention(Module):
             k, v = _native_cat([k, zero], 2), _native_cat([v, zero], 2)
             am, kpm, S = pad_col(am), pad_col(kpm), S + 1
 
-        # Differentiable native path (stays in the autograd graph).
-        scores = q.matmul(k.transpose(-2, -1)) * self.scale
+        # Differentiable native path (stays in the autograd graph). The scale goes on q, the smaller operand (L x head_dim,
+        # not the L x S scores: one pass less over the largest tensor of the layer, forward and backward).
+        scores = (q * self.scale).matmul(k.transpose(-2, -1))
         blocked = None
         if is_causal:
             blocked = np.triu(np.ones((L, S), dtype=bool), k=1)
@@ -2062,13 +2082,15 @@ class MultiheadAttention(Module):
         attn_out = weights.matmul(v).transpose(1, 2).reshape([B, L, E])
         out = self.out_proj(attn_out)
 
-        attn_weights = weights.mean(dim=1) if average_attn_weights else weights
+        # the averaged weights only when asked for (a whole pass over the B x heads x L x S weights otherwise thrown away)
+        attn_weights = None if not need_weights else (weights.mean(dim=1) if average_attn_weights else weights)
 
         if not batch_first:
             out = out.transpose(0, 1)
         if is_2d:
             out = out.squeeze(0)
-            attn_weights = attn_weights.squeeze(0)
+            if attn_weights is not None:
+                attn_weights = attn_weights.squeeze(0)
 
         return (out, attn_weights) if need_weights else (out, None)
 
@@ -2189,6 +2211,8 @@ class LSTMCell(Module):
         if self.bias:
             gates = gates + self.bias_ih + self.bias_hh
 
+        if _fused_cell_ok(gates, c):
+            return _native_lstm_cell(gates, c)
         # Differentiable gate path (stays in the autograd graph).
         H = self.hidden_size
         i = gates[..., :H].sigmoid()
@@ -2236,6 +2260,8 @@ class GRUCell(Module):
             x_gates = x_gates + self.bias_ih
             h_gates = h_gates + self.bias_hh
 
+        if _fused_cell_ok(x_gates, h_gates, h):
+            return _native_gru_cell(x_gates, h_gates, h)  # the multi-step GRU's kernel: half the time of the slices below
         # Differentiable gate path (stays in the autograd graph).
         H = self.hidden_size
 
@@ -2374,7 +2400,7 @@ class RNNBase(Module):
             # a packed batch (in length-sorted order): run it padded, freezing each sequence's state past its length
             x, lengths = pad_packed_sequence(PackedSequence(input.data, input.batch_sizes))
             unbatched = False
-            lens = np.asarray(lengths)
+            lens = np.asarray(lengths.to_numpy() if hasattr(lengths, "to_numpy") else lengths)
             masks = [_from_numpy((lens > t).astype(np.float64)[:, None]).to_dtype(x.dtype) for t in range(int(x.shape[0]))]
             if not str(x.device).startswith("cpu"):
                 masks = [mk.to(x.device) for mk in masks]
@@ -2431,6 +2457,14 @@ class RNNBase(Module):
                     from .oxideon import _gru_layer
                     b_hh = getattr(self, f"bias_hh_l{layer}{sfx}") if self.bias else None
                     out_l = _gru_layer(gi_all, getattr(self, f"weight_hh_l{layer}{sfx}"), b_hh, hs[idx], d == 1)
+                    outs.append(out_l)
+                    h_n.append(out_l[0] if d == 1 else out_l[seq_len - 1])
+                    continue
+                if not lstm and self.mode != "GRU" and masks is None and seq_len > 0 and str(gi_all.dtype) == "f32" \
+                        and _fused_cell_ok(gi_all[0], hs[idx], getattr(self, f"weight_hh_l{layer}{sfx}")):
+                    from .oxideon import _rnn_layer
+                    b_hh = getattr(self, f"bias_hh_l{layer}{sfx}") if self.bias else None
+                    out_l = _rnn_layer(gi_all, getattr(self, f"weight_hh_l{layer}{sfx}"), b_hh, hs[idx], d == 1, self.mode == "RNN_RELU")
                     outs.append(out_l)
                     h_n.append(out_l[0] if d == 1 else out_l[seq_len - 1])
                     continue
@@ -2749,7 +2783,7 @@ class FractionalMaxPool2d(Module):
         self.output_size = output_size
         self.output_ratio = output_ratio
         self.return_indices = return_indices
-        self._random_samples = _random_samples
+        self.register_buffer("_random_samples", _random_samples)  # in the state_dict, as in the reference
 
     def forward(self, input: _Tensor):
         return functional.fractional_max_pool2d(
@@ -2777,7 +2811,7 @@ class FractionalMaxPool3d(Module):
         self.output_size = output_size
         self.output_ratio = output_ratio
         self.return_indices = return_indices
-        self._random_samples = _random_samples
+        self.register_buffer("_random_samples", _random_samples)  # in the state_dict, as in the reference
 
     def forward(self, input: _Tensor):
         return functional.fractional_max_pool3d(
@@ -3253,10 +3287,14 @@ class _ConvNd(Module):
         from . import functional as F
         fn = (F.conv1d, F.conv2d, F.conv3d)[self._n - 1]
         pad = self.padding
-        if self.padding_mode != "zeros" and not isinstance(pad, str):
+        if self.padding_mode != "zeros" and pad != "valid":
             spec = []
-            for p_ in reversed(pad):
-                spec += [p_, p_]
+            if pad == "same":  # (the string reached `F.conv`, which pads zeros whatever the mode)
+                for k, d in zip(reversed(self.kernel_size), reversed(self.dilation)):
+                    spec += [d * (k - 1) // 2, d * (k - 1) - d * (k - 1) // 2]
+            else:
+                for p_ in reversed(pad):
+                    spec += [p_, p_]
             input = F.pad(input, spec, mode=self.padding_mode)
             pad = (0,) * self._n
         one = self._n == 1
@@ -3282,6 +3320,7 @@ class Conv3d(_ConvNd):
     """Applies a 3D convolution over an input volume composed of several input planes."""
     _n = 3
 
+@_takes_factory_kwargs
 class ConvTranspose1d(Module):
     """Applies a 1D transposed convolution operator over an input signal."""
     def __init__(
@@ -3297,6 +3336,9 @@ class ConvTranspose1d(Module):
         dilation: int = 1,
     ):
         super().__init__()
+        # the reference accepts 1-tuples here (`kernel_size=(3,)` raised)
+        kernel_size, stride, padding, output_padding, dilation = (
+            v[0] if isinstance(v, (tuple, list)) else v for v in (kernel_size, stride, padding, output_padding, dilation))
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.kernel_size = kernel_size
@@ -3326,6 +3368,7 @@ class ConvTranspose1d(Module):
         )
 
 
+@_takes_factory_kwargs
 class ConvTranspose2d(Module):
     """Applies a 2D transposed convolution operator over an input image."""
     def __init__(
@@ -3371,6 +3414,7 @@ class ConvTranspose2d(Module):
         )
 
 
+@_takes_factory_kwargs
 class ConvTranspose3d(Module):
     """Applies a 3D transposed convolution operator over an input volume."""
     def __init__(
@@ -3890,6 +3934,7 @@ class _AdaptiveLogSoftmaxOutput:
         self.loss = loss
 
 
+@_takes_factory_kwargs
 class AdaptiveLogSoftmaxWithLoss(Module):
     """Adaptive log softmax with loss for efficient training over large vocabularies."""
     def __init__(
@@ -3961,6 +4006,7 @@ class AdaptiveLogSoftmaxWithLoss(Module):
         return _AdaptiveLogSoftmaxOutput(all_outputs, total_loss)
 
 
+@_takes_factory_kwargs
 class Bilinear(Module):
     """Applies a bilinear transformation to the incoming data: y = x_1^T A x_2 + b."""
     def __init__(self, in1_features: int, in2_features: int, out_features: int, bias: bool = True):
@@ -4314,6 +4360,14 @@ def _native_extra_repr(self) -> str:
     return ""
 
 
+def _embedding_lookup(self, input):
+    """Forward of a native Embedding with `max_norm` or `scale_grad_by_freq` (module level, so such a layer pickles)."""
+    from . import functional as F
+    d = self.__dict__
+    return F.embedding(input, self.weight, self.padding_idx, d.get("max_norm"), d.get("norm_type", 2.0),
+                       d.get("scale_grad_by_freq", False))
+
+
 def _embedding_reference_api() -> None:
     """The reference library's Embedding options on the native layer: `max_norm` / `norm_type` (rows renormalised in
     place on lookup), `scale_grad_by_freq`, `sparse` (accepted; gradients stay dense), `_weight` / `_freeze`,
@@ -4337,12 +4391,6 @@ def _embedding_reference_api() -> None:
             obj.weight.requires_grad_(False)
         if dtype is not None or device is not None:
             obj.to(device=device, dtype=dtype)
-
-    def _embedding_lookup(self, input):
-        from . import functional as F
-        d = self.__dict__
-        return F.embedding(input, self.weight, self.padding_idx, d.get("max_norm"), d.get("norm_type", 2.0),
-                           d.get("scale_grad_by_freq", False))
 
     def from_pretrained(klass, embeddings, freeze=True, padding_idx=None, max_norm=None, norm_type=2.0,
                         scale_grad_by_freq=False, sparse=False):

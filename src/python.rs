@@ -168,36 +168,80 @@ thread_local! {
     static IN_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f`; a Rust panic (arithmetic overflow, an out-of-bounds index, ...) becomes a `RuntimeError` instead of
-/// pyo3's `PanicException`, which derives from `BaseException` and slips past `except Exception`.
-/// Reinterprets a shared slice as bytes (read-only view, same lifetime).
-/// A fresh C-contiguous ndarray of `shape` / `dtype` filled with `bytes` (its exact little-endian contents), copied in
-/// place across threads.
-fn ndarray_from_bytes<'py>(np: &Bound<'py, PyModule>, shape: &[usize], dtype: &str, bytes: &[u8]) -> PyResult<Bound<'py, PyAny>> {
-    let arr = np.call_method1("empty", (shape.to_vec(), dtype))?;
-    let nbytes: usize = arr.getattr("nbytes")?.extract()?;
-    if nbytes != bytes.len() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "numpy(): {} bytes for an array of {nbytes}",
-            bytes.len()
-        )));
-    }
-    if nbytes > 0 {
-        let ptr: usize = arr.getattr("__array_interface__")?.get_item("data")?.get_item(0)?.extract()?;
-        // SAFETY: the freshly allocated, C-contiguous ndarray owns `nbytes` writable bytes at `ptr` and nothing else
-        // references it yet
-        let dst = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, nbytes) };
-        crate::backend::cpu::par_copy(dst, bytes);
-    }
-    Ok(arr)
+/// The memory behind a `numpy()` result: a `Vec` NumPy wraps through `__array_interface__` (the array's `base`), given
+/// back to oxideon's pool when NumPy frees the array. A fresh multi-megabyte ndarray faulted in every page on each call
+/// (0.6 ms for 4 MB of f32).
+#[pyclass(frozen)]
+struct ArrayMemory {
+    ptr: usize,
+    shape: Vec<usize>,
+    typestr: &'static str,
+    keep: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    back: fn(Box<dyn std::any::Any + Send>),
 }
 
+#[pymethods]
+impl ArrayMemory {
+    #[getter]
+    fn __array_interface__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("shape", pyo3::types::PyTuple::new(py, &self.shape)?)?;
+        d.set_item("typestr", self.typestr)?;
+        d.set_item("data", (self.ptr, false))?;
+        d.set_item("version", 3)?;
+        Ok(d)
+    }
+}
+
+impl Drop for ArrayMemory {
+    fn drop(&mut self) {
+        if let Some(v) = self.keep.get_mut().unwrap_or_else(|p| p.into_inner()).take() {
+            (self.back)(v);
+        }
+    }
+}
+
+/// A writable C-contiguous ndarray of `shape` over `v` (no copy); `typestr` is NumPy's (`"<f4"`, `"|b1"`, ...).
+fn ndarray_owning<'py, T: Send + 'static>(np: &Bound<'py, PyModule>, shape: &[usize], typestr: &'static str, mut v: Vec<T>) -> PyResult<Bound<'py, PyAny>> {
+    fn back<T: Send + 'static>(v: Box<dyn std::any::Any + Send>) {
+        if let Ok(v) = v.downcast::<Vec<T>>() {
+            oxideon_core::pool::give_typed(*v);
+        }
+    }
+    if v.is_empty() {
+        return np.call_method1("empty", (shape.to_vec(), typestr));
+    }
+    let ptr = v.as_mut_ptr() as usize;
+    let mem = ArrayMemory { ptr, shape: shape.to_vec(), typestr, keep: std::sync::Mutex::new(Some(Box::new(v))), back: back::<T> };
+    np.call_method1("asarray", (Bound::new(np.py(), mem)?,))
+}
+
+/// A copy of `src` as an ndarray: a bytearray NumPy reads in place when small, else a warm pooled buffer filled across threads.
+fn ndarray_copy<'py, T: Copy + Send + Sync + 'static>(np: &Bound<'py, PyModule>, shape: &[usize], typestr: &'static str, src: &[T]) -> PyResult<Bound<'py, PyAny>> {
+    if std::mem::size_of_val(src) < 1 << 18 {
+        // `frombuffer` keeps the bytearray alive via the array base and stays writeable
+        let ba = pyo3::types::PyByteArray::new(np.py(), slice_bytes(src));
+        return np.call_method1("frombuffer", (&ba, typestr))?.call_method1("reshape", (shape.to_vec(),));
+    }
+    let v = match oxideon_core::pool::take::<T>(src.len()) {
+        Some(mut v) => {
+            crate::backend::cpu::par_copy(&mut v, src);
+            v
+        }
+        None => src.to_vec(),
+    };
+    ndarray_owning(np, shape, typestr, v)
+}
+
+/// Reinterprets a shared slice as bytes (read-only view, same lifetime).
 fn slice_bytes<T>(s: &[T]) -> &[u8] {
     // SAFETY: `s` is a valid shared slice, so its full footprint is readable for the
     // borrow's lifetime; `u8` accepts any alignment, so the cast is always sound.
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
 }
 
+/// Runs `f`; a Rust panic (arithmetic overflow, an out-of-bounds index, ...) becomes a `RuntimeError` instead of
+/// pyo3's `PanicException`, which derives from `BaseException` and slips past `except Exception`.
 pub(crate) fn guard<T>(f: impl FnOnce() -> T) -> PyResult<T> {
     let outer = IN_GUARD.with(|g| g.replace(true));
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
@@ -1453,6 +1497,15 @@ fn operand(other: &Bound<'_, PyAny>) -> Option<Operand> {
     other.extract::<f64>().ok().map(Operand::Scalar)
 }
 
+/// `f(x)`, except that an empty floating tensor gives NaN with a zero gradient, as the reference library (the Rust API
+/// errors there).
+fn nan_if_empty(x: &Tensor, f: fn(&Tensor) -> crate::error::Result<Tensor>) -> crate::error::Result<Tensor> {
+    if x.numel() == 0 && x.dtype().is_floating_point() {
+        return x.sum()?.add_scalar(f64::NAN);
+    }
+    f(x)
+}
+
 /// Extracts quantile levels: a scalar, or a 0-D/1-D tensor whose dtype
 /// matches the input (the reference library rejects anything else). Returns the levels and
 /// whether `q` was scalar-like (no q dim in the output).
@@ -2137,73 +2190,55 @@ impl PyTensor {
         if cfg!(target_endian = "little") {
             if let Some(range) = t.layout().contiguous_range() {
                 let guard = t.storage().read();
-                let bytes: Option<(&[u8], &str)> = match &*guard {
-                    crate::backend::StorageInner::Cpu(s)
-                    | crate::backend::StorageInner::Accelerator { storage: s, .. } => match s {
-                        crate::backend::cpu::CpuStorage::U8(v) => v.get(range).map(|sl| (sl, "u1")),
-                        // a Rust bool is one byte holding 0 or 1, the NumPy bool layout
-                        crate::backend::cpu::CpuStorage::Bool(v) => v.get(range).map(|sl| (slice_bytes(sl), "?")),
-                        crate::backend::cpu::CpuStorage::I8(v) => v.get(range).map(|sl| (slice_bytes(sl), "i1")),
-                        crate::backend::cpu::CpuStorage::I16(v) => v.get(range).map(|sl| (slice_bytes(sl), "<i2")),
-                        crate::backend::cpu::CpuStorage::U16(v) => v.get(range).map(|sl| (slice_bytes(sl), "<u2")),
-                        crate::backend::cpu::CpuStorage::U32(v) => v.get(range).map(|sl| (slice_bytes(sl), "<u4")),
-                        crate::backend::cpu::CpuStorage::U64(v) => v.get(range).map(|sl| (slice_bytes(sl), "<u8")),
-                        crate::backend::cpu::CpuStorage::F32(v) => {
-                            v.get(range).map(|sl| (slice_bytes(sl), "<f4"))
-                        }
-                        crate::backend::cpu::CpuStorage::F64(v) => {
-                            v.get(range).map(|sl| (slice_bytes(sl), "<f8"))
-                        }
-                        crate::backend::cpu::CpuStorage::I32(v) => {
-                            v.get(range).map(|sl| (slice_bytes(sl), "<i4"))
-                        }
-                        crate::backend::cpu::CpuStorage::I64(v) => {
-                            v.get(range).map(|sl| (slice_bytes(sl), "<i8"))
-                        }
-                        crate::backend::cpu::CpuStorage::C64(v) => {
-                            v.get(range).map(|sl| (slice_bytes(sl), "<c8"))
-                        }
-                        crate::backend::cpu::CpuStorage::C128(v) => {
-                            v.get(range).map(|sl| (slice_bytes(sl), "<c16"))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some((bytes, dtype)) = bytes {
-                    // large arrays: a fresh ndarray filled in place across threads (the bytearray copy and its page
-                    // faults ran on one thread: 4 MB of f32 took 0.67 ms)
-                    if bytes.len() >= 1 << 18 {
-                        return ndarray_from_bytes(&np, t.shape(), dtype, bytes);
+                if let crate::backend::StorageInner::Cpu(s) | crate::backend::StorageInner::Accelerator { storage: s, .. } = &*guard {
+                    use crate::backend::cpu::CpuStorage as S;
+                    macro_rules! copy {
+                        ($v:expr, $typestr:literal) => {
+                            if let Some(sl) = $v.get(range) {
+                                return ndarray_copy(&np, t.shape(), $typestr, sl);
+                            }
+                        };
                     }
-                    // `frombuffer` keeps the bytearray alive via the array base and stays
-                    // writeable (unlike `bytes`, which needs the extra `.copy()` below).
-                    let ba = pyo3::types::PyByteArray::new(py, bytes);
-                    let flat = np.call_method1("frombuffer", (&ba, dtype))?;
-                    return flat.call_method1("reshape", (t.shape().to_vec(),));
+                    match s {
+                        S::U8(v) => copy!(v, "|u1"),
+                        // a Rust bool is one byte holding 0 or 1, the NumPy bool layout
+                        S::Bool(v) => copy!(v, "|b1"),
+                        S::I8(v) => copy!(v, "|i1"),
+                        S::I16(v) => copy!(v, "<i2"),
+                        S::U16(v) => copy!(v, "<u2"),
+                        S::U32(v) => copy!(v, "<u4"),
+                        S::U64(v) => copy!(v, "<u8"),
+                        S::F32(v) => copy!(v, "<f4"),
+                        S::F64(v) => copy!(v, "<f8"),
+                        S::I32(v) => copy!(v, "<i4"),
+                        S::I64(v) => copy!(v, "<i8"),
+                        S::C64(v) => copy!(v, "<c8"),
+                        S::C128(v) => copy!(v, "<c16"),
+                        _ => {}
+                    }
                 }
             }
         }
         // real dtypes needing a gather or a widening (views, f16 / bf16 / f8 -> f32): convert once with the parallel cast,
-        // then fill a fresh ndarray in place (the per-byte flatten, the bytes object and the final copy were 10x that)
+        // and hand that vector to NumPy as the array's memory (the per-byte flatten, the bytes object and the final copy were 10x that)
         if cfg!(target_endian = "little") && !matches!(t.dtype(), DType::C64 | DType::C128) {
             macro_rules! direct {
                 ($ty:ty, $name:literal) => {{
                     let v = py.detach(|| t.to_vec::<$ty>()).map_err(to_py_err)?;
-                    return ndarray_from_bytes(&np, t.shape(), $name, slice_bytes(&v));
+                    return ndarray_owning(&np, t.shape(), $name, v);
                 }};
             }
             match t.dtype() {
                 DType::F64 => direct!(f64, "<f8"),
                 DType::I64 => direct!(i64, "<i8"),
                 DType::I32 => direct!(i32, "<i4"),
-                DType::U8 => direct!(u8, "u1"),
-                DType::I8 => direct!(i8, "i1"),
+                DType::U8 => direct!(u8, "|u1"),
+                DType::I8 => direct!(i8, "|i1"),
                 DType::I16 => direct!(i16, "<i2"),
                 DType::U16 => direct!(u16, "<u2"),
                 DType::U32 => direct!(u32, "<u4"),
                 DType::U64 => direct!(u64, "<u8"),
-                DType::Bool => direct!(u8, "?"),
+                DType::Bool => direct!(u8, "|b1"),
                 DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3 | DType::F8E5M2 => direct!(f32, "<f4"),
                 _ => {}
             }
@@ -2329,6 +2364,21 @@ impl PyTensor {
             inner: oxideon_core::einops::rearrange(&self.inner, pattern, &refs)
                 .map_err(to_py_err)?,
         })
+    }
+
+    /// `copy.deepcopy`: a leaf with its own copy of the data and the same dtype, device and `requires_grad`. The memo is
+    /// keyed by the underlying tensor too: a native layer hands out a new Python object on every `.weight`, and without
+    /// this a model copied with its optimizer (or with tied weights) got two separate tensors.
+    pub fn __deepcopy__(&self, py: Python<'_>, memo: &Bound<'_, pyo3::types::PyDict>) -> PyResult<Py<PyAny>> {
+        let key = ("oxideon.tensor", self.inner.identity());
+        if let Some(done) = memo.get_item(key)? {
+            return Ok(done.unbind());
+        }
+        let storage = py.detach(|| self.inner.storage().to_contiguous(self.inner.layout())).map_err(to_py_err)?;
+        let copy = Tensor::from_storage(storage, Layout::contiguous(self.inner.shape().to_vec()));
+        let copy = Py::new(py, Self { inner: copy.requires_grad_(self.inner.requires_grad()) })?.into_any();
+        memo.set_item(key, &copy)?;
+        Ok(copy)
     }
 
     /// Serialization reduction protocol for Python `pickle` support.
@@ -2734,6 +2784,12 @@ impl PyTensor {
         pyo3::types::PyTuple::new(py, py_tensors)
     }
 
+    /// Zero-copy diagonal view over `dim1` / `dim2` (in-place writes reach the base, as in the reference library).
+    #[pyo3(signature = (offset=0, dim1=0, dim2=1))]
+    pub fn _diagonal_view(&self, offset: isize, dim1: isize, dim2: isize) -> PyResult<Self> {
+        Ok(Self { inner: self.inner.diagonal(offset, dim1, dim2).map_err(to_py_err)? })
+    }
+
     #[pyo3(signature = (size, stride, storage_offset=0))]
     pub fn as_strided(&self, size: Vec<usize>, stride: Vec<isize>, storage_offset: usize) -> PyResult<Self> {
         Ok(Self {
@@ -3011,11 +3067,23 @@ impl PyTensor {
         })
     }
 
+    /// `roll` along one dim, under its own name: Python's `roll` replaces the method above with the multi-dim form.
+    #[pyo3(name = "_roll")]
+    pub fn roll_axis(&self, py: Python<'_>, shift: isize, dim: isize) -> PyResult<Self> {
+        self.roll(py, shift, dim)
+    }
+
     pub fn roll(&self, py: Python<'_>, shift: isize, dim: isize) -> PyResult<Self> {
         let inner = py
             .detach(|| self.inner.roll(shift, dim))
             .map_err(to_py_err)?;
         Ok(Self { inner })
+    }
+
+    /// `out[j] = self[j % size]` along every axis, one count per axis (`Tensor.repeat` goes through this).
+    pub fn _repeat(&self, py: Python<'_>, reps: Vec<usize>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.repeat(&reps)).map_err(to_py_err)?;
+        Ok(PyTensor { inner })
     }
 
     pub fn repeat_interleave(&self, py: Python<'_>, repeats: usize, dim: isize) -> PyResult<Self> {
@@ -3262,6 +3330,18 @@ impl PyTensor {
         })
     }
 
+    /// Maximum over several `axes` at once (one reduction; ties share the gradient).
+    #[pyo3(signature = (axes, keepdim=false))]
+    pub fn amax_axes(&self, py: Python<'_>, axes: Vec<isize>, keepdim: bool) -> PyResult<Self> {
+        Self::run(py, || self.inner.amax(&axes, keepdim))
+    }
+
+    /// Minimum over several `axes` at once (one reduction; ties share the gradient).
+    #[pyo3(signature = (axes, keepdim=false))]
+    pub fn amin_axes(&self, py: Python<'_>, axes: Vec<isize>, keepdim: bool) -> PyResult<Self> {
+        Self::run(py, || self.inner.amin(&axes, keepdim))
+    }
+
     /// Mean of non-NaN elements along several `axes` at once.
     #[pyo3(signature = (axes, keepdim=false))]
     pub fn nanmean_axes(
@@ -3307,7 +3387,7 @@ impl PyTensor {
     ) -> PyResult<Py<PyAny>> {
         match dim {
             None => {
-                let t = py.detach(|| self.inner.median()).map_err(to_py_err)?;
+                let t = py.detach(|| nan_if_empty(&self.inner, Tensor::median)).map_err(to_py_err)?;
                 let ndim = self.inner.shape().len();
                 let t = if keepdim && ndim > 0 {
                     py.detach(|| t.reshape(&vec![1; ndim])).map_err(to_py_err)?
@@ -3365,7 +3445,7 @@ impl PyTensor {
     ) -> PyResult<Py<PyAny>> {
         match dim {
             None => {
-                let t = py.detach(|| self.inner.nanmedian()).map_err(to_py_err)?;
+                let t = py.detach(|| nan_if_empty(&self.inner, Tensor::nanmedian)).map_err(to_py_err)?;
                 let ndim = self.inner.shape().len();
                 let t = if keepdim && ndim > 0 {
                     py.detach(|| t.reshape(&vec![1; ndim])).map_err(to_py_err)?
@@ -3627,6 +3707,11 @@ impl PyTensor {
         Self::run(py, || {
             self.inner.index_add(axis, &indices.inner, &source.inner)
         })
+    }
+
+    /// Out-of-place `index_copy`: slice `k` of `source` replaces slice `indices[k]` of `self` along `axis`.
+    pub fn _index_copy(&self, py: Python<'_>, axis: isize, indices: &Self, source: &Self) -> PyResult<Self> {
+        Self::run(py, || self.inner.index_copy(axis, &indices.inner, &source.inner))
     }
 
     /// Gathers values along `axis` at same-rank int64 `index`.
@@ -4152,7 +4237,7 @@ impl PyTensor {
     pub fn __rsub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         match operand(other) {
             Some(Operand::Tensor(t)) => Self::wrap(py, || t.sub(&self.inner)),
-            Some(Operand::Scalar(s)) => Self::wrap(py, || self.inner.neg()?.add_scalar(s)),
+            Some(Operand::Scalar(s)) => Self::wrap(py, || self.inner.rsub_scalar(s)),
             None => Ok(py.NotImplemented()),
         }
     }
@@ -4172,7 +4257,9 @@ impl PyTensor {
     pub fn __rtruediv__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         match operand(other) {
             Some(Operand::Tensor(t)) => Self::wrap(py, || t.div(&self.inner)),
-            Some(Operand::Scalar(s)) => Self::wrap(py, || self.inner.recip()?.mul_scalar(s)),
+            // `1 / x` is the reciprocal alone (the multiply by 1 was a second full pass)
+            Some(Operand::Scalar(s)) if s == 1.0 => Self::wrap(py, || self.inner.recip()),
+            Some(Operand::Scalar(s)) => Self::wrap(py, || self.inner.rdiv_scalar(s)),
             None => Ok(py.NotImplemented()),
         }
     }
@@ -4311,7 +4398,11 @@ impl PyTensor {
             Err(_) => vec![key.clone()],
         };
         let consumes = |x: &Bound<'_, PyAny>| !x.is_none() && !x.is_instance_of::<PyEllipsis>();
-        let mut out = self.inner.clone();
+        // one view for the whole index: a view per item made the gradient of `x[:, i]` a full-size copy of `x` each time
+        use crate::indexing::SliceElem;
+        let shape = self.inner.shape();
+        let too_many = || PyIndexError::new_err(format!("too many indices for tensor of dimension {}", shape.len()));
+        let mut elems: Vec<SliceElem> = Vec::with_capacity(items.len());
         let mut dim = 0usize;
         let mut seen_ellipsis = false;
         for (pos, item) in items.iter().enumerate() {
@@ -4322,46 +4413,26 @@ impl PyTensor {
                     ));
                 }
                 let after = items[pos + 1..].iter().filter(|x| consumes(x)).count();
-                dim = out
-                    .ndim()
-                    .checked_sub(after)
-                    .ok_or_else(|| PyIndexError::new_err("too many indices for tensor"))?;
+                let next = shape.len().checked_sub(after).filter(|&next| next >= dim).ok_or_else(too_many)?;
+                elems.resize(elems.len() + next - dim, SliceElem::FULL);
+                dim = next;
             } else if item.is_none() {
-                out = out.unsqueeze(dim as isize).map_err(to_py_err)?;
-                dim += 1;
+                elems.push(SliceElem::NewAxis);
             } else {
-                if dim >= out.ndim() {
-                    return Err(PyIndexError::new_err(format!(
-                        "too many indices for tensor of dimension {}",
-                        self.inner.ndim()
-                    )));
-                }
-                let size = out.shape()[dim] as isize;
+                let size = *shape.get(dim).ok_or_else(too_many)? as isize;
                 if let Ok(slice) = item.cast::<PySlice>() {
                     let ix = slice.indices(size)?;
-                    if ix.step > 0 {
-                        let stop = ix.stop.max(ix.start);
-                        out = out
-                            .slice(dim as isize, Some(ix.start), Some(stop), ix.step)
-                            .map_err(to_py_err)?;
+                    elems.push(if ix.step > 0 {
+                        SliceElem::step(Some(ix.start), Some(ix.stop.max(ix.start)), ix.step)
                     } else if ix.start < 0 {
                         // Normalized start -1 with negative step selects nothing; spell it empty
                         // (the core would read Some(-1) as the last index).
-                        out = out
-                            .slice(dim as isize, Some(0), Some(0), 1)
-                            .map_err(to_py_err)?;
-                    } else if ix.stop == -1 {
+                        SliceElem::step(Some(0), Some(0), 1)
+                    } else {
                         // Stop -1 is the past-the-start sentinel (explicit -1 normalizes to
                         // size - 1 instead); None carries the same meaning to the core.
-                        out = out
-                            .slice(dim as isize, Some(ix.start), None, ix.step)
-                            .map_err(to_py_err)?;
-                    } else {
-                        out = out
-                            .slice(dim as isize, Some(ix.start), Some(ix.stop), ix.step)
-                            .map_err(to_py_err)?;
-                    }
-                    dim += 1;
+                        SliceElem::step(Some(ix.start), (ix.stop != -1).then_some(ix.stop), ix.step)
+                    });
                 } else if let Ok(i) = item.extract::<isize>() {
                     let i = if i < 0 { i + size } else { i };
                     if i < 0 || i >= size {
@@ -4369,16 +4440,16 @@ impl PyTensor {
                             "index {i} is out of bounds for dimension {dim} with size {size}"
                         )));
                     }
-                    out = out.select(dim as isize, i).map_err(to_py_err)?;
+                    elems.push(SliceElem::Index(i));
                 } else {
                     return Err(PyTypeError::new_err(
                         "tensor indices must be integers, slices, None or an ellipsis",
                     ));
                 }
+                dim += 1;
             }
         }
-        let _ = py;
-        Ok(Self { inner: out })
+        Self::run(py, || self.inner.i(elems))
     }
 
     pub fn __float__(&self) -> PyResult<f64> {
@@ -4805,6 +4876,16 @@ impl PyTensor {
         Ok((Self { inner: mn }, Self { inner: mx }))
     }
 
+    /// `logaddexp` in one pass for same-shape host f32 operands without a graph, else `None`.
+    pub fn _logaddexp(&self, py: Python<'_>, other: &Self) -> PyResult<Option<Self>> {
+        py.detach(|| self.inner.logaddexp_fused(&other.inner)).map(|o| o.map(|inner| Self { inner })).map_err(to_py_err)
+    }
+
+    /// `self + weight * (end - self)` from the nearer endpoint (fused for same-shape f32 without a graph).
+    pub fn _lerp(&self, py: Python<'_>, end: &Self, weight: f64) -> PyResult<Self> {
+        Self::run(py, || self.inner.lerp(&end.inner, weight))
+    }
+
     #[pyo3(signature = (tensor1, tensor2, *, value=1.0))]
     pub fn addcmul(
         &self,
@@ -5161,6 +5242,16 @@ impl PyLinear {
         })
     }
 
+    /// Rebuilds a layer from saved tensors (`pickle` / `deepcopy`) without drawing initial weights.
+    #[staticmethod]
+    pub fn _from_state(weight: PyTensor, bias: Option<PyTensor>) -> PyResult<Self> {
+        // detached for the size check: `from_tensors` switches gradients on, and the saved flags must survive
+        let mut inner = Linear::from_tensors(weight.inner.detach(), None).map_err(to_py_err)?;
+        inner.weight = weight.inner;
+        inner.bias = bias.map(|b| b.inner);
+        Ok(Self { inner })
+    }
+
     pub fn forward(&self, py: Python<'_>, x: &PyTensor) -> PyResult<PyTensor> {
         let out = py
             .detach(|| self.inner.forward(&x.inner))
@@ -5227,6 +5318,13 @@ pub struct PyEmbedding {
 
 #[pymethods]
 impl PyEmbedding {
+    /// Rebuilds a layer from its saved weight (`pickle` / `deepcopy`) without drawing initial weights.
+    #[staticmethod]
+    #[pyo3(signature = (weight, padding_idx=None))]
+    pub fn _from_state(weight: PyTensor, padding_idx: Option<usize>) -> PyResult<Self> {
+        Ok(Self { inner: Embedding::from_weight(weight.inner).map_err(to_py_err)?, padding_idx })
+    }
+
     #[new]
     /// The reference library's other options (`max_norm`, `norm_type`, `scale_grad_by_freq`, `sparse`, `_weight`,
     /// `_freeze`, `device`, `dtype`) are accepted here and applied by the Python `__init__` (`nn.py`).
@@ -7262,6 +7360,53 @@ impl PyBpeTokenizer {
 #[pyo3(signature = (key, seed=0))]
 pub fn fast_murmurhash3_32(key: &str, seed: u32) -> u32 {
     crate::vectorize::murmurhash3_32(key.as_bytes(), seed)
+}
+
+/// A draw from NumPy's MT19937 state (`np.random.get_state()`): the tensor, then the state to set back.
+#[pyfunction]
+#[pyo3(signature = (key, pos, kind, shape, low=0, high=0, q=0.0, p=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn np_random_draw<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    pos: usize,
+    kind: &str,
+    shape: Vec<usize>,
+    low: i64,
+    high: i64,
+    q: f64,
+    p: Option<&PyTensor>,
+) -> PyResult<(PyTensor, Bound<'py, pyo3::types::PyBytes>, usize)> {
+    use crate::np_random::{Draw, Mt19937};
+    let what = match (kind, p, shape.as_slice()) {
+        ("uniform", _, _) => Draw::Uniform { shape: &shape, q },
+        ("randint", _, _) => Draw::Randint { shape: &shape, low, high },
+        ("permutation", _, &[n]) => Draw::Permutation(n),
+        ("bernoulli", Some(p), _) => Draw::Bernoulli(&p.inner),
+        _ => return Err(pyo3::exceptions::PyValueError::new_err(format!("np_random_draw: bad arguments for {kind:?}"))),
+    };
+    let mut rng = Mt19937::new(key, pos).map_err(to_py_err)?;
+    // every failure here is a bad argument (`bernoulli` raises `ValueError`, as NumPy)
+    let inner = rng.draw(what).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    let (key, pos) = rng.state();
+    Ok((PyTensor { inner }, pyo3::types::PyBytes::new(py, &key), pos))
+}
+
+/// `np.random.standard_normal` on the same state: the `float32` tensor, then `(key, pos, has_gauss, cached_gaussian)`.
+#[pyfunction]
+pub fn np_random_normal<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    pos: usize,
+    has_gauss: i64,
+    cached: f64,
+    shape: Vec<usize>,
+) -> PyResult<(PyTensor, Bound<'py, pyo3::types::PyBytes>, usize, i64, f64)> {
+    let mut rng = crate::np_random::Mt19937::new(key, pos).map_err(to_py_err)?;
+    let mut cache = (has_gauss != 0).then_some(cached);
+    let inner = py.detach(|| rng.standard_normal(&shape, &mut cache)).map_err(to_py_err)?;
+    let (key, pos) = rng.state();
+    Ok((PyTensor { inner }, pyo3::types::PyBytes::new(py, &key), pos, i64::from(cache.is_some()), cache.unwrap_or(0.0)))
 }
 
 #[pyclass(name = "FastBM25Index", module = "oxideon", from_py_object)]
@@ -11938,6 +12083,19 @@ pub fn py_set_precision_mode(mode: &str) -> PyResult<()> {
 #[pyo3(name = "get_precision_mode")]
 pub fn py_get_precision_mode() -> &'static str {
     oxideon_core::precision_mode().name()
+}
+
+/// Caps the memory, in MiB, that freed CPU buffers may keep for reuse (default 1024, or `OXIDEON_POOL_MB`). 0 turns
+/// recycling off and frees what is held.
+#[pyfunction]
+pub fn set_cpu_pool_limit_mb(megabytes: usize) {
+    oxideon_core::pool::set_limit_bytes(megabytes.saturating_mul(1 << 20));
+}
+
+/// The current cap of the CPU buffer pool in MiB.
+#[pyfunction]
+pub fn get_cpu_pool_limit_mb() -> usize {
+    oxideon_core::pool::limit_bytes() >> 20
 }
 
 #[pyfunction]
@@ -20467,6 +20625,15 @@ pub fn py_nll_loss(
     Ok(PyTensor { inner: out })
 }
 
+/// `nll_loss` of `[N, C, *]` host f32 log-probabilities against `[N, *]` int64 classes (`mean` or sum, `ignore_index` positions
+/// left out) in one pass; `None` when the operands do not qualify.
+#[pyfunction]
+#[pyo3(name = "_nll_loss_nd")]
+pub fn py_nll_loss_nd(py: Python<'_>, log_probs: &PyTensor, target: &PyTensor, ignore_index: i64, mean: bool) -> PyResult<Option<PyTensor>> {
+    let r = py.detach(|| loss::nll_loss_nd(&log_probs.inner, &target.inner, ignore_index, mean));
+    Ok(r.map_err(to_py_err)?.map(|inner| PyTensor { inner }))
+}
+
 /// Softmax cross-entropy between `logits` of shape `[batch, classes]` and `targets` (class indices).
 #[pyfunction]
 #[pyo3(name = "cross_entropy", signature = (logits, targets, label_smoothing=0.0))]
@@ -20539,6 +20706,7 @@ py_tensor_losses! {
     "l1_loss", py_l1_loss = loss::l1_loss, (pred, target);
     "huber_loss", py_huber_loss = loss::huber_loss, (pred, target), delta = 1.0;
     "binary_cross_entropy_with_logits", py_bce_with_logits = loss::binary_cross_entropy_with_logits, (logits, targets);
+    "_bce_with_logits_elem", py_bce_with_logits_elem = loss::bce_with_logits_elem, (logits, targets);
     "kl_div_loss", py_kl_div_loss = loss::kl_div_loss, (log_probs, target_probs);
     "cosine_embedding_loss", py_cosine_embedding_loss = loss::cosine_embedding_loss, (a, b, labels), margin = 0.0;
     "triplet_margin_loss", py_triplet_margin_loss = loss::triplet_margin_loss, (anchor, positive, negative), margin = 1.0;
@@ -28219,6 +28387,8 @@ pub fn register_python_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_set_precision_mode, m)?)?;
     m.add_function(wrap_pyfunction!(py_get_precision_mode, m)?)?;
     m.add_function(wrap_pyfunction!(py_manual_seed, m)?)?;
+    m.add_function(wrap_pyfunction!(set_cpu_pool_limit_mb, m)?)?;
+    m.add_function(wrap_pyfunction!(get_cpu_pool_limit_mb, m)?)?;
     m.add_function(wrap_pyfunction!(py_initial_seed, m)?)?;
     m.add_function(wrap_pyfunction!(py_seed, m)?)?;
     m.add_function(wrap_pyfunction!(py_get_rng_state, m)?)?;
@@ -28235,18 +28405,27 @@ pub fn register_python_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_avg_pool_nd, m)?)?;
     m.add_function(wrap_pyfunction!(py_flip_copy, m)?)?;
     m.add_function(wrap_pyfunction!(py_gather_trailing, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pad_trailing, m)?)?;
+    m.add_function(wrap_pyfunction!(py_bag_argmax, m)?)?;
+    m.add_function(wrap_pyfunction!(py_index_leading, m)?)?;
     m.add_function(wrap_pyfunction!(py_nonzero_native, m)?)?;
+    m.add_function(wrap_pyfunction!(py_nonzero_split, m)?)?;
     m.add_function(wrap_pyfunction!(py_logsumexp_native, m)?)?;
     m.add_function(wrap_pyfunction!(py_isclose_native, m)?)?;
     m.add_function(wrap_pyfunction!(py_rfft_onesided, m)?)?;
+    m.add_function(wrap_pyfunction!(py_dropout, m)?)?;
     m.add_function(wrap_pyfunction!(py_lstm_cell, m)?)?;
     m.add_function(wrap_pyfunction!(py_lstm_layer, m)?)?;
     m.add_function(wrap_pyfunction!(py_gru_cell, m)?)?;
     m.add_function(wrap_pyfunction!(py_gru_layer, m)?)?;
+    m.add_function(wrap_pyfunction!(py_rnn_layer, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch_norm_train, m)?)?;
+    m.add_function(wrap_pyfunction!(py_channel_affine, m)?)?;
     m.add_function(wrap_pyfunction!(py_one_hot, m)?)?;
     m.add_function(wrap_pyfunction!(py_adaptive_avg_pool_nd, m)?)?;
     m.add_function(wrap_pyfunction!(py_layer_norm, m)?)?;
+    m.add_function(wrap_pyfunction!(py_rms_norm, m)?)?;
+    m.add_function(wrap_pyfunction!(py_group_norm, m)?)?;
     m.add_function(wrap_pyfunction!(py_profiler_start, m)?)?;
     m.add_function(wrap_pyfunction!(py_profiler_stop, m)?)?;
     m.add_function(wrap_pyfunction!(py_profiler_active, m)?)?;
@@ -28292,6 +28471,10 @@ pub fn register_python_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_poisson, m)?)?;
     m.add_function(wrap_pyfunction!(py_von_mises, m)?)?;
     m.add_function(wrap_pyfunction!(py_qr_householder, m)?)?;
+    m.add_function(wrap_pyfunction!(py_qr_r, m)?)?;
+    m.add_function(wrap_pyfunction!(py_normalize, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pairwise_distance, m)?)?;
+    m.add_function(wrap_pyfunction!(py_lstsq_qr, m)?)?;
     m.add_function(wrap_pyfunction!(py_flash_attention_2, m)?)?;
     m.add_function(wrap_pyfunction!(py_flash_attention_2_backward, m)?)?;
     m.add_function(wrap_pyfunction!(py_flash_attention_3, m)?)?;
@@ -28333,8 +28516,13 @@ pub fn register_python_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_l1_loss, m)?)?;
     m.add_function(wrap_pyfunction!(py_huber_loss, m)?)?;
     m.add_function(wrap_pyfunction!(py_nll_loss, m)?)?;
+    m.add_function(wrap_pyfunction!(py_nll_loss_nd, m)?)?;
+    m.add_function(wrap_pyfunction!(py_fused_activation, m)?)?;
+    m.add_function(wrap_pyfunction!(py_gelu_tanh_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(py_diag_embed, m)?)?;
     m.add_function(wrap_pyfunction!(py_cross_entropy, m)?)?;
     m.add_function(wrap_pyfunction!(py_bce_with_logits, m)?)?;
+    m.add_function(wrap_pyfunction!(py_bce_with_logits_elem, m)?)?;
     m.add_function(wrap_pyfunction!(py_kl_div_loss, m)?)?;
     m.add_function(wrap_pyfunction!(py_focal_loss, m)?)?;
     m.add_function(wrap_pyfunction!(py_cosine_embedding_loss, m)?)?;
@@ -28372,6 +28560,8 @@ pub fn register_python_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_paged_attention_quantized, m)?)?;
     m.add_function(wrap_pyfunction!(py_save_gguf, m)?)?;
     m.add_function(wrap_pyfunction!(fast_murmurhash3_32, m)?)?;
+    m.add_function(wrap_pyfunction!(np_random_draw, m)?)?;
+    m.add_function(wrap_pyfunction!(np_random_normal, m)?)?;
     Ok(())
 }
 
@@ -28543,7 +28733,18 @@ pub fn py_fused_attention(py: Python<'_>, q: &PyTensor, k: &PyTensor, v: &PyTens
     let d = *q.inner.shape().last().unwrap_or(&1);
     let scale = scale.unwrap_or(1.0 / (d.max(1) as f64).sqrt());
     let out = py
-        .detach(|| crate::nn::functional_ext::attention_fused_cuda(&q.inner, &k.inner, &v.inner, mask.map(|m| &m.inner), causal, scale))
+        .detach(|| {
+            let fused = crate::nn::functional_ext::attention_fused_cuda(&q.inner, &k.inner, &v.inner, mask.map(|m| &m.inner), causal, scale)?;
+            if fused.is_none() && causal && mask.is_none() {
+                // host f32 without gradients: the one-pass causal weights
+                return crate::nn::functional_ext::attention_causal_cpu(&q.inner, &k.inner, &v.inner, scale);
+            }
+            if fused.is_none() && mask.is_none() {
+                // host f32 without gradients: by blocks of rows, the scores never stored whole
+                return crate::nn::functional_ext::attention_host_f32(&q.inner, &k.inner, &v.inner, scale);
+            }
+            Ok(fused)
+        })
         .map_err(to_py_err)?;
     Ok(out.map(|inner| PyTensor { inner }))
 }
@@ -28753,6 +28954,15 @@ pub fn py_rfft_onesided(py: Python<'_>, x: &PyTensor) -> PyResult<PyTensor> {
     Ok(PyTensor { inner: r.map_err(to_py_err)? })
 }
 
+/// Inverted dropout of a contiguous float32 / float64 host tensor in one parallel pass (`Tensor::dropout_host`); `None`
+/// for other dtypes, devices and layouts.
+#[pyfunction]
+#[pyo3(name = "_dropout")]
+pub fn py_dropout(py: Python<'_>, x: &PyTensor, p: f64) -> PyResult<Option<PyTensor>> {
+    let r = py.detach(|| x.inner.dropout_host(p)).map_err(to_py_err)?;
+    Ok(r.map(|inner| PyTensor { inner }))
+}
+
 /// One fused LSTM step: gate pre-activations `[B, 4H]` (i, f, g, o) and the previous cell state `[B, H]` give `(h, c)`.
 #[pyfunction]
 #[pyo3(name = "_lstm_cell")]
@@ -28779,6 +28989,14 @@ pub fn py_gru_layer(py: Python<'_>, gi: &PyTensor, w_hh: &PyTensor, b_hh: Option
     Ok(PyTensor { inner: r.map_err(to_py_err)? })
 }
 
+/// A whole Elman (tanh / ReLU) layer over a sequence (float32 CPU): `gi` `[T, B, H]`, `w_hh` `[H, H]`, `h0` `[B, H]`.
+#[pyfunction]
+#[pyo3(name = "_rnn_layer")]
+pub fn py_rnn_layer(py: Python<'_>, gi: &PyTensor, w_hh: &PyTensor, b_hh: Option<&PyTensor>, h0: &PyTensor, reverse: bool, relu: bool) -> PyResult<PyTensor> {
+    let r = py.detach(|| Tensor::rnn_layer(&gi.inner, &w_hh.inner, b_hh.map(|b| &b.inner), &h0.inner, reverse, relu));
+    Ok(PyTensor { inner: r.map_err(to_py_err)? })
+}
+
 /// Training-mode batch norm of float32 host data: `(y, batch mean, biased batch variance)`, one fused forward and backward.
 #[pyfunction]
 #[pyo3(name = "_batch_norm_train", signature = (x, weight=None, bias=None, eps=1e-5))]
@@ -28786,6 +29004,15 @@ pub fn py_batch_norm_train(py: Python<'_>, x: &PyTensor, weight: Option<&PyTenso
     let r = py.detach(|| Tensor::batch_norm_train(&x.inner, weight.map(|w| &w.inner), bias.map(|b| &b.inner), eps));
     let (y, m, v) = r.map_err(to_py_err)?;
     Ok((PyTensor { inner: y }, PyTensor { inner: m }, PyTensor { inner: v }))
+}
+
+/// `x * scale[c] + shift[c]` over dim 1 of a contiguous host float32 tensor in one pass (batch-norm inference, no gradient);
+/// `None` for anything else.
+#[pyfunction]
+#[pyo3(name = "_channel_affine")]
+pub fn py_channel_affine(py: Python<'_>, x: &PyTensor, scale: &PyTensor, shift: &PyTensor) -> PyResult<Option<PyTensor>> {
+    let r = py.detach(|| x.inner.channel_affine_f32(&scale.inner, &shift.inner));
+    Ok(r.map_err(to_py_err)?.map(|inner| PyTensor { inner }))
 }
 
 /// One fused GRU step from the input projection, the hidden projection (both `[B, 3H]`) and the previous hidden state.
@@ -28820,6 +29047,14 @@ pub fn py_nonzero_native(py: Python<'_>, x: &PyTensor) -> PyResult<PyTensor> {
     Ok(PyTensor { inner: r.map_err(to_py_err)? })
 }
 
+/// One contiguous int64 vector per dimension with the coordinates of the nonzero entries (`where(cond)`).
+#[pyfunction]
+#[pyo3(name = "_nonzero_split")]
+pub fn py_nonzero_split(py: Python<'_>, x: &PyTensor) -> PyResult<Vec<PyTensor>> {
+    let r = py.detach(|| x.inner.nonzero_split());
+    Ok(r.map_err(to_py_err)?.into_iter().map(|inner| PyTensor { inner }).collect())
+}
+
 /// Gathers the last `len(maps)` dims through per-dim index maps (`-1` reads `value`); `None` for inputs the native kernel
 /// does not cover (the caller falls back).
 #[pyfunction]
@@ -28827,6 +29062,55 @@ pub fn py_nonzero_native(py: Python<'_>, x: &PyTensor) -> PyResult<PyTensor> {
 pub fn py_gather_trailing(py: Python<'_>, x: &PyTensor, maps: Vec<Vec<i64>>, value: f64) -> PyResult<Option<PyTensor>> {
     let r = py.detach(|| x.inner.gather_trailing(&maps, value));
     Ok(r.map_err(to_py_err)?.map(|inner| PyTensor { inner }))
+}
+
+/// `pad` of the last `len(pads)` dims (`(left, right)` each, outermost first) by `mode` (constant / replicate / reflect /
+/// circular; the caller has validated the amounts) through [`py_gather_trailing`]'s gather, with the index maps built here:
+/// as Python lists, building and converting them was most of a 1-D pad's time (16 x 16000 reflect: 0.31 ms, 4.5x the
+/// reference). `None` where the native kernel does not apply.
+#[pyfunction]
+#[pyo3(name = "_pad_trailing")]
+pub fn py_pad_trailing(py: Python<'_>, x: &PyTensor, pads: Vec<(usize, usize)>, mode: &str, value: f64) -> PyResult<Option<PyTensor>> {
+    let shape = x.inner.shape().to_vec();
+    if pads.len() > shape.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!("pad: {} padded dims for a rank-{} tensor", pads.len(), shape.len())));
+    }
+    let first = shape.len() - pads.len();
+    let maps: Vec<Vec<i64>> = pads
+        .iter()
+        .enumerate()
+        .map(|(i, &(pl, pr))| {
+            let n = shape[first + i] as i64;
+            (-(pl as i64)..n + pr as i64)
+                .map(|j| match mode {
+                    _ if (0..n).contains(&j) => j,
+                    "replicate" => j.clamp(0, n - 1),
+                    "reflect" => if j < 0 { -j } else { 2 * (n - 1) - j },
+                    "circular" => j.rem_euclid(n),
+                    _ => -1,
+                })
+                .collect()
+        })
+        .collect();
+    let r = py.detach(|| x.inner.gather_trailing(&maps, value));
+    Ok(r.map_err(to_py_err)?.map(|inner| PyTensor { inner }))
+}
+
+/// The row of each bag's maximum in every column ([`Tensor::bag_argmax`]): `embedding_bag`'s max mode.
+#[pyfunction]
+#[pyo3(name = "_bag_argmax")]
+pub fn py_bag_argmax(py: Python<'_>, x: &PyTensor, bounds: Vec<usize>) -> PyResult<PyTensor> {
+    let r = py.detach(|| x.inner.bag_argmax(&bounds));
+    Ok(PyTensor { inner: r.map_err(to_py_err)? })
+}
+
+/// `x[i0, i1, ...]` with one integer tensor per leading dimension ([`Tensor::index_leading`]).
+#[pyfunction]
+#[pyo3(name = "_index_leading")]
+pub fn py_index_leading(py: Python<'_>, x: &PyTensor, indices: Vec<PyTensor>) -> PyResult<PyTensor> {
+    let indices: Vec<Tensor> = indices.into_iter().map(|t| t.inner).collect();
+    let r = py.detach(|| x.inner.index_leading(&indices));
+    Ok(PyTensor { inner: r.map_err(to_py_err)? })
 }
 
 /// `x` reversed along `dims`, as a new contiguous tensor (the reversed view copied once; differentiable).
@@ -28908,6 +29192,24 @@ pub fn py_layer_norm(
     Ok(PyTensor { inner: r.map_err(to_py_err)? })
 }
 
+/// Root-mean-square normalization over the last dim (one fused pass with a closed-form backward for contiguous f32 host
+/// tensors, a differentiable composite otherwise).
+#[pyfunction]
+#[pyo3(name = "_rms_norm", signature = (x, weight=None, eps=1e-6))]
+pub fn py_rms_norm(py: Python<'_>, x: &PyTensor, weight: Option<&PyTensor>, eps: f64) -> PyResult<PyTensor> {
+    let r = py.detach(|| crate::nn::functional_ext::rms_norm(&x.inner, weight.map(|w| &w.inner), eps));
+    Ok(PyTensor { inner: r.map_err(to_py_err)? })
+}
+
+/// Group normalization of `[N, C, ...]` (one fused pass per (sample, group) row with the per-channel affine folded in and a
+/// one-pass backward for contiguous f32 host tensors, a differentiable composite otherwise).
+#[pyfunction]
+#[pyo3(name = "_group_norm", signature = (x, num_groups, weight=None, bias=None, eps=1e-5))]
+pub fn py_group_norm(py: Python<'_>, x: &PyTensor, num_groups: usize, weight: Option<&PyTensor>, bias: Option<&PyTensor>, eps: f64) -> PyResult<PyTensor> {
+    let r = py.detach(|| crate::nn::functional_ext::group_norm(&x.inner, num_groups, weight.map(|w| &w.inner), bias.map(|b| &b.inner), eps));
+    Ok(PyTensor { inner: r.map_err(to_py_err)? })
+}
+
 /// Starts the native operation profiler (backend operations and `<op>_backward` steps), discarding earlier events.
 #[pyfunction]
 #[pyo3(name = "_profiler_start")]
@@ -28931,15 +29233,17 @@ pub fn py_profiler_active() -> bool {
 
 /// Fused cross-entropy of `[N, C]` f32 host logits against class indices (`None` when the input does not qualify).
 #[pyfunction]
-#[pyo3(name = "_cross_entropy_indices", signature = (logits, targets, ignore_index=-100, reduction="mean"))]
+#[pyo3(name = "_cross_entropy_indices", signature = (logits, targets, ignore_index=-100, reduction="mean", weight=None))]
 pub fn py_cross_entropy_indices(
     py: Python<'_>,
     logits: &PyTensor,
     targets: &PyTensor,
     ignore_index: i64,
     reduction: &str,
+    weight: Option<PyRef<'_, PyTensor>>,
 ) -> PyResult<Option<PyTensor>> {
-    let r = py.detach(|| crate::nn::loss::cross_entropy_indices_f32(&logits.inner, &targets.inner, ignore_index, reduction));
+    let weight = weight.map(|w| w.inner.clone());
+    let r = py.detach(|| crate::nn::loss::cross_entropy_indices_f32(&logits.inner, &targets.inner, ignore_index, reduction, weight.as_ref()));
     Ok(r.map_err(to_py_err)?.map(|inner| PyTensor { inner }))
 }
 
@@ -29067,6 +29371,30 @@ pub fn py_gcd_lcm(py: Python<'_>, a: &PyTensor, b: &PyTensor, lcm: bool) -> PyRe
     Ok(PyTensor { inner })
 }
 
+/// `diag_embed` (offset 0) of a host f32 tensor that needs no gradient in one pass; `None` otherwise.
+#[pyfunction]
+#[pyo3(name = "_diag_embed")]
+pub fn py_diag_embed(py: Python<'_>, x: &PyTensor) -> PyResult<Option<PyTensor>> {
+    let r = py.detach(|| x.inner.diag_embed_host());
+    Ok(r.map_err(to_py_err)?.map(|inner| PyTensor { inner }))
+}
+
+/// Attaches the one-pass backward of the tanh-approximated GELU to its value `y`, computed from `x` without a graph.
+#[pyfunction]
+#[pyo3(name = "_gelu_tanh_graph")]
+pub fn py_gelu_tanh_graph(x: &PyTensor, y: &PyTensor) -> PyResult<PyTensor> {
+    let inner = oxideon_core::ops::gelu_tanh_graph(&x.inner, &y.inner).map_err(to_py_err)?;
+    Ok(PyTensor { inner })
+}
+
+/// `hardswish` / `hardsigmoid` / `softshrink` of a host f32 tensor in one pass; `None` otherwise.
+#[pyfunction]
+#[pyo3(name = "_fused_activation")]
+pub fn py_fused_activation(py: Python<'_>, x: &PyTensor, kind: &str, lambd: f64) -> PyResult<Option<PyTensor>> {
+    let r = py.detach(|| oxideon_core::ops::fused_activation_f32(&x.inner, kind, lambd));
+    Ok(r.map_err(to_py_err)?.map(|inner| PyTensor { inner }))
+}
+
 #[pyfunction]
 #[pyo3(name = "_frexp")]
 pub fn py_frexp(py: Python<'_>, x: &PyTensor) -> PyResult<(PyTensor, PyTensor)> {
@@ -29143,6 +29471,30 @@ pub fn py_von_mises(py: Python<'_>, loc: &PyTensor, concentration: &PyTensor) ->
 #[pyo3(name = "_qr", signature = (a, complete=false))]
 pub fn py_qr_householder(py: Python<'_>, a: &PyTensor, complete: bool) -> PyResult<(PyTensor, PyTensor)> {
     Ok(py2(py.detach(|| a.inner.qr_householder(complete)).map_err(to_py_err)?))
+}
+
+#[pyfunction]
+#[pyo3(name = "_pairwise_distance")]
+pub fn py_pairwise_distance(py: Python<'_>, a: &PyTensor, b: &PyTensor, p: f64, eps: f64, keepdim: bool) -> PyResult<PyTensor> {
+    Ok(PyTensor { inner: py.detach(|| a.inner.pairwise_distance(&b.inner, p, eps, keepdim)).map_err(to_py_err)? })
+}
+
+#[pyfunction]
+#[pyo3(name = "_normalize")]
+pub fn py_normalize(py: Python<'_>, x: &PyTensor, p: f64, dim: isize, eps: f64) -> PyResult<PyTensor> {
+    Ok(PyTensor { inner: py.detach(|| x.inner.normalize(p, dim, eps)).map_err(to_py_err)? })
+}
+
+#[pyfunction]
+#[pyo3(name = "_qr_r")]
+pub fn py_qr_r(py: Python<'_>, a: &PyTensor) -> PyResult<PyTensor> {
+    Ok(PyTensor { inner: py.detach(|| a.inner.qr_r()).map_err(to_py_err)? })
+}
+
+#[pyfunction]
+#[pyo3(name = "_lstsq_qr")]
+pub fn py_lstsq_qr(py: Python<'_>, a: &PyTensor, b: &PyTensor, rcond: f64) -> PyResult<Option<PyTensor>> {
+    Ok(py.detach(|| a.inner.lstsq_qr(&b.inner, rcond)).map_err(to_py_err)?.map(|inner| PyTensor { inner }))
 }
 
 #[cfg(test)]

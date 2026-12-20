@@ -1054,7 +1054,7 @@ def test_rnn_packing_matches_torch_for_unsorted_lengths_and_keeps_gradients():
 
     padded, lens = pad_packed_sequence(packed, batch_first=True, padding_value=-1.0)
     ref_pad, ref_lens = trnn.pad_packed_sequence(ref, batch_first=True, padding_value=-1.0)
-    assert np.allclose(padded.to_numpy(), ref_pad.numpy()) and lens == ref_lens.tolist()
+    assert np.allclose(padded.to_numpy(), ref_pad.numpy()) and lens.tolist() == ref_lens.tolist()
     padded.sum().backward()
     mask = np.arange(5)[None, :] < np.array(lengths)[:, None]
     assert np.allclose(xp.grad().to_numpy(), np.broadcast_to(mask[:, :, None], x.shape).astype(np.float32))
@@ -11522,3 +11522,274 @@ def test_scalar_broadcast_float32_binary_ops_match_numpy():
             np.testing.assert_allclose(getattr(xo, op)(so).to_numpy(), f(x, s), rtol=1e-6)
             np.testing.assert_allclose(getattr(se, op)(xo).to_numpy(), f(np.full_like(x, s), x), rtol=1e-6)
             np.testing.assert_allclose(getattr(xo, op)(se).to_numpy(), f(x, np.full_like(x, s)), rtol=1e-6)
+
+
+def test_view_backward_rows_leaky_relu_and_transposed_conv_fast_paths():
+    """Fast paths against the reference: the row-copy scatter behind every view's backward (slices with steps, integer
+    indices, None / ellipsis, chunks, flips, identity views, a view of a view; float32 and float64, first and second
+    order), the one-pass leaky_relu backward (including x == 0), and the f32 col2im of conv_transpose1d / 2d and fold
+    (stride, padding, output_padding, dilation, groups): values and every gradient."""
+    torch = pytest.importorskip("torch")
+    import oxideon as ox
+    import oxideon.functional as OF
+    import torch.nn.functional as TF
+
+    rng = np.random.default_rng(21)
+    views = (lambda t: t[:, :3], lambda t: t[:, 1:5:2, ::3], lambda t: t[1], lambda t: t[..., 7],
+             lambda t: t[:, None, 2:4, 5:], lambda t: t[:], lambda t: t[:, :, 2:30][1:3, ::2], lambda t: t.flip([2])[:, 2],
+             lambda t: t.chunk(3, 1)[1], lambda t: t.narrow(2, 0, 40), lambda t: t[2:3, 5, 39])
+    for dt, tol in ((np.float32, 1e-6), (np.float64, 1e-12)):
+        x = rng.normal(size=(4, 6, 40)).astype(dt)
+        for i, view in enumerate(views):
+            xo, xt = ox.from_numpy(x).requires_grad_(True), torch.tensor(x, requires_grad=True)
+            yo, yt = view(xo), view(xt)
+            assert tuple(yo.shape) == tuple(yt.shape), i
+            g = rng.normal(size=tuple(yt.shape)).astype(dt)
+            (yo * ox.from_numpy(g)).sum().backward()
+            (yt * torch.tensor(g)).sum().backward()
+            np.testing.assert_allclose(xo.grad.to_numpy(), xt.grad.numpy(), atol=tol, err_msg=f"view {i}")
+    x = rng.normal(size=(3, 8, 20))
+    xo, xt = ox.from_numpy(x).requires_grad_(True), torch.tensor(x, requires_grad=True)
+    go, = ox.autodiff.grad((xo[:, 2:6, ::2] ** 3).sum() + xo[:].sin().sum(), [xo], create_graph=True)
+    gt, = torch.autograd.grad((xt[:, 2:6, ::2] ** 3).sum() + xt[:].sin().sum(), [xt], create_graph=True)
+    (go[:, :4] ** 2).sum().backward()
+    (gt[:, :4] ** 2).sum().backward()
+    np.testing.assert_allclose(go.detach().to_numpy(), gt.detach().numpy(), atol=1e-12)
+    np.testing.assert_allclose(xo.grad.to_numpy(), xt.grad.numpy(), atol=1e-12)
+
+    for dt, tol in ((np.float32, 1e-6), (np.float64, 1e-14)):
+        x = rng.normal(size=(5, 300)).astype(dt)
+        x[:, ::7] = 0.0
+        for slope in (0.01, 0.2):
+            xo, xt = ox.from_numpy(x).requires_grad_(True), torch.tensor(x, requires_grad=True)
+            g = rng.normal(size=x.shape).astype(dt)
+            yo, yt = OF.leaky_relu(xo, slope), TF.leaky_relu(xt, slope)
+            np.testing.assert_allclose(yo.detach().to_numpy(), yt.detach().numpy(), atol=tol)
+            (yo * ox.from_numpy(g)).sum().backward()
+            (yt * torch.tensor(g)).sum().backward()
+            np.testing.assert_allclose(xo.grad.to_numpy(), xt.grad.numpy(), atol=tol)
+
+    # (n, c_in, c_out, spatial, kernel, stride, padding, output_padding, dilation, groups, bias)
+    cases = (
+        (2, 4, 3, (5, 6), (4, 4), (2, 2), (1, 1), (0, 0), (1, 1), 1, True),
+        (1, 4, 6, (4, 5), (3, 3), (2, 1), (0, 1), (1, 0), (1, 1), 2, False),
+        (2, 3, 2, (6, 5), (3, 2), (1, 1), (1, 0), (0, 0), (2, 1), 1, True),
+        (1, 2, 4, (3, 3), (5, 5), (3, 3), (2, 2), (2, 1), (1, 1), 1, True),
+        (2, 6, 4, (9,), (16,), (8,), (4,), (0,), (1,), 1, True),
+        (1, 4, 4, (7,), (3,), (1,), (1,), (0,), (2,), 2, False),
+        (1, 3, 5, (40,), (4,), (2,), (1,), (1,), (1,), 1, True),
+    )
+    for dt, tol in ((np.float32, 2e-5), (np.float64, 1e-11)):
+        for (n, ci, co, sp, k, s, p, op, d, groups, bias) in cases:
+            nd = len(sp)
+            args = [rng.normal(size=(n, ci) + sp).astype(dt), rng.normal(size=(ci, co // groups) + k).astype(dt)]
+            if bias:
+                args.append(rng.normal(size=(co,)).astype(dt))
+            oi = [ox.from_numpy(a).requires_grad_(True) for a in args]
+            ti = [torch.tensor(a, requires_grad=True) for a in args]
+            of, tf = (OF.conv_transpose1d, TF.conv_transpose1d) if nd == 1 else (OF.conv_transpose2d, TF.conv_transpose2d)
+            kw = dict(stride=s, padding=p, output_padding=op, groups=groups, dilation=d)
+            o = of(oi[0], oi[1], oi[2] if bias else None, **kw)
+            t = tf(ti[0], ti[1], ti[2] if bias else None, **kw)
+            np.testing.assert_allclose(o.detach().to_numpy(), t.detach().numpy(), atol=tol * 10, err_msg=str(sp + k))
+            g = rng.normal(size=tuple(t.shape)).astype(dt)
+            (o * ox.from_numpy(g)).sum().backward()
+            (t * torch.tensor(g)).sum().backward()
+            for a, c in zip(oi, ti):
+                np.testing.assert_allclose(a.grad.to_numpy(), c.grad.numpy(), atol=tol * 100, err_msg=str(sp + k))
+        cols = rng.normal(size=(2, 3 * 3 * 2, 5 * 6)).astype(dt)  # 5 x 6 blocks for this geometry
+        co_, ct_ = ox.from_numpy(cols).requires_grad_(True), torch.tensor(cols, requires_grad=True)
+        fo = OF.fold(co_, (9, 6), (3, 2), dilation=(1, 2), padding=(1, 1), stride=(2, 1))
+        ft = TF.fold(ct_, (9, 6), (3, 2), dilation=(1, 2), padding=(1, 1), stride=(2, 1))
+        np.testing.assert_allclose(fo.detach().to_numpy(), ft.detach().numpy(), atol=tol * 10)
+        g = rng.normal(size=tuple(ft.shape)).astype(dt)
+        (fo * ox.from_numpy(g)).sum().backward()
+        (ft * torch.tensor(g)).sum().backward()
+        np.testing.assert_allclose(co_.grad.to_numpy(), ct_.grad.numpy(), atol=tol)
+
+
+def test_middle_axis_extrema_short_row_cat_real_fft_blocked_lu_and_eigh_match_reference():
+    """The 2026-12-05 speed paths against the reference: max / min / argmax / argmin over a middle axis (ties, NaN,
+    -inf), cat / stack onto short rows from strided views, fft of real input (the one-sided transform mirrored), LU-based
+    solve / slogdet / inv in 32-column panels (n >= 128), and eigh by tridiagonal QL."""
+    torch = pytest.importorskip("torch")
+    import oxideon as ox
+
+    rng = np.random.default_rng(5)
+    for shape, d in (((6, 40, 9), 1), ((3, 5, 7, 2), 2), ((2, 300, 70), 1)):
+        for kind in ("rand", "ties", "nan", "neginf"):
+            x = rng.normal(size=shape)
+            if kind == "ties":
+                x = np.round(x)
+            if kind == "nan":
+                x.flat[rng.integers(0, x.size, 7)] = np.nan
+            if kind == "neginf":
+                x[...] = -np.inf
+            for dt in (np.float32, np.float64):
+                xo, xt = ox.from_numpy(x.astype(dt)), torch.tensor(x.astype(dt))
+                for name in ("max", "min"):
+                    (v, i), (tv, ti) = getattr(xo, name)(dim=d), getattr(xt, name)(dim=d)
+                    np.testing.assert_array_equal(v.to_numpy(), tv.numpy())
+                    np.testing.assert_array_equal(i.to_numpy(), ti.numpy())
+
+    x = rng.normal(size=(64, 300, 2)).astype(np.float32)
+    xo = ox.from_numpy(x)
+    np.testing.assert_array_equal(ox.cat([xo.narrow(-1, 1, 1), xo.narrow(-1, 0, 1)], -1).to_numpy(), x[..., ::-1])
+    np.testing.assert_array_equal(ox.stack([xo[..., 0], xo[..., 1], xo[..., 0]], -1).to_numpy(), x[..., [0, 1, 0]])
+    y = rng.normal(size=(8, 64, 128)).astype(np.float32)
+    np.testing.assert_array_equal(ox.cat(list(ox.from_numpy(y).chunk(4, -1)), 0).to_numpy(), np.concatenate(np.split(y, 4, -1), 0))
+
+    for n in (1, 7, 64, 100, 128, 1024):
+        s = rng.normal(size=(3, n))
+        np.testing.assert_allclose(ox.fft.fft(ox.from_numpy(s), norm="ortho").to_numpy(),
+                                   torch.view_as_real(torch.fft.fft(torch.tensor(s), norm="ortho")).numpy(), atol=1e-12)
+
+    for n in (130, 200):
+        a, b = rng.normal(size=(n, n)), rng.normal(size=(n, 3))
+        np.testing.assert_allclose(ox.linalg.solve(ox.from_numpy(a), ox.from_numpy(b)).to_numpy(), np.linalg.solve(a, b), rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(ox.linalg.inv(ox.from_numpy(a)).to_numpy() @ a, np.eye(n), atol=1e-9)
+        sign, ld = ox.linalg.slogdet(ox.from_numpy(a))
+        assert float(sign.to_numpy()) == np.linalg.slogdet(a)[0]
+        assert abs(float(ld.to_numpy()) - np.linalg.slogdet(a)[1]) < 1e-9
+        a[:, 5] = 2 * a[:, 2]
+        with pytest.raises(Exception, match="singular"):
+            ox.linalg.solve(ox.from_numpy(a), ox.from_numpy(b))
+        sym = a + a.T
+        w, v = ox.linalg.eigh(ox.from_numpy(sym))
+        w, v = w.to_numpy(), v.to_numpy()
+        np.testing.assert_allclose(w, np.linalg.eigvalsh(sym), atol=1e-9 * np.abs(w).max())
+        np.testing.assert_allclose(sym @ v, v * w, atol=1e-9 * np.abs(w).max())
+        np.testing.assert_allclose(v.T @ v, np.eye(n), atol=1e-11)
+
+
+def test_branchless_where_scan_one_hot_embedding_and_batched_fft_match_reference():
+    import oxideon as ox
+    import oxideon.nn.functional as OF
+
+    rng = np.random.default_rng(12)
+    # where: every slice / scalar combination, sizes on both sides of the parallel thresholds
+    for n in (5, 4097, 70000, 1_000_003):
+        c, a, b = rng.random(n) > 0.5, rng.standard_normal(n).astype(np.float32), rng.standard_normal(n).astype(np.float32)
+        oc, oa, ob = ox.from_numpy(c), ox.from_numpy(a), ox.from_numpy(b)
+        assert np.array_equal(ox.where(oc, oa, ob).to_numpy(), np.where(c, a, b))
+        assert np.array_equal(ox.where(oc, oa, 0.5).to_numpy(), np.where(c, a, np.float32(0.5)))
+        assert np.array_equal(ox.where(oc, 1.5, ob).to_numpy(), np.where(c, np.float32(1.5), b))
+    # cumsum / cumprod along the last axis (rows scanned four at a time, so row counts around multiples of four)
+    for shape, ax in (((32, 256, 128), 2), ((5, 7, 3), 2), ((7, 129), 1), ((3, 1), 1), ((64, 9000), 1), ((9, 4, 2), -1)):
+        x = rng.standard_normal(shape).astype(np.float32)
+        np.testing.assert_allclose(ox.from_numpy(x).cumsum(ax).to_numpy(), np.cumsum(x.astype(np.float64), ax), rtol=2e-4, atol=1e-4)
+        np.testing.assert_allclose(ox.from_numpy(x).cumprod(ax).to_numpy(), np.cumprod(x.astype(np.float64), ax), rtol=2e-4, atol=1e-6)
+    # one_hot twice (the second call reuses a pooled, stale buffer) and its range errors
+    for n, k in ((512, 1024), (3, 5), (100000, 3), (0, 4)):
+        idx = rng.integers(0, k, (n,)).astype(np.int64)
+        for _ in range(2):
+            assert np.array_equal(OF.one_hot(ox.from_numpy(idx), k).to_numpy(), np.eye(k, dtype=np.int64)[idx])
+    with pytest.raises(ValueError, match="out of range"):
+        OF.one_hot(ox.from_numpy(np.array([0, 5], dtype=np.int64)), 3)
+    # embedding: the int64-tensor fast path, its errors and its gradient
+    w = rng.standard_normal((50, 8)).astype(np.float32)
+    for shape in ((7,), (3, 4), (2, 3, 2)):
+        i = rng.integers(0, 50, shape).astype(np.int64)
+        assert np.array_equal(OF.embedding(ox.from_numpy(i), ox.from_numpy(w)).to_numpy(), w[i])
+    for bad in ([0, 50], [-1, 2]):
+        with pytest.raises(IndexError, match="out of range"):
+            OF.embedding(ox.from_numpy(np.array(bad, dtype=np.int64)), ox.from_numpy(w))
+    wt = ox.from_numpy(w).requires_grad_()
+    OF.embedding(ox.from_numpy(np.array([1, 1, 3], dtype=np.int64)), wt).sum().backward()
+    g = wt.grad.to_numpy()
+    assert g[1].sum() == 16 and g[3].sum() == 8 and g[0].sum() == 0
+    # FFT: smooth lengths (mixed radix, rows as lanes) and others (Bluestein), partial batches, f32 and f64, both directions
+    for n in (8, 10, 16, 64, 200, 256, 400, 1000, 1024, 4096, 7, 22, 1002):
+        for rows in (1, 5, 64):
+            for dt, tol in ((np.float32, 2e-6), (np.float64, 1e-11)):
+                x = rng.standard_normal((rows, n)).astype(dt)
+                r = ox.fft.rfft(ox.from_numpy(x)).to_numpy()
+                ref = np.fft.rfft(x.astype(np.float64))
+                assert np.abs(r[..., 0] + 1j * r[..., 1] - ref).max() <= tol * np.abs(ref).max(), (n, rows, dt)
+                if rows > 1:
+                    c = (rng.standard_normal((rows, n)) + 1j * rng.standard_normal((rows, n))).astype(np.complex64 if dt == np.float32 else np.complex128)
+                    pair = ox.from_numpy(np.stack([c.real, c.imag], -1))
+                    for f, rf, arg in ((ox.fft.fft, np.fft.fft, ox.from_numpy(c)), (ox.fft.ifft, np.fft.ifft, pair)):
+                        out = f(arg).to_numpy()
+                        want = rf(c.astype(np.complex128))
+                        assert np.abs(out[..., 0] + 1j * out[..., 1] - want).max() <= tol * np.abs(want).max(), (n, rows, dt, f)
+    # stft with a 400-point frame (a 200-point half transform) against NumPy framing
+    sig = rng.standard_normal((3, 4000)).astype(np.float32)
+    got = ox.stft(ox.from_numpy(sig), 400, 160, return_complex=True).to_numpy()
+    padded = np.pad(sig.astype(np.float64), ((0, 0), (200, 200)), mode="reflect")
+    frames = np.stack([padded[:, s:s + 400] for s in range(0, padded.shape[1] - 399, 160)], 1)
+    ref = np.fft.rfft(frames, axis=-1).transpose(0, 2, 1)
+    assert np.abs(got - ref).max() <= 2e-5 * np.abs(ref).max()
+
+
+def test_vectorized_clamp_reductions_broadcast_flip_histc_cdist_and_friends_match_reference():
+    import oxideon as ox
+    import oxideon.nn.functional as OF
+
+    rng = np.random.default_rng(31)
+    # clamp: NaN propagates, +-inf clamp, signed zeros keep their sign; sizes around the vector width and the parallel threshold
+    for n in (1, 7, 8, 9, 100, 1 << 19):
+        x = (rng.standard_normal(n) * 3).astype(np.float32)
+        if n >= 9:
+            x[3], x[5], x[6], x[7], x[8] = np.nan, np.inf, -np.inf, -0.0, 0.0
+        got, want = ox.from_numpy(x).clamp(-1.0, 1.0).to_numpy(), np.clip(x, -1, 1)
+        assert np.array_equal(np.isnan(got), np.isnan(want)) and np.array_equal(got[~np.isnan(got)], want[~np.isnan(want)])
+    # row reductions and the vector norm over the last axis, ties and NaN
+    for sh in [(512, 1024), (3, 5), (100, 7), (2, 40000), (7, 33), (1, 100), (40, 16)]:
+        x = rng.standard_normal(sh).astype(np.float32)
+        x[:, ::3] = x[:, :1]
+        t = ox.from_numpy(x)
+        assert np.array_equal(t.amax(1).to_numpy(), x.max(1)) and np.array_equal(t.amin(1).to_numpy(), x.min(1))
+        assert np.array_equal(t.argmax(1).to_numpy(), x.argmax(1)) and np.array_equal(t.argmin(1).to_numpy(), x.argmin(1))
+        assert np.allclose(t.sum(1).to_numpy(), x.sum(1, dtype=np.float64), rtol=1e-5, atol=1e-4)
+        assert np.allclose(ox.linalg.vector_norm(t, dim=1).to_numpy(), np.sqrt((x.astype(np.float64) ** 2).sum(1)), rtol=1e-6)
+        y = x.copy()
+        y[0, sh[1] - 1] = np.nan
+        y[0, sh[1] // 2] = np.nan
+        ty = ox.from_numpy(y)
+        assert np.isnan(ty.amax(1).to_numpy()[0]) and np.isnan(ty.amin(1).to_numpy()[0])
+        assert ty.argmax(1).to_numpy()[0] == np.argmax(y, 1)[0] and ty.argmin(1).to_numpy()[0] == np.argmin(y, 1)[0]
+        assert np.array_equal(ty.argmax(1).to_numpy()[1:], np.argmax(y, 1)[1:])
+        for ax in range(len(sh)):
+            assert np.array_equal(t.amax(ax).to_numpy(), x.max(ax)) and np.array_equal(t.argmax(ax).to_numpy(), x.argmax(ax))
+        assert np.array_equal(t.flip(1).to_numpy(), np.flip(x, 1)) and np.array_equal(t.flip([0, 1]).to_numpy(), np.flip(x, (0, 1)))
+    # broadcast arithmetic against a row / a column, both operand orders, a strided pair (diff)
+    a = rng.standard_normal((300, 700)).astype(np.float32)
+    row, col = rng.standard_normal(700).astype(np.float32), rng.standard_normal((300, 1)).astype(np.float32)
+    A = ox.from_numpy(a)
+    for f in (lambda p, q: p + q, lambda p, q: p - q, lambda p, q: p * q, lambda p, q: p / q):
+        for other in (row, col):
+            O = ox.from_numpy(other)
+            assert np.allclose(f(A, O).to_numpy(), f(a, other)) and np.allclose(f(O, A).to_numpy(), f(other, a))
+    assert np.allclose((A[:, 1:] - A[:, :-1]).to_numpy(), a[:, 1:] - a[:, :-1])
+    # float16 casts, softmax / log_softmax, outer, histc, cdist, batch-norm inference
+    b = rng.standard_normal(300000).astype(np.float32)
+    assert np.array_equal(ox.from_numpy(b).to(ox.float16).to_numpy(), b.astype(np.float16))
+    for sh in [(16, 64, 512), (3, 5), (100, 33)]:
+        x = (rng.standard_normal(sh) * 5).astype(np.float32)
+        e = np.exp(x.astype(np.float64) - x.max(-1, keepdims=True))
+        sm = e / e.sum(-1, keepdims=True)
+        assert np.allclose(ox.from_numpy(x).softmax(-1).to_numpy(), sm, rtol=1e-5, atol=1e-7)
+        assert np.allclose(ox.from_numpy(x).log_softmax(-1).to_numpy(), np.log(sm), rtol=1e-5, atol=1e-5)
+    u, v = rng.standard_normal(1024).astype(np.float32), rng.standard_normal(1024).astype(np.float32)
+    assert np.array_equal(ox.outer(ox.from_numpy(u), ox.from_numpy(v)).to_numpy(), np.outer(u, v))
+    ut = ox.from_numpy(u).requires_grad_()
+    ox.outer(ut, ox.from_numpy(v)).sum().backward()
+    assert np.allclose(ut.grad.to_numpy(), np.full(1024, v.sum()), atol=1e-3)
+    xs = (rng.standard_normal(300000) * 2).astype(np.float32)
+    ref = np.histogram(xs, bins=100, range=(float(xs.min()), float(xs.max())))[0]
+    assert np.abs(ox.from_numpy(xs).histc(100).to_numpy() - ref).sum() <= 2 and ox.from_numpy(xs).histc(100).to_numpy().sum() == 300000
+    assert ox.from_numpy(np.array([0, 1, 2, 3, 4, 4.0, -1, 9], np.float32)).histc(4, 0, 4).to_numpy().tolist() == [1, 1, 1, 3]
+    with pytest.raises(RuntimeError):
+        ox.from_numpy(np.array([1, np.nan], np.float32)).histc(4)
+    p, q = rng.standard_normal((3, 40, 8)).astype(np.float32), rng.standard_normal((3, 30, 8)).astype(np.float32)
+    ref = np.sqrt(((p[:, :, None, :].astype(np.float64) - q[:, None, :, :]) ** 2).sum(-1))
+    assert np.allclose(ox.cdist(ox.from_numpy(p), ox.from_numpy(q)).to_numpy(), ref, atol=2e-3, rtol=1e-3)
+    xi = rng.standard_normal((16, 32, 56, 56)).astype(np.float32)
+    rm, rv = rng.standard_normal(32).astype(np.float32), rng.random(32).astype(np.float32) + 0.5
+    got = OF.batch_norm(ox.from_numpy(xi), ox.from_numpy(rm), ox.from_numpy(rv), training=False).to_numpy()
+    want = (xi - rm[None, :, None, None]) / np.sqrt(rv[None, :, None, None] + 1e-5)
+    assert np.allclose(got, want, atol=1e-4, rtol=1e-4)
+    # as_tensor returns a tensor needing no conversion as it is (no copy)
+    t = ox.from_numpy(a)
+    assert ox.as_tensor(t) is t and ox.as_tensor(t, dtype=ox.float64).dtype == "f64"

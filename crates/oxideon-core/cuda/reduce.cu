@@ -382,7 +382,7 @@ extern "C" __global__ void cumprod_bwd(const T* x, const T* out, const T* go, T*
 }
 
 // ---- top-k / sort ------------------------------------------------------------------------------------------------------------------
-// Sorts the indices of each row by value with the CPU backend's order: a total order on the values (NaN largest, -0 before +0)
+// Sorts the indices of each row by value with the CPU backend's order: a total order on the values (NaN largest, -0 equal to +0)
 // and ties broken by the original index. One block sorts a chunk of up to SORT_N candidates with a bitonic network and keeps its
 // best `k`; the host repeats the stage over the surviving candidates until one chunk is left, which writes the final i64
 // indices. Only indices are sorted (keys are re-read from the row), so the stages need no value buffers.
@@ -390,7 +390,9 @@ extern "C" __global__ void cumprod_bwd(const T* x, const T* out, const T* go, T*
 
 __device__ __forceinline__ u64 sort_key(C v) {
 #if IS_FLOAT
-    const u64 b = (u64)__double_as_longlong((double)v);
+    const double d = (double)v;
+    if (d != d) return ~0ull;  // either sign bit: x86 makes negative NaNs
+    const u64 b = (u64)__double_as_longlong(d == 0.0 ? 0.0 : d);
     return (b >> 63) ? ~b : (b | 0x8000000000000000ull);
 #elif defined(IS_SIGNED) && IS_SIGNED
     return (u64)v ^ 0x8000000000000000ull;
@@ -577,11 +579,7 @@ extern "C" __global__ void __launch_bounds__(TOPK_SMALL_THREADS) topk_small(cons
 // sorting: a block per row finds the kth key by a radix select over the 64-bit `sort_key` (eight passes of a 256-bin shared
 // histogram over the elements matching the prefix found so far), then scans the row in index order for the (kth - #smaller)-th
 // element equal to that key. Rows may be any length (a flat median of millions of elements is one row).
-// the median compares -0 and +0 as equal (ties by index), unlike the total order of top-k
-__device__ __forceinline__ u64 kth_key(T v) {
-    const C f = ld(v);
-    return sort_key(f == (C)0 ? (C)0 : f);
-}
+__device__ __forceinline__ u64 kth_key(T v) { return sort_key(ld(v)); }
 
 extern "C" __global__ void kth_rows(const T* x, i64* out, u64 n, u64 kth) {
     __shared__ u32 hist[256];

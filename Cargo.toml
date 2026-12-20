@@ -4,21 +4,27 @@ default-members = [".", "crates/oxideon-core", "crates/oxideon-engines"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/voidstackloop/oxideon"
 homepage = "https://github.com/voidstackloop/oxideon"
 
 [workspace.dependencies]
-oxideon-core = { path = "crates/oxideon-core", version = "0.1.1", default-features = false }
-oxideon-engines = { path = "crates/oxideon-engines", version = "0.1.1" }
+oxideon-core = { path = "crates/oxideon-core", version = "0.2.0", default-features = false }
+oxideon-engines = { path = "crates/oxideon-engines", version = "0.2.0" }
 
 # Index loops are used throughout the numeric code; allow the lint workspace-wide instead of per file.
 [workspace.lints.clippy]
 needless_range_loop = "allow"
 uninlined_format_args = "allow"
+# Rewrites that became available with Rust 1.88, as style only: several hundred sites, no change in behaviour.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"
+chunks_exact_to_as_chunks = "allow"
+# Long tuple types in kernel plumbing, spelled out where they are used.
+type_complexity = "allow"
 
 # `oxideon` is the facade: it re-exports `oxideon-core` (tensors, autograd, nn, ...) and `oxideon-engines`
 # (science / physics / crypto / synthesis-chain engines) and hosts the Python bindings.

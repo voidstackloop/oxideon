@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "oxideon"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "oxideon-core",
  "oxideon-engines",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "oxideon-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "gemm",
@@ -1561,7 +1561,7 @@ dependencies = [
 
 [[package]]
 name = "oxideon-engines"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bellman",
  "bls12_381",

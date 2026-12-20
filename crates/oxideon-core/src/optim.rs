@@ -272,6 +272,45 @@ impl Optimizer for Sgd {
                         *vel = buf; // the generic path below continues from the existing buffer
                     }
                 }
+                // CPU f32: one fused pass over the parameter (the composed form made about six passes into fresh buffers and a copy
+                // back: 6x the reference's step)
+                if p.device().is_cpu() && g.device().is_cpu() && p.dtype() == crate::dtype::DType::F32 && g.dtype() == p.dtype() && g.shape() == p.shape() && p.is_contiguous() {
+                    let gc = g.contiguous()?;
+                    let old = match vel.as_ref() {
+                        Some(v) if self.momentum != 0.0 && v.dtype() == p.dtype() && v.shape() == p.shape() => Some(v.contiguous()?),
+                        _ => None,
+                    };
+                    // a buffer of another dtype or shape (a hand-loaded state) takes the composed path below
+                    if self.momentum == 0.0 || vel.is_none() || old.is_some() {
+                        let n = p.numel();
+                        let mut v_new: Option<Vec<f32>> = (self.momentum != 0.0).then(|| {
+                            let mut b = crate::pool::take::<f32>(n).unwrap_or_default();
+                            if b.len() != n {
+                                b = vec![0.0f32; n];
+                            }
+                            b
+                        });
+                        let done = p.storage().try_sgd_step_f32(
+                            p.layout(),
+                            gc.storage(),
+                            gc.layout(),
+                            old.as_ref().map(|v| (v.storage(), v.layout())),
+                            v_new.as_deref_mut(),
+                            self.lr,
+                            self.weight_decay,
+                            self.momentum,
+                            self.dampening,
+                            self.nesterov,
+                            self.maximize,
+                        );
+                        if done {
+                            if let Some(b) = v_new {
+                                *vel = Some(Tensor::from_vec(b, p.shape())?);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if self.maximize {
                     g = g.neg()?;
                 }
@@ -451,7 +490,7 @@ impl Optimizer for Adam {
                 let bc1 = 1.0 - self.beta1.powi(*t_slot);
                 let bc2 = 1.0 - self.beta2.powi(*t_slot);
                 let on_cuda = matches!(p.device(), crate::device::Device::Cuda(_)) && g.device() == p.device();
-                if !self.amsgrad
+                if !(self.amsgrad && on_cuda)
                     && !self.maximize
                     && p.dtype() == crate::dtype::DType::F32
                     && g.dtype() == crate::dtype::DType::F32
@@ -494,6 +533,15 @@ impl Optimizer for Adam {
                         self.decoupled,
                         bc1,
                         bc2,
+                        // a loaded or hand-edited buffer of another kind takes the composed path (`false`)
+                        if self.amsgrad {
+                            if vmax_slot.is_none() {
+                                *vmax_slot = Some(Tensor::zeros(p.shape(), crate::dtype::DType::F32, &p.device())?);
+                            }
+                            vmax_slot.as_ref().map(Tensor::storage)
+                        } else {
+                            None
+                        },
                     ) {
                         continue;
                     }

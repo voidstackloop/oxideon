@@ -129,6 +129,78 @@ pub fn grid_sample_modes_cuda(input: &Tensor, grid: &Tensor, mode: i32, padding:
     grid_sample_cuda(input, &grid, align_corners, Some((mode, padding)))
 }
 
+/// Bilinear forward sampling of `inp` `[N, C, H, W]` at `grid` `[N, Ho, Wo, 2]` into `out` `[N, C, Ho, Wo]`, in double
+/// precision; `conv` turns each sum into the output element type. Every (batch, output row) writes its own output elements, so
+/// the rows run on the warm workers once the output is large.
+fn grid_forward<TI, TG, TO>(inp: &[TI], grid: &[TG], dims: [usize; 6], align_corners: bool, out: &mut [TO], conv: impl Fn(f64) -> TO + Sync)
+where
+    TI: Copy + Into<f64> + Sync,
+    TG: Copy + Into<f64> + Sync,
+    TO: Copy + Send,
+{
+    let [n, c, h_in, w_in, h_out, w_out] = dims;
+    let in_bounds = |y: isize, x: isize| -> bool { y >= 0 && (y as usize) < h_in && x >= 0 && (x as usize) < w_in };
+    struct OutPtr<T>(*mut T);
+    // SAFETY: each (b, oh) row writes only `out[((b * c + ch) * h_out + oh) * w_out + ow]`, which no other row touches
+    unsafe impl<T: Send> Sync for OutPtr<T> {}
+    impl<T> OutPtr<T> {
+        fn at(&self, i: usize) -> *mut T {
+            self.0.wrapping_add(i)
+        }
+    }
+    let out_len = out.len();
+    let optr = OutPtr(out.as_mut_ptr());
+    let do_row = |row: usize| {
+        let (b, oh) = (row / h_out, row % h_out);
+        for ow in 0..w_out {
+            let g_base = ((b * h_out + oh) * w_out + ow) * 2;
+            let gx: f64 = grid[g_base].into();
+            let gy: f64 = grid[g_base + 1].into();
+
+            let (ix, _) = unnormalize_coord(gx, w_in, align_corners);
+            let (iy, _) = unnormalize_coord(gy, h_in, align_corners);
+
+            let ix_nw = corner_floor(ix);
+            let iy_nw = corner_floor(iy);
+            let ix_ne = ix_nw + 1;
+            let iy_ne = iy_nw;
+            let ix_sw = ix_nw;
+            let iy_sw = iy_nw + 1;
+            let ix_se = ix_nw + 1;
+            let iy_se = iy_nw + 1;
+
+            let nw = ((ix_se as f64) - ix) * ((iy_se as f64) - iy);
+            let ne = (ix - (ix_sw as f64)) * ((iy_sw as f64) - iy);
+            let sw = ((ix_ne as f64) - ix) * (iy - (iy_ne as f64));
+            let se = (ix - (ix_nw as f64)) * (iy - (iy_nw as f64));
+
+            for ch in 0..c {
+                let chan_base = (b * c + ch) * (h_in * w_in);
+                let mut val = 0.0f64;
+                if in_bounds(iy_nw, ix_nw) {
+                    val += Into::<f64>::into(inp[chan_base + (iy_nw as usize) * w_in + (ix_nw as usize)]) * nw;
+                }
+                if in_bounds(iy_ne, ix_ne) {
+                    val += Into::<f64>::into(inp[chan_base + (iy_ne as usize) * w_in + (ix_ne as usize)]) * ne;
+                }
+                if in_bounds(iy_sw, ix_sw) {
+                    val += Into::<f64>::into(inp[chan_base + (iy_sw as usize) * w_in + (ix_sw as usize)]) * sw;
+                }
+                if in_bounds(iy_se, ix_se) {
+                    val += Into::<f64>::into(inp[chan_base + (iy_se as usize) * w_in + (ix_se as usize)]) * se;
+                }
+                // SAFETY: the index is inside `out` and owned by this row
+                unsafe { *optr.at(((b * c + ch) * h_out + oh) * w_out + ow) = conv(val) };
+            }
+        }
+    };
+    if out_len >= 1 << 15 {
+        crate::hot::for_each(n * h_out, do_row);
+    } else {
+        (0..n * h_out).for_each(do_row);
+    }
+}
+
 /// Differentiable 2D Bilinear Spatial Sampler (`grid_sample`):
 /// Given `input` of shape `[N, C, H_in, W_in]` and normalized `grid` of shape `[N, H_out, W_out, 2]`
 /// (where `grid[n, h, w] = [x, y]` in $[-1, 1]^2$ with `(-1, -1)` at top-left), samples `input`
@@ -165,67 +237,35 @@ pub fn grid_sample(input: &Tensor, grid: &Tensor, align_corners: bool) -> Result
         return Ok(t);
     }
 
-    let in_vec = input.to_vec::<f64>()?;
-    let grid_vec = grid.to_vec::<f64>()?;
     // Input and grid sizes are independent real tensors: check the product.
     let out_len = n
         .checked_mul(c)
         .and_then(|v| v.checked_mul(h_out))
         .and_then(|v| v.checked_mul(w_out))
         .ok_or_else(|| Error::Msg("grid_sample output size overflows".into()))?;
-    let mut out_vec = vec![0.0f64; out_len];
-
-    let in_bounds = |y: isize, x: isize| -> bool {
-        y >= 0 && (y as usize) < h_in && x >= 0 && (x as usize) < w_in
-    };
-
-    for b in 0..n {
-        for oh in 0..h_out {
-            for ow in 0..w_out {
-                let g_base = ((b * h_out + oh) * w_out + ow) * 2;
-                let gx = grid_vec[g_base];
-                let gy = grid_vec[g_base + 1];
-
-                let (ix, _) = unnormalize_coord(gx, w_in, align_corners);
-                let (iy, _) = unnormalize_coord(gy, h_in, align_corners);
-
-                let ix_nw = corner_floor(ix);
-                let iy_nw = corner_floor(iy);
-                let ix_ne = ix_nw + 1;
-                let iy_ne = iy_nw;
-                let ix_sw = ix_nw;
-                let iy_sw = iy_nw + 1;
-                let ix_se = ix_nw + 1;
-                let iy_se = iy_nw + 1;
-
-                let nw = ((ix_se as f64) - ix) * ((iy_se as f64) - iy);
-                let ne = (ix - (ix_sw as f64)) * ((iy_sw as f64) - iy);
-                let sw = ((ix_ne as f64) - ix) * (iy - (iy_ne as f64));
-                let se = (ix - (ix_nw as f64)) * (iy - (iy_nw as f64));
-
-                for ch in 0..c {
-                    let chan_base = (b * c + ch) * (h_in * w_in);
-                    let mut val = 0.0;
-                    if in_bounds(iy_nw, ix_nw) {
-                        val += in_vec[chan_base + (iy_nw as usize) * w_in + (ix_nw as usize)] * nw;
-                    }
-                    if in_bounds(iy_ne, ix_ne) {
-                        val += in_vec[chan_base + (iy_ne as usize) * w_in + (ix_ne as usize)] * ne;
-                    }
-                    if in_bounds(iy_sw, ix_sw) {
-                        val += in_vec[chan_base + (iy_sw as usize) * w_in + (ix_sw as usize)] * sw;
-                    }
-                    if in_bounds(iy_se, ix_se) {
-                        val += in_vec[chan_base + (iy_se as usize) * w_in + (ix_se as usize)] * se;
-                    }
-                    out_vec[((b * c + ch) * h_out + oh) * w_out + ow] = val;
-                }
-            }
-        }
-    }
-
+    let dims = [n, c, h_in, w_in, h_out, w_out];
     let out_layout = Layout::contiguous(vec![n, c, h_out, w_out]);
-    let cpu_s = CpuStorage::F64(out_vec).to_dtype(&out_layout, input.dtype())?;
+    // f32 host data is sampled in place (each value widened where it is read, the sum rounded where it is written: the
+    // same numbers as the widened copies, without the two multi-megabyte f64 buffers and their page faults)
+    let fast = match crate::ops::with_f32_host(input, |iv| {
+        crate::ops::with_f32_host(grid, |gv| {
+            let mut out = crate::pool::take_f32(out_len).unwrap_or_else(|| vec![0.0f32; out_len]);
+            grid_forward(iv, gv, dims, align_corners, &mut out, |x| x as f32);
+            out
+        })
+    })? {
+        Some(r) => r?,
+        None => None,
+    };
+    let cpu_s = if let Some(out) = fast {
+        CpuStorage::F32(out)
+    } else {
+        let in_vec = input.to_vec::<f64>()?;
+        let grid_vec = grid.to_vec::<f64>()?;
+        let mut out_vec = vec![0.0f64; out_len];
+        grid_forward(&in_vec, &grid_vec, dims, align_corners, &mut out_vec, |x| x);
+        CpuStorage::F64(out_vec).to_dtype(&out_layout, input.dtype())?
+    };
     let storage = Storage::new_cpu(cpu_s).to_device(&out_layout, &input.device())?;
 
     let in_clone = input.clone();
@@ -236,104 +276,106 @@ pub fn grid_sample(input: &Tensor, grid: &Tensor, align_corners: bool) -> Result
         "grid_sample",
         vec![input.clone(), grid.clone()],
         move |grad_out| {
-            let go_vec = grad_out.to_vec::<f64>()?;
-            let in_v = in_clone.to_vec::<f64>()?;
-            let gr_v = grid_clone.to_vec::<f64>()?;
-
-            let mut grad_in = vec![0.0f64; n * c * h_in * w_in];
-            let mut grad_grid = vec![0.0f64; n * h_out * w_out * 2];
-
-            for b in 0..n {
-                for oh in 0..h_out {
-                    for ow in 0..w_out {
-                        let g_base = ((b * h_out + oh) * w_out + ow) * 2;
-                        let gx = gr_v[g_base];
-                        let gy = gr_v[g_base + 1];
-
-                        let (ix, dix_dgx) = unnormalize_coord(gx, w_in, align_corners);
-                        let (iy, diy_dgy) = unnormalize_coord(gy, h_in, align_corners);
-
-                        let ix_nw = corner_floor(ix);
-                        let iy_nw = corner_floor(iy);
-                        let ix_ne = ix_nw + 1;
-                        let iy_ne = iy_nw;
-                        let ix_sw = ix_nw;
-                        let iy_sw = iy_nw + 1;
-                        let ix_se = ix_nw + 1;
-                        let iy_se = iy_nw + 1;
-
-                        let nw = ((ix_se as f64) - ix) * ((iy_se as f64) - iy);
-                        let ne = (ix - (ix_sw as f64)) * ((iy_sw as f64) - iy);
-                        let sw = ((ix_ne as f64) - ix) * (iy - (iy_ne as f64));
-                        let se = (ix - (ix_nw as f64)) * (iy - (iy_nw as f64));
-
-                        let mut d_ix = 0.0f64;
-                        let mut d_iy = 0.0f64;
-
-                        for ch in 0..c {
-                            let go = go_vec[((b * c + ch) * h_out + oh) * w_out + ow];
-                            let chan_base = (b * c + ch) * (h_in * w_in);
-
-                            if iy_nw >= 0
-                                && (iy_nw as usize) < h_in
-                                && ix_nw >= 0
-                                && (ix_nw as usize) < w_in
-                            {
-                                let idx = chan_base + (iy_nw as usize) * w_in + (ix_nw as usize);
-                                let v_nw = in_v[idx];
-                                grad_in[idx] += go * nw;
-                                d_ix -= go * v_nw * ((iy_se as f64) - iy);
-                                d_iy -= go * v_nw * ((ix_se as f64) - ix);
-                            }
-                            if iy_ne >= 0
-                                && (iy_ne as usize) < h_in
-                                && ix_ne >= 0
-                                && (ix_ne as usize) < w_in
-                            {
-                                let idx = chan_base + (iy_ne as usize) * w_in + (ix_ne as usize);
-                                let v_ne = in_v[idx];
-                                grad_in[idx] += go * ne;
-                                d_ix += go * v_ne * ((iy_sw as f64) - iy);
-                                d_iy -= go * v_ne * (ix - (ix_sw as f64));
-                            }
-                            if iy_sw >= 0
-                                && (iy_sw as usize) < h_in
-                                && ix_sw >= 0
-                                && (ix_sw as usize) < w_in
-                            {
-                                let idx = chan_base + (iy_sw as usize) * w_in + (ix_sw as usize);
-                                let v_sw = in_v[idx];
-                                grad_in[idx] += go * sw;
-                                d_ix -= go * v_sw * (iy - (iy_ne as f64));
-                                d_iy += go * v_sw * ((ix_ne as f64) - ix);
-                            }
-                            if iy_se >= 0
-                                && (iy_se as usize) < h_in
-                                && ix_se >= 0
-                                && (ix_se as usize) < w_in
-                            {
-                                let idx = chan_base + (iy_se as usize) * w_in + (ix_se as usize);
-                                let v_se = in_v[idx];
-                                grad_in[idx] += go * se;
-                                d_ix += go * v_se * (iy - (iy_nw as f64));
-                                d_iy += go * v_se * (ix - (ix_nw as f64));
-                            }
-                        }
-
-                        grad_grid[g_base] = d_ix * dix_dgx;
-                        grad_grid[g_base + 1] = d_iy * diy_dgy;
-                    }
+            let go = grad_out.contiguous()?;
+            // f32 host data is read in place
+            let fast = crate::ops::with_f32_host(&go, |go| {
+                crate::ops::with_f32_host(&in_clone, |iv| {
+                    crate::ops::with_f32_host(&grid_clone, |gv| grid_backward(go, iv, gv, dims, align_corners, |x| x as f32))
+                })
+            })?;
+            let fast = match fast.transpose()? {
+                Some(r) => r.transpose()?.flatten(),
+                None => None,
+            };
+            let (gin, ggrid) = match fast {
+                Some((a, b)) => (CpuStorage::F32(a), CpuStorage::F32(b)),
+                None => {
+                    let (a, b) = grid_backward(&go.to_vec::<f64>()?, &in_clone.to_vec::<f64>()?, &grid_clone.to_vec::<f64>()?, dims, align_corners, |x| x);
+                    (CpuStorage::F64(a), CpuStorage::F64(b))
                 }
-            }
-
-            let gin_t = Tensor::from_slice_on(&grad_in, in_clone.shape(), &in_clone.device())?
-                .to_dtype(in_clone.dtype())?;
-            let ggrid_t =
-                Tensor::from_slice_on(&grad_grid, grid_clone.shape(), &grid_clone.device())?
-                    .to_dtype(grid_clone.dtype())?;
-            Ok(vec![Some(gin_t), Some(ggrid_t)])
+            };
+            let tensor = |data: CpuStorage, like: &Tensor| -> Result<Tensor> {
+                let layout = Layout::contiguous(like.shape().to_vec());
+                let data = if data.dtype() == like.dtype() { data } else { data.to_dtype(&layout, like.dtype())? };
+                Ok(Tensor::from_storage(Storage::new_cpu(data).to_device(&layout, &like.device())?, layout))
+            };
+            Ok(vec![Some(tensor(gin, &in_clone)?), Some(tensor(ggrid, &grid_clone)?)])
         },
     ))
+}
+
+/// The gradients of bilinear zero-padded sampling with respect to the input and the grid, one task per image. Each output
+/// pixel's four corners are worked out once, then the channels walk their planes in order (sums in `f64`, the same order as
+/// pixel by pixel).
+fn grid_backward<T: Copy + Into<f64> + Default + Send + Sync + 'static>(
+    go: &[T],
+    x: &[T],
+    grid: &[T],
+    [n, c, h_in, w_in, h_out, w_out]: [usize; 6],
+    align_corners: bool,
+    cast: impl Fn(f64) -> T + Sync + Send,
+) -> (Vec<T>, Vec<T>) {
+    let (plane, pixels) = (h_in * w_in, h_out * w_out);
+    let mut grad_in = vec![T::default(); n * c * plane];
+    let mut grad_grid = vec![T::default(); n * pixels * 2];
+    if pixels == 0 {
+        return (grad_in, grad_grid);
+    }
+    let image = |b: usize, gin: &mut [T], ggrid: &mut [T]| {
+        // per pixel: the in-bounds corners (their offset, input weight and the two coordinate derivatives' factors)
+        let mut corners: Vec<(usize, [(usize, f64, f64, f64); 4])> = Vec::with_capacity(pixels);
+        let mut scale: Vec<(f64, f64)> = Vec::with_capacity(pixels);
+        for at in grid[b * pixels * 2..][..pixels * 2].chunks_exact(2) {
+            let (ix, dx) = unnormalize_coord(at[0].into(), w_in, align_corners);
+            let (iy, dy) = unnormalize_coord(at[1].into(), h_in, align_corners);
+            let (x0, y0) = (corner_floor(ix), corner_floor(iy));
+            let (x1, y1) = (x0 + 1, y0 + 1);
+            let (l, r) = (ix - x0 as f64, x1 as f64 - ix);
+            let (t, bt) = (iy - y0 as f64, y1 as f64 - iy);
+            let four = [(x0, y0, r * bt, -bt, -r), (x1, y0, l * bt, bt, -l), (x0, y1, r * t, -t, r), (x1, y1, l * t, t, l)];
+            let (mut inside, mut used) = ([(0, 0.0, 0.0, 0.0); 4], 0);
+            for (cx, cy, w, kx, ky) in four {
+                if cy >= 0 && (cy as usize) < h_in && cx >= 0 && (cx as usize) < w_in {
+                    inside[used] = (cy as usize * w_in + cx as usize, w, kx, ky);
+                    used += 1;
+                }
+            }
+            corners.push((used, inside));
+            scale.push((dx, dy));
+        }
+        let mut d = vec![(0.0f64, 0.0f64); pixels];
+        let mut acc = vec![0.0f64; plane];
+        for ch in 0..c {
+            let (src, gy) = (&x[(b * c + ch) * plane..][..plane], &go[(b * c + ch) * pixels..][..pixels]);
+            acc.fill(0.0);
+            for ((&g, (used, inside)), d) in gy.iter().zip(&corners).zip(&mut d) {
+                let g: f64 = g.into();
+                for &(off, w, kx, ky) in &inside[..*used] {
+                    let v: f64 = src[off].into();
+                    acc[off] += g * w;
+                    d.0 += g * v * kx;
+                    d.1 += g * v * ky;
+                }
+            }
+            for (o, &a) in gin[ch * plane..][..plane].iter_mut().zip(&acc) {
+                *o = cast(a);
+            }
+        }
+        for ((o, &(a, b)), &(sx, sy)) in ggrid.chunks_exact_mut(2).zip(&d).zip(&scale) {
+            o[0] = cast(a * sx);
+            o[1] = cast(b * sy);
+        }
+    };
+    #[cfg(feature = "rayon")]
+    {
+        use rayon::prelude::*;
+        grad_in.par_chunks_mut((c * plane).max(1)).zip(grad_grid.par_chunks_mut(pixels * 2)).enumerate().for_each(|(b, (gin, ggrid))| image(b, gin, ggrid));
+    }
+    #[cfg(not(feature = "rayon"))]
+    for (b, (gin, ggrid)) in grad_in.chunks_mut((c * plane).max(1)).zip(grad_grid.chunks_mut(pixels * 2)).enumerate() {
+        image(b, gin, ggrid);
+    }
+    (grad_in, grad_grid)
 }
 
 /// Mask R-CNN differentiable **RoI Align** (`roi_align`, He et al. 2017):

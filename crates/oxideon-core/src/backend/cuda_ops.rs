@@ -1109,6 +1109,7 @@ impl super::Storage {
     /// the dtype and device; items are `(param, its layout, grad, its layout, m, v, bias correction 1, 2)`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn cuda_adam_multi(items: &[(&super::Storage, &Layout, &super::Storage, &Layout, &super::Storage, &super::Storage, f64, f64)], lr: f64, beta1: f64, beta2: f64, eps: f64, weight_decay: f64, decoupled: bool) -> Result<()> {
+        items.iter().for_each(|item| item.0.mark_edited());
         #[repr(C)]
         #[derive(Clone, Copy, Default)]
         struct Item {
@@ -1161,6 +1162,7 @@ impl super::Storage {
     /// passed [`Storage::cuda_sgd_multi_ok`]. Without momentum the kernel never reads the buffer slot.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn cuda_sgd_multi(items: &[(&super::Storage, &Layout, &super::Storage, &Layout, Option<&super::Storage>, bool)], lr: f64, weight_decay: f64, momentum: f64, dampening: f64, nesterov: bool) -> Result<()> {
+        items.iter().for_each(|item| item.0.mark_edited());
         #[repr(C)]
         #[derive(Clone, Copy, Default)]
         struct Item {
@@ -1319,6 +1321,7 @@ impl super::Storage {
     /// In-place fused SGD step on CUDA storages (see [`CudaStorage::sgd_step_gpu`]); `false` when it does not apply.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn cuda_sgd_step(&self, p_layout: &Layout, g: &super::Storage, g_layout: &Layout, buf: &super::Storage, lr: f64, weight_decay: f64, momentum: f64, dampening: f64, nesterov: bool, first: bool) -> bool {
+        self.mark_edited();
         if self.ptr_eq(g) || self.ptr_eq(buf) || (momentum != 0.0 && g.ptr_eq(buf)) {
             return false;
         }

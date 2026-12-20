@@ -1,5 +1,137 @@
 # Changelog
 
+## 0.2.0 - 2026-12-20
+
+### Behaviour changes (all match the reference library, torch 2.15)
+- `clamp(min > max)` returns `max` (it raised); `logit(eps > 0.5)` no longer panics; a NaN clamp bound is an error.
+- `ldexp`, `frexp`, `nextafter` carry gradients (`nextafter`: 1 for `x` where it differs from `other`, 0 for `other`); `pinverse(rcond=)` is honoured.
+- Small dtypes keep their dtype: scalar operands on bf16 / i8 / i16 (`add`, `floor_divide`, ...), `heaviside`, `ldexp` on half, bit shifts (computed wide, wrapped to the dtype). `cumsum` / `cumprod` of small ints give int64, `logsumexp` of ints gives float32, `cov` / `corrcoef` of ints use float means, `trunc` / `softsign` / `xlogy` on ints no longer truncate.
+- `heaviside(nan, v)` is 0; `hinge_embedding_loss` uses the reference formula; `F.softmax` / `log_softmax` / `softmin` take `dim=None` (legacy implicit dim) and `dtype`; the `F.*` activations accept `inplace`.
+- `HuberLoss(reduction, delta)` and `ReduceLROnPlateau(..., cooldown, min_lr, ...)` use the reference argument order; `PReLU`, `ConvTranspose1/2/3d`, `Bilinear`, `AdaptiveLogSoftmaxWithLoss` take `device=` / `dtype=`; `searchsorted(seq, python_number)` and `unravel_index(idx, int)` work; `import oxideon.nn.init` works.
+- `sqrt`, `rsqrt`, `relu`, `reciprocal`, `expm1` backward read the output (as the reference), so editing the input in place after the forward pass is allowed.
+- Fixed: `ComplexTensor.numpy()` turned an infinite imaginary part into a NaN real part; `tensordot` / `inner` on empty operands raised; the CUDA sort / topk key ordered `-0.0` before `+0.0` and negative NaN first.
+- `hardtanh` / `relu6` keep integer dtypes (float bounds truncate toward zero; they returned float32 and `inplace=True` raised); `Tensor.hardshrink` keeps NaN like `F.hardshrink`.
+- Accuracy: `elu` / `selu` / `celu` use an accurate `expm1` (tiny negative inputs no longer round to 0; worst error now equals the reference), `sin` / `cos` worst 1.1 half-ulp (reference 1.09), `ln` 1.1.
+- `median` / `nanmedian` / `logsumexp` of an empty input give a zero gradient (the result was detached: `backward()` raised).
+- Indexing: a boolean mask whose shape does not match the dims it covers raises (after `...` a short mask silently picked a subset); `x[..]= v` with `...` between index arrays writes the same positions `x[..]` reads.
+- `where(cond, bool_tensor, int)` gives int64 (the scalar was cast to bool: 300 became `True`); `expand` / `repeat_interleave` past 2^31 elements raise (materializing the view aborted the process).
+- `nn.Conv*` with `padding="same"` and reflect / replicate / circular `padding_mode` padded zeros; `ConvTranspose1d` takes 1-tuples; fractional max pooling honours `_random_samples` (it ignored them) and the modules keep them in the `state_dict`.
+- `linalg`: empty batches give empty results instead of raising; `solve` broadcasts a vector right-hand side over a batched `A`; `lu` takes rectangular matrices; `lu_solve` has `adjoint=`; `householder_product` takes batches; `matrix_power(x, 0)` gives zero gradients.
+- An integer scalar outside an integer tensor's dtype wraps into it first, for every integer op: comparisons, `&`, `|`, `^`, `//`, `%`, `fmod` and the method forms (`uint8_tensor > -3` compares with 253, `x % 300` uses 44). It used to saturate (`x & -3` was 0) or raise OverflowError (`x.add(-3)`, `x % 300`) depending on the path.
+- Integer arithmetic stays exact: `int_tensor ** n` uses the exact integer kernel (`int32 ** 300` gave -1; an overflow now raises like tensor ** tensor, and `** -1` raises instead of giving 0), int64 `+ k`, `* k` and `clamp` keep the bits past 2^53 (`(2**62 + 1) + 1` gave 2**62), and integer `@` wraps like the reference (int32 overflow saturated, int64 lost bits through float64). A Python int scalar past 2^53 is still rounded on the way in.
+- `optimizer.state[param]` of the native SGD / Adam / AdamW gives the step and moment buffers, and writing, replacing or clearing them takes effect; it was always empty.
+- `Tensor.diagonal` / `ox.diagonal` return a view, as in the reference library: `x.diagonal().add_(eps)` and `x.diagonal().fill_(0)` change `x` (a gathered copy silently dropped every in-place write). Its backward is differentiable, so second derivatives through `diagonal` work. Complex input keeps the copy.
+- `Tensor.scatter_` and `scatter_add_` exist (they raised AttributeError); `copy_` broadcasts a smaller source to the target, as in the reference library (`x[:, 1:3].copy_(row)` raised a shape mismatch).
+- Fixed: `zero_`, `fill_`, `masked_fill_` and `copy_` on a tensor inside the autograd graph kept the old history, so the overwritten elements still passed their gradient on (`y = x * 1; y.zero_()` gave `x.grad` = the full gradient; the reference gives 0). They now cut it, and `copy_` sends its gradient to the source. Known limit, unchanged: an in-place write on a *view* of a graph tensor does not update the base's history (a warning says so).
+- Fixed: `renorm` gave a NaN gradient for every all-zero sub-tensor (the root of a zero sum has an infinite slope, and the unused branch's zero gradient times it was NaN). `det` of a singular matrix raised "singular matrix" in its backward; the gradient is now the cofactor matrix (from the SVD) as in the reference library. It is not differentiable a second time for a singular input.
+- Fixed: `log_softmax` (and so `nll_loss` / `cross_entropy` through it) had no second derivative on the last axis: its backward used the saved output as a constant, so `hessian`, `hvp`, `vhp` and gradient penalties raised "does not require grad" or returned a wrong Hessian. The backward now recomputes the output when gradients are enabled.
+- Faster: `bucketize` is searched natively (2.5 ms to 0.26 ms for 20K queries against 100K boundaries); `lerp` and `addcmul` on same-shape float tensors without a recorded graph run in one pass (72 to 10 us and 66 to 7 us at 256x512), and `nan_to_num` uses the warm worker pool from 64K elements.
+- `clip_grad_norm_`'s result answers `.detach()`, `.cpu()`, `.float()`, `.to(...)` like the tensor the reference library returns; `PackedSequence.batch_sizes` and the lengths `pad_packed_sequence` returns are int64 tensors (they were Python lists, so `packed.batch_sizes.max()` / `lengths.tolist()` failed).
+- Faster small-tensor calls: `x[idx]` with a 1-D integer tensor is a native row gather (16 to 1 us), `x[i, j] = scalar` fills directly (9 to 4 us), `cross_entropy` checks its class indices with one native `min` (19 to 8 us), and `from_numpy` reads the dtype from `kind` / `itemsize` instead of numpy's slow `dtype.name`.
+- CUDA integer matmul: an `i32` overflow now wraps like the CPU's integer GEMM (the kernel still clamped it to `INT_MIN`, a leftover of the old float-accumulating CPU path).
+- wgpu (what `'cuda'` means from Python) stores one `f32` per element, so it now raises when an integer or `f64` tensor or result holds a value `f32` cannot represent exactly, and for any `c128` tensor. These changed silently: `i32` max came back negative, `f64` 0.1 came back rounded and 1e300 as `inf`, and `c128` lost its imaginary part.
+- Faster decompositions: the `f64` loops of QR, SVD and `eigh` use AVX2 + FMA when present, QR works column-major, the parallel Jacobi SVD rotates blocks of columns per thread, and `lstsq` runs one SVD instead of two without gradients. `torch`-style signs of a differentiable `qr` now come from the same Householder kernel.
+- Gradients of `x / y`, `atan2` and `hypot` at very small or large magnitudes: they were `0`, `inf` or `nan`, and `atan2`'s were 50 times too small at `(1e-7, 1e-7)`.
+- `scalar / tensor` is correctly rounded (it was up to 1 ulp off); faster `huber_loss` / `smooth_l1_loss` gradients.
+- Faster gradients through `roll`.
+- Faster average pooling of small inputs.
+- **Changed:** `fft.fft`, `fft.fft2` and `fft.fftn` read a real input as a real signal at any shape. A last dimension of
+  size 2 used to be read as (real, imag) pairs, with no error. To transform complex data held as pairs, pass
+  `fft.view_as_complex(pairs)` or a c64 / c128 tensor. Inverse and Hermitian transforms still read pairs.
+- `fft` transforms no longer drop the imaginary part of a complex NumPy array.
+- Faster class-weighted `cross_entropy` and `binary_cross_entropy_with_logits`.
+- Faster `GRUCell` and `LSTMCell`, and faster `pairwise_distance`.
+- Faster adaptive average pooling and `interpolate(mode="area")` when the size divides evenly.
+- Faster in-place ops and `copy_` on large tensors, and much faster writes into slices (`x[:n] = y`).
+- Much faster `x[idx] = values` with a 1-D integer tensor index, and faster 1-D `index_add` / `index_copy`.
+- Faster integer `pow` on large tensors.
+- Faster `hardswish`, `hardsigmoid`, `softshrink` and `hardshrink` on CPUs with AVX2.
+- Faster `where` and `masked_fill` with broadcast or strided operands.
+- Faster broadcast comparisons and bitwise ops (e.g. `row < column` attention masks).
+- Faster `stack` of many small tensors.
+- `Tensor.unbind` no longer copies the whole tensor to read one dimension.
+- Faster AMSGrad and plain RMSprop steps, and faster `scatter` / `scatter_add` index validation.
+- `binary_cross_entropy_with_logits`: the gradient at a logit of exactly 0 was `-t` instead of `sigmoid(0) - t` (twice too large for `t = 1`, half missing for `t = 0`).
+- `std` with gradients no longer returns `inf` or 0 (and a zero gradient) for values around 1e20 or 1e-25.
+- Faster gradients through `pad` (256x512 by one row and column: 330 us before).
+- Faster `scalar - tensor`, `dot`, `rand` (same values for a given seed), `take` and small `adaptive_max_pool`.
+- Faster small `conv3d` / `conv_transpose3d` (the 2-D convolution path now starts at 2^18 multiply-adds instead of 2^22).
+- Faster `fmod` / `remainder` / `floor_divide` (still exact), `bernoulli` (same values for a given seed), `rot90`, transposed copies and `nansum`.
+- Faster `erf`, `hypot`, `fft2` (and `fft` on strided input) and training-mode `batch_norm`.
+- Faster `scatter` / `scatter_add` / `index_copy` (one typed walk with inlined combines) and `block_diag` (two `cat`s, any dtype).
+- `full` rounded `int64` fill values above 2^53 and raised for `dtype=bool`; float and bool fills are now a single pass.
+- `linalg.lstsq` with a tall matrix and a 1-D right-hand side raised while computing the residuals; complex residuals are now `|r|^2`.
+- `linalg.lu` / `lu_factor` are differentiable for rectangular matrices too.
+- `logsumexp` over the last axis splits into ~8K-element blocks across the threads (32K blocks kept 256x512 on 4 of 16 threads): 86 -> 35 us, the reference takes 42; `frac` on float32 is one fused pass (~32 -> ~22 us).
+- `cat` of tensors with one dtype and rank calls the native kernel directly (the Python checks cost as much as the copy), and a big `cat(dim=0)` copies in 16K-element pieces across the threads: a 256x512 pair 25 -> 9.4 us, the reference takes 14.7.
+- `sqrt` and `reciprocal` (divider-bound, not memory-bound) use the threads from 96K elements, `1 / x` is one pass, and `reciprocal` calls the kernel directly: 256x512 `sqrt` 23 -> 14.5 us, `reciprocal` 40 -> 17 us, `1 / x` 39 -> 24 us.
+- CPU pool: default 1 GiB, `ox.set_cpu_pool_limit_mb()` / `get_cpu_pool_limit_mb()` / `OXIDEON_POOL_MB`.
+
+### Performance (CPU, 256 x 512 f32, vs the previous build)
+- `floor` / `ceil` / `round` 6-12x (AVX2 `vroundps`; the scalar form was a libm call per element), `trunc` / `frac` likewise, `hardshrink` 11x, `prod` 10x.
+- `log` / `log2` / `log10` / `sin` / `cos` are AVX2 kernels (2-3x), `elu` / `selu` / `celu` one pass with their own backward (about 4x, 3x faster than the reference).
+- f32 comparisons (`==`, `<`, ...) 5-10x, bool sums / `count_nonzero` / `all` / `any` 4-20x, `nonzero` / `argwhere` 8x, `softmax` / `log_softmax` along the last axis 2.5-4x on 64K+ elements.
+- Overlapping or padded average pooling on f32 is one row-wise kernel (stride-1 3x3 12x, `(5, 1)` 14x+, both under the reference's time); `local_response_norm` uses it (7x); `logsumexp` over several dims is one pass.
+- Element-wise ops on large transposed / permuted f32, f64, i32 and i64 inputs 2-3x (a tiled copy first, instead of a cache miss per element); `ints * 3` and `ints + 3` 10x; `logaddexp` / `logaddexp2` one pass for f32 without a gradient (10x on small tensors).
+- `x @ w` for up to 8 rows against a big matrix (single-token / small-batch inference, 4096 x 4096) 3-4x in the default mode: it reads `w` once through the f64 dot kernel instead of re-packing it per 48-deep chain.
+- Pointwise (1x1, stride 1) `conv2d` is one product per image with no unfolding (256 -> 64 channels at 56 x 56: 2.8x); attention decode `p @ v` 2x.
+- `asin` / `acos` / `atan` on f32 5x (AVX2, evaluated in f64 with one division and rounded once, so still correctly rounded apart from near-ties); a vector against a vector through `matmul` / `tensordot` (`[1, K] @ [K, 1]`, K = 2M) 30x: the skinny kernel read its left operand one element at a time and ran a single dot on one thread.
+- `where(cond)` (one-argument) 3x: the per-dimension index vectors are written in one parallel pass instead of two strided copies; `nextafter` on f32 8x (parallel).
+- `log1p`, `expm1`, `tan` and `atan2` on f32 3x (AVX2 with f64 arithmetic inside and one final rounding, so results stay correctly rounded apart from near-ties).
+- f32 `erf` and `erfc` 3-4x, `atanh` 4x, `logit` 2x, `pow` 2x (still correctly rounded), flat `unique_consecutive` 5x.
+- Element-wise ops on strided f32 views (the halves `chunk` returns, a `narrow` of the last dimension) 3-7x: they are compacted and run through the vector kernels. `isnan` / `isinf` / `isfinite` on any strided view about 10x.
+- `ctc_loss`: samples run in parallel, and the backward recursion is skipped when no gradient is wanted.
+- Backward of `cross_entropy` (small batches) 6x and of `amax` / `amin` over trailing axes about 4x.
+- `logsigmoid`: one fused pass instead of three ops.
+- `prod` along an axis of an f64 tensor runs on the parallel kernel f32 uses (it was one thread over a copy).
+- `conv3d` forward about 2x: the kernel-depth taps run as input channels of one 2-D convolution.
+- Grouped convolution with up to 8 input channels per group runs on the direct depthwise kernel (ResNeXt-style 32 groups was one `conv2d` per group); strided depthwise and grouped convolution is vectorized.
+- `rand`, `randint`, `randperm` and `bernoulli` draw NumPy's MT19937 stream in Rust (same values for the same seed).
+- Fixed `randint(high, size)`: it returned one number in `[high, size)` instead of `size` numbers below `high`.
+- `repeat` / `tile` and their gradients use a direct row kernel.
+- `grid_sample` backward runs one task per image and reads f32 data in place.
+- `nn.RNN` runs each layer as one Rust kernel, as `LSTM` and `GRU` do.
+- `distributions`: `Categorical(logits=...).logits` was off by each row's maximum; masked (`-inf`) or very confident
+  logits gave `nan` from `log_prob`, `entropy` and their gradients; `kl_divergence` for Bernoulli, Categorical,
+  one-hot, Uniform, Laplace and Exponential pairs, `Bernoulli.entropy` and `OneHotCategorical` sent no gradient.
+- `Categorical.log_prob` 400x (it built a one-hot matrix); `Normal` `sample` and `log_prob` faster, same seeded values.
+- `linalg`: `cholesky`, `solve` and `inv` work in blocks (4x / 2x / 2x at 1024 x 1024); `svdvals`, `eigvalsh` and what
+  uses them (`matrix_rank`, the spectral and nuclear norms) skip the vectors when no gradient needs them.
+- Gradients of views (`split`, `chunk`, `unbind`, `x[:, t]`, `flip`) are added into one buffer: a loop over the steps of a
+  sequence cost a whole-sequence gradient per step.
+- LU (`det`, `solve`, `inv`, `lu_factor`) splits recursively.
+- `oxideon-core` builds again without the `rayon` feature (the WebAssembly build did not compile).
+- `scatter` / `scatter_add` run in parallel along every axis and for a smaller index; the gradient of a constant `pad` is a view.
+- `embedding_bag(mode="max")` runs natively, and a NaN in a bag gives NaN (it gave 0).
+- `diag_embed` runs natively with a gradient and for float64 (it fell back to zeros + `scatter`), `kron`'s gradient is a matrix-vector product per input, `x[i, j]` with integer tensors on the leading dimensions is one native row gather, and `x[:, i]` (one integer tensor among full slices) is a native `index_select` (it went through NumPy: 58 → 20 µs).
+- `linalg.qr` applies its Householder reflections in blocks of 32 as two matrix products (LAPACK's `dgeqrf`) and reuses its work buffers instead of faulting in fresh pages each call: 256 × 256 2.98 → 1.19 ms, 512 × 512 10.9 → 6.4 ms, 1024 × 256 6.9 → 4.9 ms.
+- float64 `matmul` shares out its output in blocks across threads as float32 does, and recycles its output buffer (2048 × 32 × 256: 448 → 109 µs; 4096 × 64 × 4096: 19.3 → 6.1 ms; 256³: 195 → 93 µs); a small output over a deep inner dimension, in either dtype, is split along that dimension across threads (32 × 8192 × 32: float32 148 → 40 µs, float64 265 → 60 µs).
+- `svd` / `svdvals` / `lstsq` of a tall matrix (at least twice as many rows as columns) rotate the `R` of its QR factorization instead of the matrix itself: the same rotations on shorter columns, same relative accuracy (1024 × 256: `svd` 29.2 → 18.9 ms, `svdvals` 22.3 → 15.8 ms, `lstsq` 28.6 → 18.6 ms; 2000 × 50: `svdvals` 3.2 → 1.5 ms).
+- The LU factorization behind `lu_factor` / `solve` / `det` / `inv` shares each trailing update out in bands of rows across threads (the matrix-product library's own threads did no better than one at these sizes): float64 512 × 512 `lu_factor` 1.79 → 1.45 ms, `det` 2.18 → 1.85 ms. `det` / `slogdet` then factor their own copy of the input in place instead of copying it again, `solve` / `inv` hand their work buffer back to the pool and keep a float64 result's buffer, and `lu_factor` / `ldl_factor` keep theirs (each a fresh 8 MB for 1024 × 1024): float64 `det` 512 1.85 → 1.13 ms, 1024 8.75 → 6.31 ms; `lu_factor` 1024 7.34 → 6.26 ms; `inv` 1024 18.4 → 15.9 ms.
+- Small float64 `matmul` uses the matrix-product kernel from 16 × 16 × 16 up (it ran plain loops to 64 × 64 × 64), on this thread below 256K products (the kernel library's own threads cost about 100 µs to start) and on the warm block grid from there: 64 × 64 `a @ a.mT` 141 → 10 µs, `a @ a` 38 → 8 µs; 32 × 32 `a @ a.mT` 21.6 → 3.0 µs.
+- `cholesky` shares its block updates below 4M products and its row solves out in bands of rows on the warm threads (they ran on one thread, or on cold ones), and keeps a float64 result's buffer: float64 128 × 128 78 → 63 µs, 256 × 256 299 → 210 µs; float32 256 × 256 307 → 229 µs.
+- `scaled_dot_product_attention` on the CPU without gradients, mask or `is_causal` (float32, any non-negative strides, so heads from a transposed `[B, L, H, D]` too) works by blocks of 64 query rows of one head on the warm threads, the block's scores and weights staying in cache, with the same matrix-product chains and softmax rows as before: 64 × 512 × 64 10.6 → 7.6 ms (the reference 8.6), ahead of the reference from 4 × 12 × 128 × 64 to 1 × 1 × 4096 × 64.
+- `gelu`, `silu` and `sigmoid` on the CPU return zero where their result was a subnormal float (below 1.2e-38, as the reference library does): the gelu exponential is zero below -80 and the sigmoid's below -87. A subnormal value costs a microcode assist in every later operation on it, so `gelu(linear(x))` forward and backward on pre-activations of scale ~30 took 14.9 ms (the reference 3.6); now 3.1 ms. `silu(linear(x))` 5.9 → 3.7 ms. Normal-range tail values keep their accuracy; the flushed ones are below 1e-34.
+- A float matrix product whose operand is broadcast along a row or column (the gradient of a `.sum()` loss is a scalar expanded to the output shape) copies that operand into a pooled buffer before the GEMM: 256 × 1024 @ 1024 × 1024 with an expanded scalar 1024 → 751 µs (contiguous 767), so `linear(...).sum().backward()` is level with the reference.
+- A leaf's `.grad` is added to in place on an accumulating backward (float CPU, no `create_graph`) when nothing else holds that gradient or its buffer, as the reference library's `grad += new`; it was a new parameter-sized buffer each time. A 30000 × 256 embedding's forward + backward with accumulation 2314 → 2153 µs (the reference 2099). A gradient shared with another leaf (`a + b`) or held by the caller still gets the out-of-place sum.
+- `solve_triangular` / `triangular_solve` use the blocked row substitution of the LU solve (now one helper for both): column tiles in parallel, the diagonal blocks row by row and the rows past them in one matrix product. The element-wise version walked a column of the right-hand side per term: 1024 × 1024 with 1024 right-hand sides 1.10 s → 5.9 ms (the reference 4.2), 512 85 → 1.0 ms, 256 4.5 → 0.23 ms. A contiguous host matrix is read in place (float64) or through a pooled copy (float32) instead of a fresh copy per call, which was most of a few-column solve: 512 × 512 with 4 columns 0.60 → 0.065 ms (the reference 0.054), 1024 2.3 → 0.24 ms.
+- `linalg.lstsq` of a real host matrix with at least as many rows as columns solves through `A = QR` (`R^-1 Q^T B`, in Rust, applying the block reflectors to `B` without forming `Q`) when `||R||_F ||R^-1||_F < 1 / rcond` proves that the SVD path would keep every singular value (so both give the same solution, and the rank is n); `singular_values` are then computed on first access. 64 × 64 1.13 → 0.063 ms (the reference 0.074), 256 × 256 13.2 → 1.15 ms (1.21), 512 × 512 76.6 → 5.3 ms (4.6), 2000 × 50 2.9 → 0.72 ms (0.60).
+- `linalg.solve` with fewer than 64 right-hand sides (n ≥ 128) uses the blocked substitution too: row by row, 16 columns of a 1024 × 1024 system took 3.8 ms on top of the 6.6 ms factorization. float64 with 16 right-hand sides: 1024 10.4 → 7.1 ms, 512 2.05 → 1.46 ms, 256 0.54 → 0.36 ms.
+- Fixed: `F.pairwise_distance` (and `triplet_margin_loss`, which uses it) gave a NaN gradient where the distance is exactly 0 (sqrt of the summed squares, or the p-th root of the summed powers, sends inf × 0 into the backward); the reference gives 0. It now ends in the norm, whose backward is 0 there, and same-shape float32 at p = 2 runs a fused Rust pass with the same masked backward (speed unchanged: memory bound, level with torch).
+- `F.logsigmoid` (float32) backward is one fused pass (negation, vectorized sigmoid and product; three full-size passes before), same values. 1024 × 1024 forward + backward: 661 → 597 µs (torch 538); with a `.sum()` loss 568 µs (torch 601).
+- `F.rms_norm` / `nn.RMSNorm` (float32, last axis) run as one fused pass, forward and backward (the layer norm's one-pass backward without its mean term); the composed form took five passes. 64 × 128 × 512 forward + backward: 8875 → 1603 µs (torch 8994); 8 × 512 × 4096: 7991 µs (torch 39150). Also exposed in Rust as `nn::functional_ext::rms_norm`.
+- Stride-2 `conv2d` on the CPU (float32, the default precision modes, output channels a multiple of 4, AVX2): a direct kernel. Each image is copied once into zero-padded even / odd column planes, so every tap reads a contiguous run, and 4 output channels × 16 columns accumulate in registers; im2col copied the input `kh·kw/4` times and multiplied thin tiles. 16 × 16 × 64 × 64 → 32 channels: 4 × 4 kernel 1052 → 447 µs (torch 486), 3 × 3 607 → 311 µs (torch 339); 16 × 3 × 128 × 128 → 64, 7 × 7: 3210 → 1771 µs (torch 2505); the stride-2 `conv_transpose2d` input gradient 1088 → 475 µs (torch 503). The remaining stride-2 im2col cases copy their column rows in pairs instead of one element at a time. `Highest` precision keeps the f64 GEMM route.
+- `conv_transpose2d` has its own backward: the input gradient is the forward `conv2d` of the output gradient (the direct kernels) instead of a matrix product through the gradient's column matrix, which is now built only when the weight needs a gradient. 16 × 32 × 32 × 32 → 16 channels, 4 × 4 stride 2, forward + backward to the input: 1908 → 1442 µs (torch 1514); to the input and the weight 2615 → 2567 µs (torch 2245; the weight gradient is a matrix product near the CPU's peak).
+- `scatter_add` / `scatter` range-check the index while writing instead of in a separate pass over it (a bad index still raises the same error), and split a few wide rows into 16-column strips across the threads (the floor was 64, so one row block of 256 columns ran on 4 tasks). Row scatter of 8192 × 256 into 1024 rows: 1561 → 1230 µs (torch 1213).
+- `huber_loss` / `smooth_l1_loss` (float32 mean / sum) sum per-element values in blocks with the SIMD f64 summer on the warm workers (as L1 / MSE do), with a branch-free select that gives the same values bit for bit; one serial f64 chain over a mispredicted branch took 1.9× the reference. 1024 × 1024: 157 → 38 µs (torch 80).
+- `gather` along the last axis below 16384 indices reads one source row per output row; it divided per element. 1024 × 8 picks from 1024 × 1024: 25 → 8.7 µs (torch 9.3).
+- `F.nll_loss` on a float32 `[N, C]` input with an int64 target (mean / sum, no weight) skips `ignore_index` inside the native pass; it scanned a numpy copy of the target for it first. 1024 × 100: 10.3 → 7.9 µs (torch 6.7).
+- `F.normalize(x, p=2)` runs the fused Rust kernel (it was three tensor ops), and that kernel (also behind `Tensor::normalize`, the cosine layers and losses) now scales whole-row blocks by each row's reciprocal norm on the warm workers into a pooled buffer; a rayon task per row with a division per element had made it 14× slower than the composite. float32 rows, µs: 256 × 512 27 → 11, 4096 × 128 46 → 28, 64 × 4096 36 → 13 (torch 20 / 37 / 24).
+- Average pooling with non-overlapping windows 4 or more wide (`avg_pool1d/2d/3d`, and `adaptive_avg_pool*d` when the sizes divide) reads each window's run contiguously, with the same additions in the same order (bit-identical results); it read every k-th element. 16 × 32 × 56 × 56: 8 × 8 windows (`adaptive_avg_pool2d(x, 7)`) 220 → 126 µs, 14 × 14 185 → 78 µs, 4 × 4 128 → 95 µs.
+- `linalg.qr(A, mode="r")` computes `R` without forming `Q` when no gradient is needed (the reduced factorization was computed and `Q` thrown away): 512 × 512 6.6 → 4.2 ms, 256 × 256 1.18 → 0.72 ms, 64 × 64 53 → 38 µs. Rank-deficient or ill-conditioned matrices take the SVD path as before.
+- `Tensor.numpy()` of a large tensor fills a recycled buffer (4 MB: 0.61 ms → 0.025 ms; a transposed view 1.25 ms → 0.13 ms), and `tensor(ndarray)` no longer copies an array that already has the target dtype before its own copy (4 MB: 0.80 ms → 0.03 ms).
+- `frexp` 10x, `ldexp` 5x (f32), `erfinv` 2x (one refinement step where one is enough), LU factorization of rectangular and large matrices 3-6x (the blocked factorization `det` / `solve` use).
+
 ## 0.1.1 - 2026-11-26
 
 ### Added

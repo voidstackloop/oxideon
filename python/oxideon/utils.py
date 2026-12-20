@@ -110,9 +110,13 @@ def _total_grad_norm(grads, norm_type: float) -> float:
     if fused is not None:
         return fused if inf else fused ** (1.0 / norm_type)
     by_dev = {}
+    squares = []  # host L2 partials: one native pass each (abs, multiply, sum was three, and overflowed at |g| ~ 1e19)
     for g in grads:
         if str(g.dtype) in ("f16", "bf16"):
             g = g.to_dtype("f32")
+        if norm_type == 2.0 and str(g.dtype) in ("f32", "f64") and str(g.device).startswith("cpu"):
+            squares.append(float(g.norm().item()) ** 2)
+            continue
         a = g.abs()
         if inf:
             part = a.max()
@@ -123,7 +127,7 @@ def _total_grad_norm(grads, norm_type: float) -> float:
         else:
             part = a.powf(norm_type).sum()
         by_dev.setdefault(str(g.device), []).append(part)
-    vals = []
+    vals = squares
     for dev, parts in by_dev.items():
         if dev.startswith("cpu"):
             vals.extend(float(p.item()) for p in parts)
@@ -141,6 +145,15 @@ class _Norm(float):
 
     def item(self) -> float:
         return float(self)
+
+    # the tensor methods training scripts call on the norm (`norm.detach()`, `.cpu()`, `.float()`, `.to(device)`)
+    def detach(self) -> "_Norm":
+        return self
+
+    cpu = clone = float = double = detach
+
+    def to(self, *args: Any, **kwargs: Any) -> "_Norm":
+        return self
 
 
 def clip_grad_norm_(

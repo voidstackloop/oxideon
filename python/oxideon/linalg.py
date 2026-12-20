@@ -19,6 +19,43 @@ EigResult = namedtuple("EigResult", ["eigenvalues", "eigenvectors"])
 LstsqResult = namedtuple("LstsqResult", ["solution", "residuals", "rank", "singular_values"])
 
 
+class _LstsqLazySV(LstsqResult):
+    """`LstsqResult` whose `singular_values` are computed (by `svdvals`) on first access: the QR path of `lstsq` needs none,
+    and the singular values cost most of the SVD it replaces."""
+
+    def __new__(cls, solution, residuals, rank, a):
+        self = super().__new__(cls, solution, residuals, rank, None)
+        self._a = a
+        return self
+
+    @property
+    def singular_values(self):
+        if "_s" not in self.__dict__:
+            self._s = svdvals(self._a)
+        return self._s
+
+    def __iter__(self):
+        return iter((self.solution, self.residuals, self.rank, self.singular_values))
+
+    def __getitem__(self, i):
+        return tuple(self)[i]
+
+    def __repr__(self):
+        return f"LstsqResult(solution={self.solution!r}, residuals={self.residuals!r}, rank={self.rank!r}, singular_values={self.singular_values!r})"
+
+
+def _lstsq_qr(A: Tensor, B: Tensor, rcond: float):
+    """The least-squares solution of a real host `A` (m >= n > 0) through A = QR, or `None` when it may differ from the SVD
+    path's: R^-1 Q^T B equals the SVD solution whenever that keeps every singular value, which ||R||_F ||R^-1||_F < 1 / rcond
+    proves (it bounds cond_2(A) = cond_2(R) from above). Computed in Rust without forming Q; about 10x faster than the SVD."""
+    m, n = A.shape[-2], A.shape[-1]
+    if not (m >= n > 0) or str(A.dtype) not in ("f32", "f64") or str(B.dtype) != str(A.dtype) or str(A.device) != "cpu":
+        return None
+    from .oxideon import _lstsq_qr
+    sol = _lstsq_qr(A, B.unsqueeze(-1) if B.ndim == 1 else B, float(rcond))
+    return sol.squeeze(-1) if sol is not None and B.ndim == 1 else sol
+
+
 def _to_np(x: Any) -> np.ndarray:
     if isinstance(x, Tensor):
         return x.to_numpy()
@@ -310,8 +347,12 @@ def qr(A: Tensor, mode: str = "reduced", *, out: Optional[Tuple[Tensor, Tensor]]
     differentiable Householder QR when `A` requires grad (reduced, m >= n), otherwise by LAPACK-convention Householder
     reflections (any shape)."""
     if mode == "r":
-        # only R, with an empty Q, as in the reference library
-        r = qr(A, "reduced").R
+        # only R, with an empty Q, as in the reference library (computed without Q when no gradient is needed)
+        if isinstance(A, Tensor) and not A.requires_grad and not str(A.dtype).startswith("c"):
+            from .oxideon import _qr_r
+            r = _qr_r(A)
+        else:
+            r = qr(A, "reduced").R
         return QRResult(from_numpy(np.empty((0,), dtype=r.to_numpy().dtype)), r)
     if mode not in ("reduced", "complete", "economic"):
         raise ValueError(f"unsupported qr mode {mode!r} (expected 'reduced', 'complete', 'r' or 'economic')")
@@ -329,21 +370,6 @@ def qr(A: Tensor, mode: str = "reduced", *, out: Optional[Tuple[Tensor, Tensor]]
     else:
         from .oxideon import _qr
         q, r = _qr(A, mode == "complete")
-    if mode in ("reduced", "economic") and A.requires_grad:
-        # A = (Q D)(D R) for any diagonal D of +-1: align the differentiable factors with the LAPACK signs the
-        # gradient-free path (and the reference library) returns. A square input used to come back with the last
-        # column of Q and row of R negated whenever it required grad (the Householder path also reflects the last
-        # column, LAPACK does not).
-        from .oxideon import _qr
-        r_ref = _qr(A.detach(), False)[1].to_numpy()
-        k = min(int(A.shape[-2]), int(A.shape[-1]))
-        d_ref = np.sign(np.diagonal(r_ref, axis1=-2, axis2=-1)[..., :k])
-        d_now = np.sign(np.diagonal(r.detach().to_numpy(), axis1=-2, axis2=-1)[..., :k])
-        flip = np.where((d_ref != 0) & (d_now != 0) & (d_ref != d_now), -1.0, 1.0)
-        if np.any(flip < 0):
-            dt = str(q.dtype)
-            q = q * from_numpy(_contig(flip[..., None, :])).to_dtype(dt)
-            r = r * from_numpy(_contig(flip[..., :, None])).to_dtype(dt)
     if out is not None:
         out[0].zero_()
         out[0].add_(q)
@@ -554,23 +580,20 @@ def solve(A: Tensor, B: Tensor, *, left: bool = True, out: Optional[Tensor] = No
     """Solves a system of linear equations A X = B (or X A = B if left=False)."""
     if isinstance(A, Tensor) and isinstance(B, Tensor):
         vec = B.ndim == 1 or (B.ndim == A.ndim - 1 and list(B.shape) == list(A.shape[:-1]))
-        if not vec:
-            # batch dimensions broadcast, as in the reference library (one A for a batch of right-hand sides raised)
-            ab, bb = [int(d) for d in A.shape[:-2]], [int(d) for d in B.shape[:-2]]
-            if ab != bb:
-                batch = list(np.broadcast_shapes(tuple(ab), tuple(bb)))
-                A = A.expand(*batch, *[int(d) for d in A.shape[-2:]]).contiguous()
-                B = B.expand(*batch, *[int(d) for d in B.shape[-2:]]).contiguous()
+        if vec:  # a column of A X = b, a row of X A = b
+            B = B.unsqueeze(-1 if left else -2)
+        # batch dimensions broadcast, as in the reference library (one A, or one b, for a batch raised)
+        ab, bb = [int(d) for d in A.shape[:-2]], [int(d) for d in B.shape[:-2]]
+        if ab != bb:
+            batch = list(np.broadcast_shapes(tuple(ab), tuple(bb)))
+            A = A.expand(*batch, *[int(d) for d in A.shape[-2:]]).contiguous()
+            B = B.expand(*batch, *[int(d) for d in B.shape[-2:]]).contiguous()
         if left:
-            if vec:
-                res = A.solve(B.unsqueeze(-1)).squeeze(-1)
-            else:
-                res = A.solve(B)
+            res = A.solve(B)
         else:
-            if vec:
-                res = A.transpose(-2, -1).solve(B.unsqueeze(-1)).squeeze(-1)
-            else:
-                res = A.transpose(-2, -1).solve(B.transpose(-2, -1)).transpose(-2, -1)
+            res = A.transpose(-2, -1).solve(B.transpose(-2, -1)).transpose(-2, -1)
+        if vec:
+            res = res.squeeze(-1 if left else -2)
     else:
         a_np = _to_np(A)
         b_np = _to_np(B)
@@ -596,14 +619,34 @@ def lstsq(
     """Computes the least squares solution to A X = B."""
     if isinstance(A, Tensor) and isinstance(B, Tensor) and hasattr(A, "lstsq"):
         rcond_val = 1e-7 if rcond is None else float(rcond)
-        sol = A.lstsq(B, rcond_val)
-        s = svdvals(A)
+        from .primitives import is_grad_enabled
+        if is_grad_enabled() and (A.requires_grad or B.requires_grad):
+            sol = A.lstsq(B, rcond_val)
+            s = svdvals(A)
+        elif (sol := _lstsq_qr(A, B, rcond_val)) is not None:
+            s = None  # full rank by the test above: rank n, the singular values on demand
+        else:
+            # one SVD serves the solution and the singular values (`pinv` plus `svdvals` computed it twice)
+            u, s, vh = A.svd()
+            # the `pinv` cutoff, per matrix (no columns or no rows: no singular values to take a maximum of)
+            keep = s > (rcond_val * s.amax(-1, keepdim=True) if s.numel() else 0.0)
+            s_inv = keep.to_dtype(str(s.dtype)) / s.masked_fill(~keep, 1.0)
+            rhs = B.unsqueeze(-1) if B.ndim == 1 else B
+            is_complex = str(u.dtype).startswith("c")
+            uh, v = (u.mT.conj(), vh.mT.conj()) if is_complex else (u.mT, vh.mT)
+            sol = v.matmul(s_inv.unsqueeze(-1) * uh.matmul(rhs))
+            sol = sol.squeeze(-1) if B.ndim == 1 else sol
         m, n = A.shape[-2], A.shape[-1]
         if m > n:
             diff = A.matmul(sol) - B
-            residuals = (diff * diff).sum(dim=-2)
+            if str(diff.dtype).startswith("c"):
+                diff = diff.abs()  # |r|^2, real (r*r of a complex residual is not its size)
+            # a 1-D `B` has one residual, shape (1,) as NumPy (summing its axis -2 raised)
+            residuals = (diff * diff).sum(dim=-2) if B.ndim > 1 else (diff * diff).sum(dim=0, keepdim=True)
         else:
             residuals = from_numpy(np.array([], dtype=np.float32))
+        if s is None:
+            return _LstsqLazySV(sol, residuals, int(n), A)
         tol = rcond_val * float(s.max().item()) if s.numel() > 0 else 0.0
         rank = int((s > tol).to_dtype("i64").sum().item()) if s.numel() > 0 else 0
         return LstsqResult(
@@ -823,30 +866,50 @@ def diagonal(A: Tensor, offset: int = 0, dim1: int = -2, dim2: int = -1) -> Tens
 
 
 def _lu_packed(A: Tensor) -> Tensor:
-    """`L - I + U` of a square matrix (batched) as a differentiable function of A (first order): the value is the Rust LU, and
-    the gradient follows `dL = L tril(X, -1)`, `dU = triu(X) U` with `X = L^-1 P^T dA U^-1`, written with `dA = A - A.detach()`."""
-    P, L, U = A.detach().lu()
-    eye = from_numpy(np.eye(A.shape[-1], dtype=np.float32)).to(dtype=A.dtype)
-    Linv = solve_triangular(L, eye, upper=False, unitriangular=True)
-    Uinv = solve_triangular(U, eye, upper=True)
-    X = Linv @ P.transpose(-2, -1) @ (A - A.detach()) @ Uinv
-    return (L.tril(-1) + U) + L @ X.tril(-1) + X.triu() @ U
+    """`L - I + U` of a matrix (batched, any shape) as a differentiable function of A (first order): the value is the Rust
+    LU, and with `E = P^T (A - A.detach())` and `X = L11^-1 E11 U11^-1` (leading k x k blocks) the gradient follows
+    `dL11 = L11 tril(X, -1)`, `dU11 = triu(X) U11`, then `dU12 = L11^-1 E12 - tril(X, -1) U12` (wide) or
+    `dL21 = E21 U11^-1 - L21 triu(X)` (tall)."""
+    from .oxideon import _lu_factor_ex
+    m, n = int(A.shape[-2]), int(A.shape[-1])
+    k = min(m, n)
+    packed, piv, _ = _lu_factor_ex(A.detach())
+    if k == 0:
+        return packed
+    eye = from_numpy(_contig(np.eye(k, dtype=np.float32))).to(dtype=A.dtype)
+    L11 = packed[..., :k, :k].tril(-1) + eye
+    U11 = packed[..., :k, :k].triu()
+    E = _lu_permutation(piv, m, A.dtype).transpose(-2, -1) @ (A - A.detach())
+    L_inv_E = solve_triangular(L11, E[..., :k, :k], upper=False, unitriangular=True)
+    X = solve_triangular(U11, L_inv_E, upper=True, left=False)
+    out = packed[..., :k, :k] + L11 @ X.tril(-1) + X.triu() @ U11
+    if n > k:
+        U12 = packed[..., :k, k:]
+        dU12 = solve_triangular(L11, E[..., :k, k:], upper=False, unitriangular=True) - X.tril(-1) @ U12
+        out = Tensor.cat([out, U12 + dU12], -1)
+    if m > k:
+        L21 = packed[..., k:, :k]
+        dL21 = solve_triangular(U11, E[..., k:, :k], upper=True, left=False) - L21 @ X.triu()
+        out = Tensor.cat([out, L21 + dL21], -2)
+    return out
 
 
 def _lu_is_differentiable(A: Tensor) -> bool:
-    return A.requires_grad and A.ndim >= 2 and A.shape[-1] == A.shape[-2]
+    return A.requires_grad and A.ndim >= 2
 
 
 def lu(A: Tensor, pivot: bool = True) -> Tuple[Tensor, Tensor, Tensor]:
-    """The LU decomposition with partial pivoting, A = P @ L @ U (computed in Rust; differentiable for square matrices)."""
+    """The LU decomposition with partial pivoting, A = P @ L @ U (computed in Rust; differentiable)."""
     if not pivot:
         raise NotImplementedError("lu: pivot=False is not supported")
     A = _as_t(A)
-    if _lu_is_differentiable(A):
-        P, _, _ = A.detach().lu()
-        packed = _lu_packed(A)
-        eye = from_numpy(np.eye(A.shape[-1], dtype=np.float32)).to(dtype=A.dtype)
-        return P, packed.tril(-1) + eye, packed.triu()
+    # rectangular, or a gradient is wanted: unpack the compact factorization (`lu_factor` carries the graph)
+    if A.ndim >= 2 and (A.shape[-1] != A.shape[-2] or A.requires_grad):
+        m, n = int(A.shape[-2]), int(A.shape[-1])
+        k = min(m, n)
+        packed, piv = lu_factor(A)
+        eye = from_numpy(_contig(np.eye(m, k, dtype=np.float32))).to(dtype=A.dtype)
+        return _lu_permutation(piv, m, A.dtype), packed[..., :, :k].tril(-1) + eye, packed[..., :k, :].triu()
     return A.lu()
 
 
@@ -864,21 +927,32 @@ def lu_factor(A: Tensor, pivot: bool = True) -> Tuple[Tensor, Tensor]:
     return lu, piv
 
 
-def _lu_solve_differentiable(LU: Tensor, pivots: Tensor, B: Tensor, left: bool) -> Tensor:
+def _lu_permutation(pivots: Tensor, m: int, dtype: str) -> Tensor:
+    """P with A = P L U (P^T A = A[perm]) from LAPACK's 1-based row interchanges of an `m`-row matrix."""
+    k = int(pivots.shape[-1])
+    piv = np.asarray(pivots.to_numpy(), dtype=np.int64)
+    piv = piv.reshape(int(np.prod(pivots.shape[:-1])), k)
+    perms = np.tile(np.arange(m), (piv.shape[0], 1))
+    for b in range(piv.shape[0]):  # applied in order
+        for i in range(k):
+            j = piv[b, i] - 1
+            perms[b, [i, j]] = perms[b, [j, i]]
+    p = np.eye(m)[perms].transpose(0, 2, 1)
+    return from_numpy(_contig(p.reshape(tuple(int(d) for d in pivots.shape[:-1]) + (m, m)))).to(dtype=dtype)
+
+
+def _lu_solve_differentiable(LU: Tensor, pivots: Tensor, B: Tensor, left: bool, adjoint: bool = False) -> Tensor:
     """`lu_solve` through two triangular solves on the packed factors, so gradients reach `LU` (and through
     `lu_factor`, the matrix) and `B`; the native solve returned a tensor outside the graph."""
     n = int(LU.shape[-1])
-    piv = np.asarray(pivots.to_numpy(), dtype=np.int64).reshape(-1, n)
-    perms = np.tile(np.arange(n), (piv.shape[0], 1))
-    for b in range(piv.shape[0]):  # LAPACK's 1-based row interchanges, applied in order
-        for i in range(n):
-            j = piv[b, i] - 1
-            perms[b, [i, j]] = perms[b, [j, i]]
-    eye = np.eye(n)
-    p = eye[perms].transpose(0, 2, 1)  # P with A = P L U (P^T A = A[perm])
-    P = from_numpy(_contig(p.reshape(tuple(int(d) for d in pivots.shape[:-1]) + (n, n)))).to(dtype=LU.dtype)
-    L = LU.tril(-1) + from_numpy(eye).to(dtype=LU.dtype)
+    P = _lu_permutation(pivots, n, LU.dtype)
+    L = LU.tril(-1) + from_numpy(np.eye(n)).to(dtype=LU.dtype)
     U = LU.triu()
+    if adjoint:  # op(A)^T = U^T L^T P^T
+        if not left:  # X A^T = B  <=>  A X^T = B^T
+            return _lu_solve_differentiable(LU, pivots, B.transpose(-2, -1), True).transpose(-2, -1)
+        Y = solve_triangular(U.transpose(-2, -1), B, upper=False)
+        return P @ solve_triangular(L.transpose(-2, -1), Y, upper=True, unitriangular=True)
     if left:  # A X = B:  X = U^-1 L^-1 P^T B
         Y = solve_triangular(L, P.transpose(-2, -1) @ B, upper=False, unitriangular=True)
         return solve_triangular(U, Y, upper=True)
@@ -887,13 +961,14 @@ def _lu_solve_differentiable(LU: Tensor, pivots: Tensor, B: Tensor, left: bool) 
     return solve_triangular(L, Z, upper=False, left=False, unitriangular=True) @ P.transpose(-2, -1)
 
 
-def lu_solve(LU: Tensor, pivots: Tensor, B: Tensor, *, left: bool = True, out: Optional[Tensor] = None) -> Tensor:
-    """Solves A X = B (or X A = B with left=False) from `lu_factor`'s result (1-based pivots).
+def lu_solve(LU: Tensor, pivots: Tensor, B: Tensor, *, left: bool = True, adjoint: bool = False,
+             out: Optional[Tensor] = None) -> Tensor:
+    """Solves A X = B (or X A = B with left=False; A^T in place of A with adjoint=True) from `lu_factor`'s result (1-based pivots).
     Computed in Rust (LAPACK getrs); batched factors are supported."""
     from .oxideon import _lu_solve
     LU, pivots, B = _as_t(LU), _as_t(pivots), _as_t(B)
-    if LU.requires_grad or B.requires_grad:
-        res = _lu_solve_differentiable(LU, pivots, B, left)
+    if adjoint or LU.requires_grad or B.requires_grad:
+        res = _lu_solve_differentiable(LU, pivots, B, left, adjoint)
     else:
         res = _lu_solve(LU, pivots, B, left)
     if out is not None:

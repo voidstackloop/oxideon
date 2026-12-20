@@ -595,7 +595,7 @@ pub fn kv(v: f64, x: f64) -> f64 {
     kve(v, x) * (-x).exp()
 }
 
-const AIRY_C1: f64 = 0.355_028_053_887_817_24; // Ai(0)
+const AIRY_C1: f64 = 0.355_028_053_887_817_2; // Ai(0)
 const AIRY_C2: f64 = 0.258_819_403_792_806_8; // -Ai'(0)
 
 /// Maclaurin series of `Ai(x)` and `Ai'(x)`: accurate to ~4e-12 for `-7 <= x <= 1`.

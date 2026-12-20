@@ -76,6 +76,8 @@ pub mod stream;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub use crate::device::{
@@ -201,6 +203,34 @@ pub enum StorageInner {
     },
 }
 
+/// In-place edits of tensors made so far; a graph node remembers the count at the time it was recorded.
+static EDITS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// `(count when the running backward node was recorded, whether it has read a buffer edited since)`; the count is
+    /// `u64::MAX` outside backward.
+    static WATCH: Cell<(u64, bool)> = const { Cell::new((u64::MAX, false)) };
+}
+
+pub(crate) fn edit_count() -> u64 {
+    EDITS.load(Relaxed)
+}
+
+/// Runs the backward closure of a node recorded at `recorded`. The flag says it read a buffer that was edited in place
+/// since then, so its result is wrong.
+pub(crate) fn watch_edits<R>(recorded: u64, f: impl FnOnce() -> R) -> (R, bool) {
+    // restored on unwind too, or a panicking backward would leave this thread unable to record edits
+    struct Restore((u64, bool));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WATCH.set(self.0);
+        }
+    }
+    let _outer = Restore(WATCH.replace((recorded, false)));
+    let out = f();
+    (out, WATCH.get().1)
+}
+
 /// Shared, interior-mutable handle to device storage so views share the same allocation.
 #[derive(Clone, Debug)]
 pub struct Storage(Arc<Tracked>);
@@ -210,6 +240,8 @@ pub struct Storage(Arc<Tracked>);
 pub struct Tracked {
     lock: RwLock<StorageInner>,
     bytes: usize,
+    /// Value of the edit count at the latest in-place edit of this buffer (0: never edited).
+    edited: AtomicU64,
     dlpack_pins: std::sync::atomic::AtomicUsize,
     /// Set for storage that aliases memory owned by someone else (a zero-copy DLPack import): called once when the last
     /// handle drops, after the buffer has been detached from its `Vec` so Rust never frees it.
@@ -234,6 +266,15 @@ impl std::ops::Deref for Tracked {
 }
 
 impl Tracked {
+    /// The buffer for reading its values. (Shadows `RwLock::read`, so every data access goes through here.)
+    fn read(&self) -> std::sync::LockResult<RwLockReadGuard<'_, StorageInner>> {
+        let (recorded, _) = WATCH.get();
+        if self.edited.load(Relaxed) > recorded {
+            WATCH.set((recorded, true));
+        }
+        self.lock.read()
+    }
+
     fn new(inner: StorageInner) -> Arc<Self> {
         let bytes = match &inner {
             StorageInner::Cpu(s) | StorageInner::Accelerator { storage: s, .. } => s.len() * s.dtype().size_in_bytes(),
@@ -246,6 +287,7 @@ impl Tracked {
         Arc::new(Self {
             lock: RwLock::new(inner),
             bytes,
+            edited: AtomicU64::new(0),
             dlpack_pins: std::sync::atomic::AtomicUsize::new(0),
             foreign: Release::default(),
         })
@@ -264,7 +306,8 @@ impl Drop for Tracked {
             return;
         }
         crate::memory::on_free(self.bytes);
-        // large f32, f64, half-width and i64 (index) buffers go back to the pool instead of to the operating system
+        // large f32, f64, half-width, i64 / i32 (index) and bool / u8 (mask) buffers go back to the pool instead of to the
+        // operating system (masks were not: every `x > 0` of 1M elements faulted in a fresh megabyte, 2x the reference)
         if self.bytes >= crate::pool::MIN_LEN * 4 {
             match self.lock.get_mut() {
                 Ok(StorageInner::Cpu(CpuStorage::F32(v))) => crate::pool::give(std::mem::take(v)),
@@ -272,6 +315,11 @@ impl Drop for Tracked {
                 Ok(StorageInner::Cpu(CpuStorage::F64(v))) => crate::pool::give_typed(std::mem::take(v)),
                 Ok(StorageInner::Cpu(CpuStorage::F16(v))) => crate::pool::give_typed(std::mem::take(v)),
                 Ok(StorageInner::Cpu(CpuStorage::BF16(v))) => crate::pool::give_typed(std::mem::take(v)),
+                Ok(StorageInner::Cpu(CpuStorage::I32(v))) => crate::pool::give_typed(std::mem::take(v)),
+                Ok(StorageInner::Cpu(CpuStorage::Bool(v))) => crate::pool::give_typed(std::mem::take(v)),
+                Ok(StorageInner::Cpu(CpuStorage::U8(v))) => crate::pool::give_typed(std::mem::take(v)),
+                Ok(StorageInner::Cpu(CpuStorage::C64(v))) => crate::pool::give_typed(std::mem::take(v)),
+                Ok(StorageInner::Cpu(CpuStorage::C128(v))) => crate::pool::give_typed(std::mem::take(v)),
                 _ => {}
             }
         }
@@ -304,6 +352,7 @@ impl Storage {
     /// replaced, which is what keeps the aliasing sound.
     pub(crate) fn from_foreign_cpu(cpu: CpuStorage, release: Box<dyn FnOnce() + Send + Sync>) -> Self {
         Self(Arc::new(Tracked {
+            edited: AtomicU64::new(0),
             lock: RwLock::new(StorageInner::Cpu(cpu)),
             bytes: 0,
             dlpack_pins: std::sync::atomic::AtomicUsize::new(1),
@@ -529,8 +578,11 @@ impl Storage {
         decoupled: bool,
         bc1: f64,
         bc2: f64,
+        // AMSGrad's running maximum of `v` (host storages only)
+        v_max: Option<&Self>,
     ) -> bool {
-        if self.ptr_eq(m_stor) || self.ptr_eq(v_stor) || m_stor.ptr_eq(v_stor) {
+        self.mark_edited();
+        if self.ptr_eq(m_stor) || self.ptr_eq(v_stor) || m_stor.ptr_eq(v_stor) || v_max.is_some_and(|x| x.ptr_eq(self) || x.ptr_eq(m_stor) || x.ptr_eq(v_stor)) {
             return false;
         }
         let n = p_layout.numel();
@@ -544,7 +596,7 @@ impl Storage {
             }
             let (rp, rg, rm, rv) = (self.read(), grad.read(), m_stor.read(), v_stor.read());
             if let (StorageInner::Cuda(p), StorageInner::Cuda(g), StorageInner::Cuda(m), StorageInner::Cuda(v)) = (&*rp, &*rg, &*rm, &*rv) {
-                return p.adam_step_gpu(p_layout, g, g_layout, m, v, lr, beta1, beta2, eps, weight_decay, decoupled, bc1, bc2).unwrap_or(false);
+                return v_max.is_none() && p.adam_step_gpu(p_layout, g, g_layout, m, v, lr, beta1, beta2, eps, weight_decay, decoupled, bc1, bc2).unwrap_or(false);
             }
         }
         let mut gp = self.0.write().unwrap_or_else(|p| p.into_inner());
@@ -576,6 +628,42 @@ impl Storage {
             (1.0 / bc1) as f32,
             (1.0 / bc2) as f32,
         );
+        if let Some(x) = v_max {
+            let mut gx = x.0.write().unwrap_or_else(|p| p.into_inner());
+            let StorageInner::Cpu(CpuStorage::F32(xv)) = &mut *gx else { return false };
+            if xv.len() != n {
+                return false;
+            }
+            let body = |i: usize, p_c: &mut [f32], g_c: &[f32], m_c: &mut [f32], v_c: &mut [f32], x_c: &mut [f32]| {
+                for ((((p, &g), m), v), x) in p_c.iter_mut().zip(&g_c[i..]).zip(&mut m_c[..]).zip(&mut v_c[..]).zip(x_c.iter_mut()) {
+                    let (mut pv, mut gv) = (*p, g);
+                    if wd32 != 0.0 {
+                        if decoupled {
+                            pv *= 1.0 - lr32 * wd32;
+                        } else {
+                            gv += pv * wd32;
+                        }
+                    }
+                    *m = b1 * *m + (1.0 - b1) * gv;
+                    *v = b2 * *v + (1.0 - b2) * gv * gv;
+                    *x = if *v > *x || v.is_nan() { *v } else { *x };
+                    *p = pv - lr32 * (*m * ibc1) / ((*x * ibc2).sqrt() + eps32);
+                }
+            };
+            #[cfg(feature = "rayon")]
+            if n >= 16384 {
+                use rayon::prelude::*;
+                ps.par_chunks_mut(8192)
+                    .zip(mv.par_chunks_mut(8192))
+                    .zip(vv.par_chunks_mut(8192))
+                    .zip(xv.par_chunks_mut(8192))
+                    .enumerate()
+                    .for_each(|(c, (((p_c, m_c), v_c), x_c))| body(c * 8192, p_c, gs, m_c, v_c, x_c));
+                return true;
+            }
+            body(0, ps, gs, mv, vv, xv);
+            return true;
+        }
         let run_chunk = |p_c: &mut [f32], g_c: &[f32], m_c: &mut [f32], v_c: &mut [f32]| {
             if !simd_x86::adam_step_f32_slice(p_c, g_c, m_c, v_c, lr32, b1, b2, eps32, wd32, decoupled, ibc1, ibc2) {
                 for (((p, &g), m), v) in p_c.iter_mut().zip(g_c).zip(m_c.iter_mut()).zip(v_c.iter_mut()) {
@@ -605,6 +693,97 @@ impl Storage {
             return true;
         }
         run_chunk(ps, gs, mv, vv);
+        true
+    }
+
+    /// One SGD parameter update in place on contiguous CPU `F32` storage, with the `f32` operations of the composed form in the same
+    /// order (`g = -g` when maximizing, `g + p * wd`, `v = v * momentum + g * (1 - dampening)` or `g` on the first step,
+    /// `p - (g + v * momentum | v | g) * lr`). The new momentum buffer is written to `v_out` (never over `v_old`, which a saved
+    /// state may share). `false` when the storages do not qualify.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_sgd_step_f32(
+        &self,
+        p_layout: &Layout,
+        grad: &Self,
+        g_layout: &Layout,
+        v_old: Option<(&Self, &Layout)>,
+        v_out: Option<&mut [f32]>,
+        lr: f64,
+        weight_decay: f64,
+        momentum: f64,
+        dampening: f64,
+        nesterov: bool,
+        maximize: bool,
+    ) -> bool {
+        self.mark_edited();
+        let n = p_layout.numel();
+        if n == 0 || !p_layout.is_contiguous() || !g_layout.is_contiguous() || g_layout.numel() != n || self.ptr_eq(grad) {
+            return false;
+        }
+        if v_old.is_some_and(|(s, l)| s.ptr_eq(self) || !l.is_contiguous() || l.numel() != n) || v_out.as_ref().is_some_and(|v| v.len() != n) {
+            return false;
+        }
+        let old_guard = v_old.map(|(s, l)| (s.0.read().unwrap_or_else(|p| p.into_inner()), l));
+        let mut gp = self.0.write().unwrap_or_else(|p| p.into_inner());
+        let gg = grad.0.read().unwrap_or_else(|p| p.into_inner());
+        let (StorageInner::Cpu(CpuStorage::F32(pv)), StorageInner::Cpu(CpuStorage::F32(gv))) = (&mut *gp, &*gg) else {
+            return false;
+        };
+        let old: Option<&[f32]> = match &old_guard {
+            Some((g, l)) => match &**g {
+                StorageInner::Cpu(CpuStorage::F32(v)) => match l.contiguous_range_in(v.len()) {
+                    Some(r) => Some(&v[r]),
+                    None => return false,
+                },
+                _ => return false,
+            },
+            None => None,
+        };
+        let Some(pr) = p_layout.contiguous_range_in(pv.len()) else { return false };
+        let Some(gr) = g_layout.contiguous_range_in(gv.len()) else { return false };
+        let (ps, gs) = (&mut pv[pr], &gv[gr]);
+        let (lr, wd, mom, keep) = (lr as f32, weight_decay as f32, momentum as f32, (1.0 - dampening) as f32);
+        let has_wd = weight_decay != 0.0;
+        // one chunk: `p` and the optional new buffer updated from `g` and the optional old buffer
+        let run = |start: usize, p: &mut [f32], v: Option<&mut [f32]>| {
+            let g = &gs[start..start + p.len()];
+            let eff = |gv: f32, pv: f32| {
+                let ge = if maximize { -gv } else { gv };
+                if has_wd { ge + pv * wd } else { ge }
+            };
+            match (v, old) {
+                (None, _) => {
+                    for (p, &gv) in p.iter_mut().zip(g) {
+                        *p -= eff(gv, *p) * lr;
+                    }
+                }
+                (Some(v), None) => {
+                    for ((p, v), &gv) in p.iter_mut().zip(v.iter_mut()).zip(g) {
+                        let ge = eff(gv, *p);
+                        *v = ge;
+                        let upd = if nesterov { ge + ge * mom } else { ge };
+                        *p -= upd * lr;
+                    }
+                }
+                (Some(v), Some(old)) => {
+                    for (((p, v), &gv), &o) in p.iter_mut().zip(v.iter_mut()).zip(g).zip(&old[start..]) {
+                        let ge = eff(gv, *p);
+                        let vn = o * mom + ge * keep;
+                        *v = vn;
+                        let upd = if nesterov { ge + vn * mom } else { vn };
+                        *p -= upd * lr;
+                    }
+                }
+            }
+        };
+        const CHUNK: usize = 1 << 14;
+        match v_out {
+            Some(v) => {
+                let mut pieces: Vec<(&mut [f32], &mut [f32])> = ps.chunks_mut(CHUNK).zip(v.chunks_mut(CHUNK)).collect();
+                crate::hot::for_each_mut(&mut pieces, |i, (p, v)| run(i * CHUNK, p, Some(v)));
+            }
+            None => crate::hot::for_chunks_mut(ps, CHUNK, |i, p| run(i * CHUNK, p, None)),
+        }
         true
     }
 
@@ -776,6 +955,18 @@ impl Storage {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The buffer for looking at its dtype, device or length only (an edit of the values does not matter there).
+    fn peek(&self) -> RwLockReadGuard<'_, StorageInner> {
+        self.0.lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Records an in-place edit of a tensor's values. Edits made by a backward pass itself are not recorded.
+    pub(crate) fn mark_edited(&self) {
+        if WATCH.get().0 == u64::MAX {
+            self.0.edited.store(EDITS.fetch_add(1, Relaxed) + 1, Relaxed);
+        }
+    }
+
     pub fn write(&self) -> RwLockWriteGuard<'_, StorageInner> {
         self.0
             .write()
@@ -784,11 +975,16 @@ impl Storage {
 
     /// Whether this storage lives on a CUDA device.
     pub fn is_cuda_storage(&self) -> bool {
-        matches!(&*self.read(), StorageInner::Cuda(_))
+        matches!(&*self.peek(), StorageInner::Cuda(_))
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Whether this is the only handle to the buffer (no other tensor or view shares it).
+    pub(crate) fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
     }
 
     /// Pins this storage against reallocation while a zero-copy DLPack consumer holds its pointer.
@@ -814,7 +1010,7 @@ impl Storage {
     }
 
     pub fn dtype(&self) -> DType {
-        match &*self.read() {
+        match &*self.peek() {
             StorageInner::Cpu(s) => s.dtype(),
             #[cfg(feature = "wgpu")]
             StorageInner::Wgpu(s) => s.dtype(),
@@ -825,7 +1021,7 @@ impl Storage {
     }
 
     pub fn device(&self) -> Device {
-        match &*self.read() {
+        match &*self.peek() {
             StorageInner::Cpu(_) => Device::Cpu,
             #[cfg(feature = "wgpu")]
             StorageInner::Wgpu(s) => Device::Wgpu(s.device().clone()),
@@ -836,7 +1032,7 @@ impl Storage {
     }
 
     pub fn len(&self) -> usize {
-        match &*self.read() {
+        match &*self.peek() {
             StorageInner::Cpu(s) => s.len(),
             #[cfg(feature = "wgpu")]
             StorageInner::Wgpu(s) => s.len(),
@@ -1541,6 +1737,18 @@ impl Storage {
         }
         let cpu = self.cpu_ref()?.to_contiguous(layout)?;
         Self::from_cpu_on_device(cpu, dst)
+    }
+
+    /// `self[view] += src` in place, for host `f32` / `f64`; `false` (nothing done) for anything else or a view that reaches an
+    /// element twice. The caller must be the only holder of this buffer.
+    pub(crate) fn add_into_view(&self, view: &Layout, src: &Self, src_layout: &Layout) -> bool {
+        if self.ptr_eq(src) {
+            return false;
+        }
+        match (&mut *self.write(), &*src.read()) {
+            (StorageInner::Cpu(d), StorageInner::Cpu(s)) => d.add_into_view(view, s, src_layout),
+            _ => false,
+        }
     }
 
     pub fn view_scatter(&self, src_layout: &Layout, spec: &ViewSpec) -> Result<Self> {

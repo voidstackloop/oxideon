@@ -135,7 +135,8 @@ def pack_padded_sequence(
     flat = x.reshape([max_len * batch_size] + list(x.shape[2:]))
     idx = np.concatenate([t * batch_size + np.arange(bs) for t, bs in enumerate(batch_sizes)]).astype(np.int64)
     data = flat.index_select(0, from_numpy(idx))
-    return PackedSequence(data, batch_sizes=batch_sizes, sorted_indices=sorted_indices,
+    # an int64 tensor, as in the reference library (`packed.batch_sizes.max()`, `.tolist()`)
+    return PackedSequence(data, batch_sizes=from_numpy(np.asarray(batch_sizes, dtype=np.int64)), sorted_indices=sorted_indices,
                           unsorted_indices=unsorted_indices)
 
 
@@ -144,7 +145,7 @@ def pad_packed_sequence(
     batch_first: bool = False,
     padding_value: float = 0.0,
     total_length: Optional[int] = None,
-) -> Tuple[Tensor, List[int]]:
+) -> Tuple[Tensor, Tensor]:
     """Pads a packed batch of variable length sequences (inverse of :func:`pack_padded_sequence`, original batch
     order restored). Differentiable w.r.t. ``sequence.data``."""
     from . import cat
@@ -180,7 +181,7 @@ def pad_packed_sequence(
         lengths = lengths[unsorted]
     if batch_first:
         padded = _batch_first_swap(padded)
-    return padded, [int(v) for v in lengths]
+    return padded, from_numpy(lengths)  # an int64 tensor, as in the reference library
 
 
 def pad_sequence(
@@ -255,7 +256,7 @@ def pack_sequence(
 def unpack_sequence(packed_sequences: PackedSequence) -> List[Tensor]:
     """Unpacks a `PackedSequence` into a list of variable-length Tensors."""
     padded, lengths = pad_packed_sequence(packed_sequences, batch_first=True)
-    return unpad_sequence(padded, lengths, batch_first=True)
+    return unpad_sequence(padded, _int_list(lengths), batch_first=True)
 
 
 __all__ = [

@@ -220,7 +220,7 @@ fn sort_topk_cumsum_and_device_indices_agree() {
     // values with duplicates, NaN, infinities and both zeros so the tie-break and the total order are exercised
     let spiky = |n: usize, seed: f32| {
         let mut v: Vec<f32> = (0..n).map(|i| (((i as f32 + seed) * 0.37).sin() * 3.0).round() / 2.0).collect();
-        for (k, s) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, f32::NAN].into_iter().enumerate() {
+        for (k, s) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, -f32::NAN].into_iter().enumerate() {
             if k * 7 < n {
                 v[k * 7] = s;
             }

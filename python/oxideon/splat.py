@@ -189,7 +189,7 @@ def rasterize(
             opa_i = opa_t.narrow(0, int(i), 1).reshape([1, 1, 1])
             col_i = col_t.narrow(0, int(i), 1).reshape([1, 1, 3])
 
-            alpha_t = (kern_t * opa_i).clamp(0.0, 1.0)
+            alpha_t = kern_t * opa_i  # both are in [0, 1]; a `clamp` would stop the gradient of a transparent splat
             wgt_t = trans_t * alpha_t
             img_t = img_t + wgt_t * col_i
             trans_t = trans_t * (1.0 - alpha_t)

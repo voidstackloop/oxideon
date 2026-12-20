@@ -5,6 +5,7 @@ RMSprop, Adagrad, Adadelta, Adamax, NAdam, RAdam, ASGD, and L-BFGS.
 """
 
 from collections import defaultdict
+from collections.abc import MutableMapping
 import math
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import numpy as np
@@ -85,6 +86,19 @@ class Optimizer:
                     format_string += f"    {key}: {group[key]}\n"
         format_string += ")"
         return format_string
+
+    def __getstate__(self) -> Dict[str, Any]:
+        """For `pickle` / `deepcopy`: `state` is keyed by `id(param)`, which copied parameters do not share, so it
+        travels by position. (A copied optimizer silently restarted from empty state.)"""
+        position = {id(p): i for i, p in enumerate(p for g in self.param_groups for p in g["params"])}
+        return {**self.__dict__, "state": {position[k]: v for k, v in self.state.items() if k in position},
+                "_by_position": True}
+
+    def __setstate__(self, saved: Dict[str, Any]) -> None:
+        if saved.pop("_by_position", False):  # absent from a pickle made before `__getstate__`: loaded as it was then
+            params = [p for g in saved["param_groups"] for p in g["params"]]
+            saved["state"] = defaultdict(dict, {id(params[i]): v for i, v in saved["state"].items()})
+        self.__dict__.update(saved)
 
     def state_dict(self) -> Dict[str, Any]:
         """Returns the state of the optimizer as a dict (copies, not aliases), in the reference layout: each group's
@@ -1082,6 +1096,49 @@ class SparseAdam(Optimizer):
 # `add_param_group`) over the native Rust optimizers (one native optimizer per group; the update itself runs in Rust).
 # ---------------------------------------------------------------------------------------------------------------------
 
+class _StateView(dict):
+    """A `dict` that calls `changed(key)` after `key` is written or removed (`state` of the native optimizers)."""
+
+    def __init__(self, changed: Callable[[Any], None]) -> None:
+        super().__init__()
+        self.changed = changed
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(key, value)
+        self.changed(key)
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        self.changed(key)
+
+    def __reduce__(self) -> Tuple[Any, ...]:  # a copy or a pickle of the view is a plain dict, detached from the optimizer
+        return dict, (dict(self),)
+
+    def __ior__(self, other: Any) -> "_StateView":
+        self.update(other)
+        return self
+
+    # `dict`'s own versions bypass the two methods above
+    update = MutableMapping.update
+    setdefault = MutableMapping.setdefault
+    pop = MutableMapping.pop
+    popitem = MutableMapping.popitem
+    clear = MutableMapping.clear
+
+
+class _ParamStates(_StateView):
+    """`state[param]`: a parameter without an entry gets an empty one on first access, as with `defaultdict(dict)`."""
+
+    def __init__(self, changed: Callable[[Any], None], new_entry: Callable[[Any], _StateView]) -> None:
+        super().__init__(changed)
+        self.new_entry = new_entry
+
+    def __missing__(self, param: Any) -> _StateView:
+        entry = self.new_entry(param)
+        dict.__setitem__(self, param, entry)
+        return entry
+
+
 class _GroupedNative(Optimizer):
     _native_name = ""
     _hyper_keys: Tuple[str, ...] = ()
@@ -1131,6 +1188,95 @@ class _GroupedNative(Optimizer):
 
     _STATE_ORDER = ("step", "momentum_buffer", "exp_avg", "exp_avg_sq", "max_exp_avg_sq")
 
+    @property
+    def state(self) -> Dict[Any, Dict[str, Any]]:
+        """`state[param]`: its step and moment buffers, read from the native optimizers. Assigning, replacing or removing
+        entries (`state.clear()`, `state[p]["momentum_buffer"] = v`) writes them back, and so do in-place edits of the
+        moment tensors. "step" is a copy: assign it, an in-place edit of it changes nothing."""
+        # ponytail: rebuilt from state_dict() on every access and every write reloads all moments; cache the view and load
+        # only the written parameter (a native setter) if a hot loop ever does either
+        view = _ParamStates(lambda p: self._write_entry(p, dict.get(view, p, {})), self._entry_view)
+        if "_opts" in self.__dict__:
+            params = [p for g in self.param_groups for p in g["params"]]
+            for i, entry in self.state_dict()["state"].items():
+                dict.__setitem__(view, params[i], self._entry_view(params[i], entry))
+        return view
+
+    @state.setter
+    def state(self, value: Any) -> None:
+        if not self.__dict__.get("_opts"):  # the base __init__ assigns an empty dict before any native optimizer exists
+            return
+        position = self._positions()
+        moments = {}
+        for key, entry in value.items():
+            if entry:
+                moments[position[key if isinstance(key, int) else id(key)]] = self._checked(entry)
+        self._push_moments(moments, self._ids_by_group())
+
+    def _entry_view(self, param: Any, entry: Optional[Dict[str, Any]] = None) -> _StateView:
+        def changed(key: str) -> None:
+            # only the changed key is taken from the view, which may be older than the last step
+            current = self.state_dict()["state"].get(self._positions()[id(param)], {})
+            if key in view:
+                current[key] = view[key]
+            else:
+                current.pop(key, None)
+            self._write_entry(param, current)
+
+        view = _StateView(changed)
+        dict.update(view, entry or {})
+        return view
+
+    def _positions(self) -> Dict[int, int]:
+        return {id(p): i for i, p in enumerate(p for g in self.param_groups for p in g["params"])}
+
+    def _ids_by_group(self) -> List[List[int]]:
+        ids, offset = [], 0
+        for g in self.param_groups:
+            ids.append(list(range(offset, offset + len(g["params"]))))
+            offset += len(g["params"])
+        return ids
+
+    def _checked(self, entry: Any) -> Dict[str, Any]:
+        unknown = [k for k in entry if k not in self._STATE_ORDER]
+        if unknown:  # the native optimizers would drop it without a word
+            raise KeyError(f"{type(self).__name__}.state holds only {list(self._STATE_ORDER)}, not {unknown}")
+        return dict(entry)
+
+    def _write_entry(self, param: Any, entry: Any) -> None:
+        i = self._positions()[id(param)]  # KeyError for a parameter this optimizer does not hold
+        moments = self.state_dict()["state"]
+        moments[i] = self._checked(entry)
+        self._push_moments(moments, self._ids_by_group())
+
+    def _push_moments(self, saved_state: Dict[Any, Any], ids_by_group: List[List[Any]]) -> None:
+        """Replaces the native moments with `saved_state`; a parameter without an entry starts over."""
+        for g, o, ids in zip(self.param_groups, self._opts, ids_by_group):
+            tensors, scalars = {}, {"lr": float(g["lr"])}
+            for i, pid in enumerate(ids):
+                scalars[f"{i}.step"] = 0.0  # a missing step would keep the old count
+                for name, v in (saved_state.get(pid) or saved_state.get(str(pid)) or {}).items():
+                    if name == "step":
+                        scalars[f"{i}.step"] = float(v.item() if hasattr(v, "item") else v)
+                    elif name in self._STATE_ORDER:
+                        tensors[f"{i}.{name}"] = v
+            o.load_state_dict({"tensors": tensors, "scalars": scalars})
+
+    def __getstate__(self) -> Dict[str, Any]:
+        """The native optimizers cannot be pickled: their moments travel as a `state_dict` and they are rebuilt on the
+        copied parameters. (`deepcopy` and `pickle` of SGD / Adam / AdamW, or a scheduler holding one, raised.)"""
+        saved = {k: v for k, v in self.__dict__.items() if k != "_opts"}
+        saved["_moments"] = self.state_dict()
+        return saved
+
+    def __setstate__(self, saved: Dict[str, Any]) -> None:
+        from .. import oxideon as _core
+        moments = saved.pop("_moments")
+        self.__dict__.update(saved)
+        native = getattr(_core, self._native_name)
+        self._opts = [native(g["params"], **{k: g[k] for k in self.defaults}) for g in self.param_groups]
+        self.load_state_dict(moments)
+
     def state_dict(self) -> Dict[str, Any]:
         """The reference library's layout, as every other oxideon optimizer: `state` keyed by parameter position
         across groups ("step" a 0-d tensor, then the moment buffers), and `param_groups` with the hyper-parameters
@@ -1166,19 +1312,11 @@ class _GroupedNative(Optimizer):
             for g, sg in zip(self.param_groups, saved_groups):
                 if len(sg["params"]) != len(g["params"]):
                     raise ValueError(f"loaded state dict group has a different number of parameters ({len(sg['params'])} vs {len(g['params'])})")
-            saved_state = state_dict["state"]
-            for g, o, sg in zip(self.param_groups, self._opts, saved_groups):
+            for g, sg in zip(self.param_groups, saved_groups):
                 for k in self.defaults:
                     if k in sg:
                         g[k] = tuple(sg[k]) if k == "betas" else _copy_optim_state(sg[k])
-                tensors, scalars = {}, {"lr": float(g["lr"])}
-                for i, pid in enumerate(sg["params"]):
-                    for name, v in (saved_state.get(pid) or saved_state.get(str(pid)) or {}).items():
-                        if name == "step":
-                            scalars[f"{i}.step"] = float(v.item() if hasattr(v, "item") else v)
-                        elif name in self._STATE_ORDER:
-                            tensors[f"{i}.{name}"] = v
-                o.load_state_dict({"tensors": tensors, "scalars": scalars})
+            self._push_moments(state_dict["state"], [sg["params"] for sg in saved_groups])
             self._sync()
             return
         groups = state_dict["groups"] if "groups" in state_dict else [state_dict]

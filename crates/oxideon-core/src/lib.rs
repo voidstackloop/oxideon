@@ -4,6 +4,11 @@
 //! The science / physics / crypto-demo engine catalog lives in `oxideon-engines`; the `oxideon` crate
 //! re-exports both and hosts the Python bindings.
 
+#[cfg(feature = "rayon")]
+pub(crate) use ::rayon;
+#[cfg(not(feature = "rayon"))]
+pub(crate) mod rayon;
+
 pub mod adaptive;
 pub mod allocator;
 pub mod amp;
@@ -53,6 +58,7 @@ pub mod checkpointing;
 pub mod tuning_ext;
 pub mod gp;
 pub mod scientific;
+pub mod np_random;
 pub mod optimization;
 pub mod graph_algos;
 pub mod stats_tests;
@@ -95,6 +101,7 @@ pub mod layout;
 pub mod limits;
 pub mod linalg;
 pub mod lapack;
+mod vecf64;
 pub mod numeric_kernels;
 pub mod optim_kernels;
 pub mod linalg_extra;
@@ -135,6 +142,7 @@ pub mod loader;
 pub mod memory;
 pub mod train_loop;
 pub mod pool;
+pub mod hot;
 pub mod profiler;
 pub mod summary_writer;
 pub mod transforms;

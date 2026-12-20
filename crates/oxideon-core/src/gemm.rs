@@ -27,7 +27,7 @@ const SMALL: usize = 64 * 64 * 64;
 /// Threads the `gemm` crate may use for one product: every rayon thread when the `rayon` feature is on (it keeps small
 /// products on one thread by itself), otherwise one.
 #[cfg(feature = "fast-gemm")]
-fn parallelism() -> ::gemm::Parallelism {
+pub(crate) fn parallelism() -> ::gemm::Parallelism {
     #[cfg(feature = "rayon")]
     {
         ::gemm::Parallelism::Rayon(0)
@@ -284,19 +284,27 @@ unsafe fn gemm_chunked<T: Copy + 'static>(
         unsafe { gemm_via_f64(m, n, k, c as *mut f32, a as *const f32, cs_a, rs_a, b as *const f32, cs_b, rs_b, parallelism) };
         return;
     }
+    // A handful of rows against a big matrix is limited by the bytes read: the f64 dot kernel (more accurate than the chains) reads
+    // `b` once at memory speed, where the chains re-pack a 48-deep slice of it per link (4 x 4096 @ 4096 x 4096: 4.6 ms against 1.4)
+    if is_f32 && mode == PrecisionMode::Balanced && m <= SMALL_M && (n.saturating_mul(k) >= 1 << 23 || (cs_b == 1 && k >= 256) || (m * n <= 32 && k >= 1 << 17)) && k > 0 && n > 0 {
+        // SAFETY: T is f32 here, and the caller validated the extents.
+        if unsafe { gemm_small_m_f64(m, n, k, c as *mut f32, a as *const f32, cs_a, rs_a, b as *const f32, cs_b, rs_b, parallelism) } {
+            return;
+        }
+    }
     let kc = if mode == PrecisionMode::Fastest { FASTEST_SLICE } else { k_chunk() };
     let chunks = if is_f32 && kc > 0 && k > kc + kc / 2 { k.div_ceil(kc) } else { 1 };
     let (base, extra) = (k / chunks, k % chunks);
     // with many chunks the sum of their partial products would itself accumulate rounding error in f32 (a k = 8192 product
     // of 64-deep chunks has 128 of them): `Balanced` adds the partials in f64 instead. `Fastest` stays plain f32 throughout.
     let wide_chains = chunks > CHAIN_GROUP && mode != PrecisionMode::Fastest;
-    // Inside a rayon worker (a batch of products, a parallel layer) the chains of a moderate product run serially on this thread: a
+    // Inside a parallel loop (a batch of products, a parallel layer) the chains of a moderate product run serially on this thread: a
     // nested parallel region per chain would cost a synchronization every ~45 depth steps
     #[cfg(feature = "rayon")]
     if chunks > 1
         && is_f32
         && !matches!(parallelism, ::gemm::Parallelism::None)
-        && rayon::current_thread_index().is_some()
+        && crate::hot::in_parallel()
         && m.saturating_mul(n).saturating_mul(k) <= 1 << 30
     {
         // SAFETY: T is f32, and the caller validated the extents; `c` is the m x n row-major output.
@@ -307,9 +315,64 @@ unsafe fn gemm_chunked<T: Copy + 'static>(
     // (a parallel region per chain costs a synchronization every ~45 depth steps and keeps the block out of cache). Also used when
     // the whole depth is one chain (`Fastest`): a single `gemm` call splits skinny or deep products poorly.
     #[cfg(feature = "rayon")]
-    if is_f32 && !matches!(parallelism, ::gemm::Parallelism::None) && rayon::current_thread_index().is_none() {
+    let is_f64 = std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>();
+    // A small output over a deep `k` (64 x 4096 x 64, 32 x 8192 x 32) has too few output blocks to share out: the threads
+    // take slices of `k` instead, each its slice's whole product serially (f32 in its own chains), and the partial products
+    // are added in f64. Was 2.4-3.9x behind the reference, which splits `k` the same way. Only while the grid below would have
+    // fewer 32 x 32 blocks than threads: 128 x 2048 x 128 (16 blocks) ran 2x slower split.
+    #[cfg(feature = "rayon")]
+    if (is_f32 || is_f64) && !matches!(parallelism, ::gemm::Parallelism::None) && !crate::hot::in_parallel() && k >= 2048 && k >= 16 * m.max(n)
+        && (m / 32).max(1) * (n / 32).max(1) < rayon::current_num_threads()
+    {
+        let parts = rayon::current_num_threads().min(k / 512);
+        if parts > 1 {
+            let mn = m * n;
+            let (base, extra) = (k / parts, k % parts);
+            let (ap, bp) = (a as usize, b as usize);
+            let mut sum = if is_f64 { f64_buffer(parts * mn) } else { Vec::new() };
+            sum.resize(if is_f64 { parts * mn } else { 0 }, 0.0);
+            let mut part32: Vec<f32> = if is_f32 { crate::pool::take::<f32>(parts * mn).unwrap_or_else(|| vec![0.0; parts * mn]) } else { Vec::new() };
+            let (sp, p32) = (sum.as_mut_ptr() as usize, part32.as_mut_ptr() as usize);
+            crate::hot::for_each(parts, |p| {
+                let k0 = p * base + p.min(extra);
+                let kl = base + usize::from(p < extra);
+                // SAFETY: each part writes only its own `mn` elements of `sum` / `part32` and reads the slice [k0, k0 + kl) of
+                // the depth, inside the extents the caller validated; T is f32 or (otherwise) f64.
+                unsafe {
+                    if is_f32 {
+                        let (a, b) = ((ap as *const f32).offset(k0 as isize * cs_a), (bp as *const f32).offset(k0 as isize * rs_b));
+                        let chunks = if kc > 0 && kl > kc + kc / 2 { kl.div_ceil(kc) } else { 1 };
+                        let wide = chunks > CHAIN_GROUP && mode != PrecisionMode::Fastest;
+                        gemm_chain_loop(m, n, n as isize, kl, (p32 as *mut f32).add(p * mn), a, cs_a, rs_a, b, cs_b, rs_b, chunks, wide);
+                    } else {
+                        let (a, b) = ((ap as *const f64).offset(k0 as isize * cs_a), (bp as *const f64).offset(k0 as isize * rs_b));
+                        ::gemm::gemm(m, n, kl, (sp as *mut f64).add(p * mn), 1, n as isize, false, a, cs_a, rs_a, b, cs_b, rs_b, 0.0f64, 1.0f64, false, false, false, ::gemm::Parallelism::None);
+                    }
+                }
+            });
+            if is_f32 {
+                let out = unsafe { std::slice::from_raw_parts_mut(c as *mut f32, mn) }; // SAFETY: T is f32; `c` holds m x n
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = (0..parts).map(|p| part32[p * mn + i] as f64).sum::<f64>() as f32;
+                }
+                crate::pool::give(part32);
+            } else {
+                let out = unsafe { std::slice::from_raw_parts_mut(c as *mut f64, mn) }; // SAFETY: T is f64; `c` holds m x n
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = (0..parts).map(|p| sum[p * mn + i]).sum::<f64>();
+                }
+                f64_recycle(sum);
+            }
+            return;
+        }
+    }
+    // f64 as well (always one chain): one `gemm` call over all threads was 2.7-4.4x behind the reference on skinny products
+    // (2048 x 32 x 256: 448 us against 102; 4096 x 64 x 4096: 19.3 ms against 7.1)
+    #[cfg(feature = "rayon")]
+    if (is_f32 || is_f64) && !matches!(parallelism, ::gemm::Parallelism::None) && !crate::hot::in_parallel() {
         let threads = rayon::current_num_threads();
-        if threads > 1 && m.saturating_mul(n).saturating_mul(k) >= 1 << 20 {
+        // f64 from 256K products: the library's own threads cost about 100 us to start below that (64 x 64 x 64 took 120 us)
+        if threads > 1 && m.saturating_mul(n).saturating_mul(k) >= if is_f64 { 1 << 18 } else { 1 << 20 } {
             // a grid of gm x gn output blocks, about three per thread: the packing of the operand panels is paid once per block and
             // grows with (rows + columns) of the block, so the grid is the one that minimizes gn * m + gm * n
             let target = threads * 3;
@@ -327,19 +390,28 @@ unsafe fn gemm_chunked<T: Copy + 'static>(
             let (gm, gn) = (m.div_ceil(bm), n.div_ceil(bn));
             if gm * gn > 1 {
                 let (cp, ap, bp) = (c as usize, a as usize, b as usize);
-                (0..gm * gn).into_par_iter().for_each(|t| {
+                crate::hot::for_each(gm * gn, |t| {
                     let (i0, j0) = ((t / gn) * bm, (t % gn) * bn);
                     let (rows, cols) = (bm.min(m - i0), bn.min(n - j0));
-                    let (c, a, b) = (cp as *mut f32, ap as *const f32, bp as *const f32);
-                    // SAFETY: the blocks cover disjoint parts of `c` and read inside the validated extents of `a` and `b`.
+                    // SAFETY: the blocks cover disjoint parts of `c` and read inside the validated extents of `a` and `b`; T is f32
+                    // or (otherwise) f64.
                     unsafe {
-                        gemm_chain_loop(rows, cols, n as isize, k, c.add(i0 * n + j0), a.offset(i0 as isize * rs_a), cs_a, rs_a, b.offset(j0 as isize * cs_b), cs_b, rs_b, chunks, wide_chains);
+                        if is_f32 {
+                            let (c, a, b) = (cp as *mut f32, ap as *const f32, bp as *const f32);
+                            gemm_chain_loop(rows, cols, n as isize, k, c.add(i0 * n + j0), a.offset(i0 as isize * rs_a), cs_a, rs_a, b.offset(j0 as isize * cs_b), cs_b, rs_b, chunks, wide_chains);
+                        } else {
+                            let (c, a, b) = (cp as *mut f64, ap as *const f64, bp as *const f64);
+                            ::gemm::gemm(rows, cols, k, c.add(i0 * n + j0), 1, n as isize, false, a.offset(i0 as isize * rs_a), cs_a, rs_a, b.offset(j0 as isize * cs_b), cs_b, rs_b, 0.0f64, 1.0f64, false, false, false, ::gemm::Parallelism::None);
+                        }
                     }
                 });
                 return;
             }
         }
     }
+    // a small f64 product runs on this thread (above: the grid shares out the larger ones)
+    #[cfg(feature = "rayon")]
+    let parallelism = if is_f64 && m.saturating_mul(n).saturating_mul(k) < 1 << 18 { ::gemm::Parallelism::None } else { parallelism };
     let wide = wide_chains && m.saturating_mul(n) > 0;
     let mut partial: Vec<f32> = Vec::new();
     let mut acc: Vec<f64> = Vec::new();
@@ -494,22 +566,60 @@ const MEDIUM_M: usize = 32;
 unsafe fn gemm_small_m_f64(m: usize, n: usize, k: usize, c: *mut f32, a: *const f32, cs_a: isize, rs_a: isize, b: *const f32, cs_b: isize, rs_b: isize, parallelism: ::gemm::Parallelism) -> bool {
     use crate::backend::cpu::{axpy_f64_of_f32, dot_f64_of_f32};
     let serial = matches!(parallelism, ::gemm::Parallelism::None);
-    // the few rows of `a`, contiguous
-    let mut abuf: Vec<f32> = Vec::with_capacity(m * k);
-    for i in 0..m {
-        for p in 0..k {
-            // SAFETY: (i, p) lies inside the validated extent of `a`.
-            abuf.push(unsafe { *a.offset(i as isize * rs_a + p as isize * cs_a) });
+    // the few rows of `a`, contiguous: read in place when they already are (copying a 2M-element row one element at a time cost
+    // more than the whole dot product), else gathered
+    let mut gathered: Vec<f32> = Vec::new();
+    if cs_a != 1 {
+        gathered.reserve(m * k);
+        for i in 0..m {
+            for p in 0..k {
+                // SAFETY: (i, p) lies inside the validated extent of `a`.
+                gathered.push(unsafe { *a.offset(i as isize * rs_a + p as isize * cs_a) });
+            }
         }
     }
+    let rows: Vec<&[f32]> = (0..m)
+        .map(|i| {
+            if cs_a == 1 {
+                // SAFETY: row i of `a` holds k contiguous elements inside the validated extent.
+                unsafe { std::slice::from_raw_parts(a.offset(i as isize * rs_a), k) }
+            } else {
+                &gathered[i * k..(i + 1) * k]
+            }
+        })
+        .collect();
     let (cp, bp) = (c as usize, b as usize);
     if rs_b == 1 {
+        // a handful of long dot products (a vector against a vector): the columns alone cannot occupy the threads, so the depth is
+        // cut into fixed parts whose f64 partial sums are added in order (the same result for any thread count)
+        #[cfg(feature = "rayon")]
+        if !serial && m * n <= 32 && k >= 1 << 17 {
+            const PART: usize = 1 << 16;
+            let parts = k.div_ceil(PART);
+            let partial: Vec<f64> = (0..m * n * parts)
+                .into_par_iter()
+                .map(|t| {
+                    let (pair, part) = (t / parts, t % parts);
+                    let (i, j) = (pair / n, pair % n);
+                    let (lo, hi) = (part * PART, ((part + 1) * PART).min(k));
+                    // SAFETY: column j of `b` holds k contiguous elements inside the validated extent.
+                    let col = unsafe { std::slice::from_raw_parts((bp as *const f32).offset(j as isize * cs_b).add(lo), hi - lo) };
+                    dot_f64_of_f32(&rows[i][lo..hi], col)
+                })
+                .collect();
+            for pair in 0..m * n {
+                let sum: f64 = partial[pair * parts..(pair + 1) * parts].iter().sum();
+                // SAFETY: pair = i * n + j is inside the m x n output.
+                unsafe { *(cp as *mut f32).add(pair) = sum as f32 };
+            }
+            return true;
+        }
         // columns of `b` are contiguous (a transposed weight): one f64 dot per output element
         let col_task = |j: usize| {
             // SAFETY: column j of `b` holds k contiguous elements inside the validated extent; each task owns column j of `c`.
             let col = unsafe { std::slice::from_raw_parts((bp as *const f32).offset(j as isize * cs_b), k) };
             for i in 0..m {
-                unsafe { *(cp as *mut f32).add(i * n + j) = dot_f64_of_f32(&abuf[i * k..(i + 1) * k], col) as f32 };
+                unsafe { *(cp as *mut f32).add(i * n + j) = dot_f64_of_f32(rows[i], col) as f32 };
             }
         };
         #[cfg(feature = "rayon")]
@@ -532,7 +642,7 @@ unsafe fn gemm_small_m_f64(m: usize, n: usize, k: usize, c: *mut f32, a: *const 
                 // SAFETY: row p of `b`, columns j0..j0 + w, is inside the validated extent.
                 let brow = unsafe { std::slice::from_raw_parts((bp as *const f32).offset(p as isize * rs_b + j0 as isize), w) };
                 for i in 0..m {
-                    axpy_f64_of_f32(&mut acc[i * w..(i + 1) * w], brow, abuf[i * k + p] as f64);
+                    axpy_f64_of_f32(&mut acc[i * w..(i + 1) * w], brow, rows[i][p] as f64);
                 }
             }
             for i in 0..m {
@@ -573,10 +683,10 @@ unsafe fn gemm_via_f64(m: usize, n: usize, k: usize, c: *mut f32, a: *const f32,
     if (m <= SMALL_M || (m <= MEDIUM_M && n.saturating_mul(k) >= 1 << 22)) && unsafe { gemm_small_m_f64(m, n, k, c, a, cs_a, rs_a, b, cs_b, rs_b, parallelism) } {
         return;
     }
-    // inside a rayon worker (the items of a batched matmul) a product of modest size stays on its thread: nesting the widening and
+    // inside a parallel loop (the items of a batched matmul) a product of modest size stays on its thread: nesting the widening and
     // the kernel's own parallelism there costs several times what the product does
     #[cfg(feature = "rayon")]
-    let in_worker = rayon::current_thread_index().is_some() && m.saturating_mul(n).saturating_mul(k) <= 1 << 30;
+    let in_worker = crate::hot::in_parallel() && m.saturating_mul(n).saturating_mul(k) <= 1 << 30;
     #[cfg(not(feature = "rayon"))]
     let in_worker = false;
     let serial = in_worker || matches!(parallelism, ::gemm::Parallelism::None);
@@ -749,9 +859,8 @@ pub(crate) fn transpose_pack_lhs(a: &[f32], off: usize, cs: usize, m: usize, k: 
             }
         }
     };
-    #[cfg(feature = "rayon")]
-    if m * k >= 1 << 16 {
-        dst[..m * k].par_chunks_mut(BAND * k).enumerate().for_each(|(bi, rows)| band(bi, rows));
+    if m * k >= 1 << 16 && !crate::hot::in_parallel() {
+        crate::hot::for_chunks_mut(&mut dst[..m * k], BAND * k, band);
         return;
     }
     for (bi, rows) in dst[..m * k].chunks_mut(BAND * k).enumerate() {
@@ -846,6 +955,60 @@ pub fn gemm_f32_strided(
     }
 
     gemm_f32_macro_m(a, off_a, rs_a, cs_a, b, off_b, rs_b, cs_b, c, m, k, n);
+}
+
+/// Single-threaded `c = a @ b` written into an `m x n` block of a wider row-major matrix (row stride `ldc`), with the
+/// depth chains of [`gemm_f32_strided_seq`] (`Highest` and the portable build go through a contiguous temporary). For tiled
+/// kernels whose tasks write interleaved blocks of one output, which therefore cannot each hold a `&mut` slice of it.
+///
+/// # Safety
+/// `c` must be valid for writes of the `m x n` block (`(m - 1) * ldc + n` elements from `c`), and nothing else may access
+/// those elements during the call.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_f32_seq_into(
+    a: &[f32],
+    off_a: usize,
+    rs_a: isize,
+    cs_a: isize,
+    b: &[f32],
+    off_b: usize,
+    rs_b: isize,
+    cs_b: isize,
+    c: *mut f32,
+    ldc: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    #[cfg(feature = "fast-gemm")]
+    {
+        let mode = precision_mode();
+        if mode != PrecisionMode::Highest
+            && k > 0
+            && strided_within(a.len(), off_a, rs_a, cs_a, m, k)
+            && strided_within(b.len(), off_b, rs_b, cs_b, k, n)
+        {
+            // the chain split of `gemm_chunked` for f32, so a tile gets the same depth chains as the whole product
+            let kc = if mode == PrecisionMode::Fastest { FASTEST_SLICE } else { k_chunk() };
+            let chunks = if kc > 0 && k > kc + kc / 2 { k.div_ceil(kc) } else { 1 };
+            let wide = chunks > CHAIN_GROUP && mode != PrecisionMode::Fastest;
+            // SAFETY: the extents of `a` and `b` were checked; the caller guarantees the block of `c`.
+            unsafe {
+                gemm_chain_loop(m, n, ldc as isize, k, c, a.as_ptr().add(off_a), cs_a, rs_a, b.as_ptr().add(off_b), cs_b, rs_b, chunks, wide);
+            }
+            return;
+        }
+    }
+    let mut tmp = crate::pool::take_f32(m * n).unwrap_or_else(|| vec![0.0; m * n]);
+    gemm_f32_strided_seq(a, off_a, rs_a, cs_a, b, off_b, rs_b, cs_b, &mut tmp, m, k, n);
+    for (i, row) in tmp.chunks(n).enumerate() {
+        // SAFETY: row `i` of the block, guaranteed writable by the caller.
+        unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), c.add(i * ldc), n) };
+    }
+    crate::pool::give(tmp);
 }
 
 /// Single-threaded strided `f32` GEMM for use inside outer `rayon` parallel loops (avoids thread oversubscription).
@@ -1411,11 +1574,10 @@ pub fn batched_gemm_f32(
 
     #[cfg(feature = "rayon")]
     if nb > 1 && nb * m * k * n >= 32 * 32 * 32 {
-        out.par_chunks_mut(stride_c)
-            .zip(batch_offsets.par_iter())
-            .for_each(|(c_slice, &(off_a, off_b))| {
-                gemm_f32_strided(a, off_a, rs_a, cs_a, b, off_b, rs_b, cs_b, c_slice, m, k, n);
-            });
+        crate::hot::for_chunks_mut(&mut out, stride_c, |i, c_slice| {
+            let (off_a, off_b) = batch_offsets[i];
+            gemm_f32_strided(a, off_a, rs_a, cs_a, b, off_b, rs_b, cs_b, c_slice, m, k, n);
+        });
         return out;
     }
 
@@ -1447,20 +1609,25 @@ pub fn batched_gemm_f64(
     let out_len = nb
         .checked_mul(stride_c)
         .expect("batched_gemm_f64: batch output size overflows");
-    let mut out = vec![0.0f64; out_len];
+    // recycled when there is a product to write (as for f32: a fresh 128 MB output faulted in its pages on every call); the
+    // kernel overwrites it, and the loop below zeroes its block before accumulating
+    let mut out = if k > 0 { crate::pool::take::<f64>(out_len).unwrap_or_else(|| vec![0.0f64; out_len]) } else { vec![0.0f64; out_len] };
     if nb == 0 || stride_c == 0 || k == 0 {
         return out;
     }
 
     let run_one = |c_slice: &mut [f64], off_a: usize, off_b: usize| {
+        // the kernel from 16 x 16 x 16 up: the plain loops below ran 64 x 64 x 64 in 38 us (140 with a transposed right
+        // operand, read across its rows) against 5 for the reference
         #[cfg(feature = "fast-gemm")]
-        if m * k * n > SMALL
+        if m * k * n > 16 * 16 * 16
             && gemm_fast::<f64>(
                 a, off_a, rs_a, cs_a, b, off_b, rs_b, cs_b, c_slice, m, k, n, 0.0, 1.0,
             )
         {
             return;
         }
+        c_slice.fill(0.0);
         for i in 0..m {
             let c_row = &mut c_slice[i * n..(i + 1) * n];
             let a_row_base = off_a as isize + (i as isize) * rs_a;
@@ -1592,6 +1759,32 @@ mod tests {
                             (got - w).abs() <= 1e-9,
                             "f64 {m}x{k}x{n} layouts ({ia},{ib}) element {idx}: {got} vs {w}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A small output over a deep `k` is split along `k` across threads: every layout, f32 and f64, against the reference,
+    /// within a bound scaled by `sum |a| |b|` of each element.
+    #[test]
+    fn deep_products_split_along_k_match_the_reference() {
+        for (m, k, n) in [(32usize, 8192usize, 32usize), (40, 4100, 24), (64, 4096, 64)] {
+            for (ia, a) in layouts(m, k, 7).iter().enumerate() {
+                for (ib, b) in layouts(k, n, 8).iter().enumerate() {
+                    let want = reference(a, b, m, k, n);
+                    let abs: Vec<f64> = {
+                        let (aa, bb) = ((a.0.iter().map(|x| x.abs()).collect(), a.1, a.2, a.3), (b.0.iter().map(|x| x.abs()).collect(), b.1, b.2, b.3));
+                        reference(&aa, &bb, m, k, n)
+                    };
+                    let c64 = batched_gemm_f64(&a.0, a.2, a.3, &b.0, b.2, b.3, &[(a.1, b.1)], m, k, n);
+                    let a32: Vec<f32> = a.0.iter().map(|&x| x as f32).collect();
+                    let b32: Vec<f32> = b.0.iter().map(|&x| x as f32).collect();
+                    let mut c32 = vec![f32::NAN; m * n]; // must be fully overwritten
+                    gemm_f32_strided(&a32, a.1, a.2, a.3, &b32, b.1, b.2, b.3, &mut c32, m, k, n);
+                    for i in 0..m * n {
+                        assert!((c64[i] - want[i]).abs() <= 1e-13 * abs[i], "f64 {m}x{k}x{n} ({ia},{ib}) element {i}: {} vs {}", c64[i], want[i]);
+                        assert!((c32[i] as f64 - want[i]).abs() <= 1e-5 * abs[i], "f32 {m}x{k}x{n} ({ia},{ib}) element {i}: {} vs {}", c32[i], want[i]);
                     }
                 }
             }

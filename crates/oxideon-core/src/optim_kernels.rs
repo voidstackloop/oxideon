@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use crate::backend::CpuStorage;
+use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
 
@@ -19,6 +21,127 @@ fn opt(h: &HashMap<String, f64>, k: &str, default: f64) -> f64 {
 
 fn l2(v: &[f64]) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+/// Element types of the host loops: the arithmetic is always `f64`, rounded once when stored.
+trait Real: Copy + Send + Sync {
+    fn up(self) -> f64;
+    fn down(v: f64) -> Self;
+}
+
+impl Real for f32 {
+    fn up(self) -> f64 {
+        f64::from(self)
+    }
+    fn down(v: f64) -> Self {
+        v as f32
+    }
+}
+
+impl Real for f64 {
+    fn up(self) -> f64 {
+        self
+    }
+    fn down(v: f64) -> Self {
+        v
+    }
+}
+
+/// Elements per task of a per-element update.
+const OPT_CHUNK: usize = 1 << 13;
+
+/// `f(param, grad, states)` on every element, on the warm workers, from the input slices into the output slices.
+fn elementwise<T: Real, const K: usize>(
+    p: &[T],
+    g: &[T],
+    s: [&[T]; K],
+    po: &mut [T],
+    so: [&mut [T]; K],
+    couple: f64,
+    f: &(impl Fn(&mut f64, f64, &mut [f64; K]) + Sync),
+) {
+    let mut states = so.map(|v| v.chunks_mut(OPT_CHUNK));
+    let mut pieces: Vec<(&mut [T], [&mut [T]; K])> = po
+        .chunks_mut(OPT_CHUNK)
+        .map(|c| (c, std::array::from_fn(|k| states[k].next().expect("states have the parameter's length"))))
+        .collect();
+    crate::hot::for_each_mut(&mut pieces, |i, (po, so)| {
+        let start = i * OPT_CHUNK;
+        for j in 0..po.len() {
+            let mut pv = p[start + j].up();
+            let mut gv = g[start + j].up();
+            if couple != 0.0 {
+                gv += couple * pv;
+            }
+            let mut sv: [f64; K] = std::array::from_fn(|k| s[k][start + j].up());
+            f(&mut pv, gv, &mut sv);
+            po[j] = T::down(pv);
+            for k in 0..K {
+                so[k][j] = T::down(sv[k]);
+            }
+        }
+    });
+}
+
+/// A per-element optimizer step with `K` state tensors. Host `f32` runs straight from the storages into pooled outputs;
+/// every other dtype goes through `f64` copies. (Every dtype used to: three or more fresh multi-megabyte `f64` buffers
+/// and a serial loop made RMSprop and friends 10-20x slower than they are.) States past `K` are returned unchanged.
+fn run<const K: usize>(
+    kind: &str,
+    param: &Tensor,
+    grad: &Tensor,
+    states: &[Tensor],
+    couple: f64,
+    f: impl Fn(&mut f64, f64, &mut [f64; K]) + Sync,
+) -> Result<(Tensor, Vec<Tensor>)> {
+    if states.len() < K {
+        return Err(Error::Msg(format!("optim_step({kind}): expected {K} state tensors, got {}", states.len())));
+    }
+    let n = param.numel();
+    if let Some(bad) = states[..K].iter().find(|t| t.numel() != n) {
+        return Err(Error::Msg(format!("optim_step({kind}): state shape {:?} does not match param shape {:?}", bad.shape(), param.shape())));
+    }
+    let shape = param.shape();
+    let inputs = [param, grad].into_iter().chain(&states[..K]);
+    if inputs.clone().all(|t| t.device().is_cpu() && t.dtype() == DType::F32) {
+        let ts = inputs.map(Tensor::contiguous).collect::<Result<Vec<_>>>()?;
+        let guards = ts.iter().map(|t| t.storage().cpu_ref()).collect::<Result<Vec<_>>>()?;
+        let slices: Option<Vec<&[f32]>> = guards
+            .iter()
+            .zip(&ts)
+            .map(|(g, t)| match &**g {
+                CpuStorage::F32(v) => t.layout().contiguous_range_in(v.len()).map(|r| &v[r]),
+                _ => None,
+            })
+            .collect();
+        if let Some(sl) = slices {
+            let buffer = || crate::pool::take::<f32>(n).filter(|v| v.len() == n).unwrap_or_else(|| vec![0.0; n]);
+            let mut po = buffer();
+            let mut so: [Vec<f32>; K] = std::array::from_fn(|_| buffer());
+            elementwise(sl[0], sl[1], std::array::from_fn(|k| sl[2 + k]), &mut po, so.each_mut().map(Vec::as_mut_slice), couple, &f);
+            let new_p = Tensor::from_vec(po, shape)?;
+            let mut new_states = Vec::with_capacity(states.len());
+            for (v, old) in so.into_iter().zip(states) {
+                new_states.push(Tensor::from_vec(v, old.shape())?);
+            }
+            new_states.extend(states[K..].iter().cloned());
+            return Ok((new_p, new_states));
+        }
+    }
+    let p = param.to_vec::<f64>()?;
+    let g = grad.to_vec::<f64>()?;
+    let s = states[..K].iter().map(|t| t.to_vec::<f64>()).collect::<Result<Vec<_>>>()?;
+    let mut po = vec![0.0f64; n];
+    let mut so: [Vec<f64>; K] = std::array::from_fn(|_| vec![0.0; n]);
+    elementwise(&p, &g, std::array::from_fn(|k| s[k].as_slice()), &mut po, so.each_mut().map(Vec::as_mut_slice), couple, &f);
+    let dev = param.device();
+    let new_p = Tensor::from_slice_on(&po, shape, &dev)?.to_dtype(param.dtype())?;
+    let mut new_states = Vec::with_capacity(states.len());
+    for (v, old) in so.iter().zip(states) {
+        new_states.push(Tensor::from_slice_on(v, old.shape(), &dev)?.to_dtype(old.dtype())?);
+    }
+    new_states.extend(states[K..].iter().cloned());
+    Ok((new_p, new_states))
 }
 
 /// One optimizer step for one parameter. `states` are the algorithm's state tensors (see each arm), `h` its
@@ -37,111 +160,81 @@ pub fn optim_step(
     if let Some(out) = cuda_step(kind, param, grad, states, h)? {
         return Ok(out);
     }
-    let mut p = param.to_vec::<f64>()?;
-    let mut g = grad.to_vec::<f64>()?;
-    let mut s: Vec<Vec<f64>> = states.iter().map(|t| t.to_vec::<f64>()).collect::<Result<_>>()?;
-    let n = p.len();
     let wd = opt(h, "weight_decay", 0.0);
-    let need = |count: usize| -> Result<()> {
-        if states.len() < count {
-            return Err(Error::Msg(format!("optim_step({kind}): expected {count} state tensors, got {}", states.len())));
-        }
-        Ok(())
-    };
-    // L2-style weight decay (added to the gradient), used by the reference library algorithms below
-    let couple_wd = |g: &mut [f64], p: &[f64]| {
-        if wd != 0.0 {
-            for (gi, pi) in g.iter_mut().zip(p) {
-                *gi += wd * pi;
-            }
-        }
-    };
+    // Per-element algorithms: `wd` as the first argument of `run` is L2 weight decay added to the gradient (as the
+    // reference library does), 0 where the algorithm decays on its own or not at all.
     match kind {
         // states: square_avg, momentum_buffer, grad_avg
         "rmsprop" => {
-            need(3)?;
-            couple_wd(&mut g, &p);
             let (lr, alpha, eps, momentum) = (get(h, "lr")?, get(h, "alpha")?, get(h, "eps")?, opt(h, "momentum", 0.0));
             let centered = opt(h, "centered", 0.0) != 0.0;
-            let (sq, rest) = s.split_at_mut(1);
-            let (buf, ga) = rest.split_at_mut(1);
-            let (sq, buf, ga) = (&mut sq[0], &mut buf[0], &mut ga[0]);
-            for i in 0..n {
-                sq[i] = alpha * sq[i] + (1.0 - alpha) * g[i] * g[i];
+            if !centered && momentum <= 0.0 {
+                // the plain form touches `square_avg` alone: the two unused buffers are handed back as they are
+                return run(kind, param, grad, states, wd, |p, g, [sq]: &mut [f64; 1]| {
+                    *sq = alpha * *sq + (1.0 - alpha) * g * g;
+                    *p -= lr * g / (sq.sqrt() + eps);
+                });
+            }
+            return run(kind, param, grad, states, wd, |p, g, [sq, buf, ga]: &mut [f64; 3]| {
+                *sq = alpha * *sq + (1.0 - alpha) * g * g;
                 let avg = if centered {
-                    ga[i] = alpha * ga[i] + (1.0 - alpha) * g[i];
-                    (sq[i] - ga[i] * ga[i]).sqrt() + eps
+                    *ga = alpha * *ga + (1.0 - alpha) * g;
+                    (*sq - *ga * *ga).sqrt() + eps
                 } else {
-                    sq[i].sqrt() + eps
+                    sq.sqrt() + eps
                 };
                 if momentum > 0.0 {
-                    buf[i] = momentum * buf[i] + g[i] / avg;
-                    p[i] -= lr * buf[i];
+                    *buf = momentum * *buf + g / avg;
+                    *p -= lr * *buf;
                 } else {
-                    p[i] -= lr * g[i] / avg;
+                    *p -= lr * g / avg;
                 }
-            }
+            });
         }
         // states: sum; h: clr (the decayed learning rate)
         "adagrad" => {
-            need(1)?;
-            couple_wd(&mut g, &p);
             let (clr, eps) = (get(h, "clr")?, get(h, "eps")?);
-            let sum = &mut s[0];
-            for i in 0..n {
-                sum[i] += g[i] * g[i];
-                p[i] -= clr * g[i] / (sum[i].sqrt() + eps);
-            }
+            return run(kind, param, grad, states, wd, |p, g, [sum]: &mut [f64; 1]| {
+                *sum += g * g;
+                *p -= clr * g / (sum.sqrt() + eps);
+            });
         }
         // states: square_avg, acc_delta
         "adadelta" => {
-            need(2)?;
-            couple_wd(&mut g, &p);
             let (lr, rho, eps) = (get(h, "lr")?, get(h, "rho")?, get(h, "eps")?);
-            let (a, b) = s.split_at_mut(1);
-            let (sq, acc) = (&mut a[0], &mut b[0]);
-            for i in 0..n {
-                sq[i] = rho * sq[i] + (1.0 - rho) * g[i] * g[i];
-                let delta = (acc[i] + eps).sqrt() / (sq[i] + eps).sqrt() * g[i];
-                acc[i] = rho * acc[i] + (1.0 - rho) * delta * delta;
-                p[i] -= lr * delta;
-            }
+            return run(kind, param, grad, states, wd, |p, g, [sq, acc]: &mut [f64; 2]| {
+                *sq = rho * *sq + (1.0 - rho) * g * g;
+                let delta = (*acc + eps).sqrt() / (*sq + eps).sqrt() * g;
+                *acc = rho * *acc + (1.0 - rho) * delta * delta;
+                *p -= lr * delta;
+            });
         }
         // states: exp_avg, exp_inf; h: step
         "adamax" => {
-            need(2)?;
-            couple_wd(&mut g, &p);
             let (lr, b1, b2, eps, step) = (get(h, "lr")?, get(h, "beta1")?, get(h, "beta2")?, get(h, "eps")?, get(h, "step")?);
             let clr = lr / (1.0 - b1.powf(step));
-            let (a, b) = s.split_at_mut(1);
-            let (m, u) = (&mut a[0], &mut b[0]);
-            for i in 0..n {
-                m[i] = b1 * m[i] + (1.0 - b1) * g[i];
-                u[i] = (b2 * u[i]).max(g[i].abs() + eps);
-                p[i] -= clr * m[i] / u[i];
-            }
+            return run(kind, param, grad, states, wd, |p, g, [m, u]: &mut [f64; 2]| {
+                *m = b1 * *m + (1.0 - b1) * g;
+                *u = (b2 * *u).max(g.abs() + eps);
+                *p -= clr * *m / *u;
+            });
         }
         // states: exp_avg, exp_avg_sq; h: step, mu, mu_next, mu_product (already including mu)
         "nadam" => {
-            need(2)?;
-            couple_wd(&mut g, &p);
             let (lr, b1, b2, eps, step) = (get(h, "lr")?, get(h, "beta1")?, get(h, "beta2")?, get(h, "eps")?, get(h, "step")?);
             let (mu, mu_next, prod) = (get(h, "mu")?, get(h, "mu_next")?, get(h, "mu_product")?);
             let bc2 = 1.0 - b2.powf(step);
-            let (a, b) = s.split_at_mut(1);
-            let (m, v) = (&mut a[0], &mut b[0]);
-            for i in 0..n {
-                m[i] = b1 * m[i] + (1.0 - b1) * g[i];
-                v[i] = b2 * v[i] + (1.0 - b2) * g[i] * g[i];
-                let denom = (v[i] / bc2).sqrt() + eps;
-                p[i] -= lr * (1.0 - mu) / (1.0 - prod) * g[i] / denom;
-                p[i] -= lr * mu_next / (1.0 - prod * mu_next) * m[i] / denom;
-            }
+            let (cg, cm) = (lr * (1.0 - mu) / (1.0 - prod), lr * mu_next / (1.0 - prod * mu_next));
+            return run(kind, param, grad, states, wd, |p, g, [m, v]: &mut [f64; 2]| {
+                *m = b1 * *m + (1.0 - b1) * g;
+                *v = b2 * *v + (1.0 - b2) * g * g;
+                let denom = (*v / bc2).sqrt() + eps;
+                *p -= cg * g / denom;
+                *p -= cm * *m / denom;
+            });
         }
         // states: exp_avg, exp_avg_sq; h: step
         "radam" => {
-            need(2)?;
-            couple_wd(&mut g, &p);
             let (lr, b1, b2, eps, step) = (get(h, "lr")?, get(h, "beta1")?, get(h, "beta2")?, get(h, "eps")?, get(h, "step")?);
             let (bc1, bc2) = (1.0 - b1.powf(step), 1.0 - b2.powf(step));
             let rho_inf = 2.0 / (1.0 - b2) - 1.0;
@@ -151,49 +244,92 @@ pub fn optim_step(
             } else {
                 None
             };
-            let (a, b) = s.split_at_mut(1);
-            let (m, v) = (&mut a[0], &mut b[0]);
-            for i in 0..n {
-                m[i] = b1 * m[i] + (1.0 - b1) * g[i];
-                v[i] = b2 * v[i] + (1.0 - b2) * g[i] * g[i];
-                let m_hat = m[i] / bc1;
-                p[i] -= match rect {
-                    Some(r) => m_hat * lr * (bc2.sqrt() / (v[i].sqrt() + eps)) * r,
+            let root = bc2.sqrt();
+            return run(kind, param, grad, states, wd, |p, g, [m, v]: &mut [f64; 2]| {
+                *m = b1 * *m + (1.0 - b1) * g;
+                *v = b2 * *v + (1.0 - b2) * g * g;
+                let m_hat = *m / bc1;
+                *p -= match rect {
+                    Some(r) => m_hat * lr * (root / (v.sqrt() + eps)) * r,
                     None => m_hat * lr,
                 };
-            }
+            });
         }
         // states: ax; h: eta, mu, lambd (the step's eta / mu, before their update)
         "asgd" => {
-            need(1)?;
-            couple_wd(&mut g, &p);
             let (eta, mu, lambd) = (get(h, "eta")?, get(h, "mu")?, get(h, "lambd")?);
-            let ax = &mut s[0];
-            for i in 0..n {
-                p[i] *= 1.0 - lambd * eta;
-                p[i] -= eta * g[i];
+            return run(kind, param, grad, states, wd, |p, g, [ax]: &mut [f64; 1]| {
+                *p *= 1.0 - lambd * eta;
+                *p -= eta * g;
                 if mu != 1.0 {
-                    ax[i] += (p[i] - ax[i]) * mu;
+                    *ax += (*p - *ax) * mu;
                 } else {
-                    ax[i] = p[i];
+                    *ax = *p;
                 }
-            }
+            });
         }
         // states: exp_avg (decoupled weight decay, sign update)
         "lion" => {
-            need(1)?;
             let (lr, b1, b2) = (get(h, "lr")?, get(h, "beta1")?, get(h, "beta2")?);
-            let m = &mut s[0];
-            for i in 0..n {
+            return run(kind, param, grad, states, 0.0, |p, g, [m]: &mut [f64; 1]| {
                 if wd != 0.0 {
-                    p[i] -= lr * wd * p[i];
+                    *p -= lr * wd * *p;
                 }
-                let c = b1 * m[i] + (1.0 - b1) * g[i];
+                let c = b1 * *m + (1.0 - b1) * g;
                 let sgn = if c > 0.0 { 1.0 } else if c < 0.0 { -1.0 } else { 0.0 };
-                p[i] -= lr * sgn;
-                m[i] = b2 * m[i] + (1.0 - b2) * g[i];
-            }
+                *p -= lr * sgn;
+                *m = b2 * *m + (1.0 - b2) * g;
+            });
         }
+        // states: prev, step_size
+        "rprop" => {
+            let (eta_minus, eta_plus) = (get(h, "eta_minus")?, get(h, "eta_plus")?);
+            let (smin, smax) = (get(h, "step_size_min")?, get(h, "step_size_max")?);
+            if smin > smax || smin.is_nan() || smax.is_nan() {
+                return Err(Error::Msg(format!("optim_step(rprop): invalid step sizes ({smin}, {smax})")));
+            }
+            return run(kind, param, grad, states, 0.0, |p, g, [prev, size]: &mut [f64; 2]| {
+                let prod = g * *prev;
+                let factor = if prod > 0.0 { eta_plus } else if prod < 0.0 { eta_minus } else { 1.0 };
+                *size = (*size * factor).clamp(smin, smax);
+                let gi = if prod < 0.0 { 0.0 } else { g };
+                let sgn = if gi > 0.0 { 1.0 } else if gi < 0.0 { -1.0 } else { 0.0 };
+                *p -= sgn * *size;
+                *prev = gi;
+            });
+        }
+        // states: accumulator (sum of squared gradients), linear; h: lr, lr_power (<= 0), l1, l2, l2_shrinkage.
+        // FTRL-Proximal (McMahan et al. 2013): the weight is the closed-form minimiser of the regularised linear model.
+        "ftrl" => {
+            let (lr, pw) = (get(h, "lr")?, get(h, "lr_power")?);
+            let (l1, l2, shrink) = (opt(h, "l1", 0.0), opt(h, "l2", 0.0), opt(h, "l2_shrinkage", 0.0));
+            if l1 < 0.0 || l1.is_nan() {
+                return Err(Error::Msg(format!("optim_step(ftrl): invalid l1 {l1}")));
+            }
+            return run(kind, param, grad, states, 0.0, |p, g, [acc, lin]: &mut [f64; 2]| {
+                let gs = g + 2.0 * shrink * *p; // the shrinkage gradient feeds the linear term only
+                let new_acc = *acc + g * g;
+                let sigma = (new_acc.powf(-pw) - acc.powf(-pw)) / lr;
+                *lin += gs - sigma * *p;
+                let quad = new_acc.powf(-pw) / lr + 2.0 * l2;
+                *p = if lin.abs() > l1 { (lin.clamp(-l1, l1) - *lin) / quad } else { 0.0 };
+                *acc = new_acc;
+            });
+        }
+        _ => {}
+    }
+    // Lamb and Adafactor use whole-tensor norms
+    let mut p = param.to_vec::<f64>()?;
+    let g = grad.to_vec::<f64>()?;
+    let mut s: Vec<Vec<f64>> = states.iter().map(|t| t.to_vec::<f64>()).collect::<Result<_>>()?;
+    let n = p.len();
+    let need = |count: usize| -> Result<()> {
+        if states.len() < count {
+            return Err(Error::Msg(format!("optim_step({kind}): expected {count} state tensors, got {}", states.len())));
+        }
+        Ok(())
+    };
+    match kind {
         // states: exp_avg, exp_avg_sq; h: step (layer-wise trust ratio)
         "lamb" => {
             need(2)?;
@@ -282,41 +418,6 @@ pub fn optim_step(
                 p[i] -= u[i];
             }
         }
-        // states: prev, step_size
-        "rprop" => {
-            need(2)?;
-            let (eta_minus, eta_plus) = (get(h, "eta_minus")?, get(h, "eta_plus")?);
-            let (smin, smax) = (get(h, "step_size_min")?, get(h, "step_size_max")?);
-            let (a, b) = s.split_at_mut(1);
-            let (prev, size) = (&mut a[0], &mut b[0]);
-            for i in 0..n {
-                let prod = g[i] * prev[i];
-                let factor = if prod > 0.0 { eta_plus } else if prod < 0.0 { eta_minus } else { 1.0 };
-                size[i] = (size[i] * factor).clamp(smin, smax);
-                let gi = if prod < 0.0 { 0.0 } else { g[i] };
-                let sgn = if gi > 0.0 { 1.0 } else if gi < 0.0 { -1.0 } else { 0.0 };
-                p[i] -= sgn * size[i];
-                prev[i] = gi;
-            }
-        }
-        // states: accumulator (sum of squared gradients), linear; h: lr, lr_power (<= 0), l1, l2, l2_shrinkage.
-        // FTRL-Proximal (McMahan et al. 2013): the weight is the closed-form minimiser of the regularised linear model.
-        "ftrl" => {
-            need(2)?;
-            let (lr, pw) = (get(h, "lr")?, get(h, "lr_power")?);
-            let (l1, l2, shrink) = (opt(h, "l1", 0.0), opt(h, "l2", 0.0), opt(h, "l2_shrinkage", 0.0));
-            let (a, b) = s.split_at_mut(1);
-            let (acc, lin) = (&mut a[0], &mut b[0]);
-            for i in 0..n {
-                let gs = g[i] + 2.0 * shrink * p[i]; // the shrinkage gradient feeds the linear term only
-                let new_acc = acc[i] + g[i] * g[i];
-                let sigma = (new_acc.powf(-pw) - acc[i].powf(-pw)) / lr;
-                lin[i] += gs - sigma * p[i];
-                let quad = new_acc.powf(-pw) / lr + 2.0 * l2;
-                p[i] = if lin[i].abs() > l1 { (lin[i].clamp(-l1, l1) - lin[i]) / quad } else { 0.0 };
-                acc[i] = new_acc;
-            }
-        }
         other => return Err(Error::Msg(format!("optim_step: unknown optimizer '{other}'"))),
     }
     let dev = param.device();
@@ -381,6 +482,23 @@ mod tests {
         assert!((np.to_vec::<f64>().unwrap()[0] - want).abs() < 1e-12);
         assert!(optim_step("rmsprop", &p, &g, std::slice::from_ref(&z), &h(&[("lr", 0.1)])).is_err());
         assert!(optim_step("nope", &p, &g, &[], &h(&[])).is_err());
+    }
+
+    #[test]
+    fn f32_host_path_matches_the_f64_path_across_chunks() {
+        let n = OPT_CHUNK * 2 + 17;
+        let wave = |k: usize| (0..n).map(|i| ((i * k + 1) as f32 * 0.37).sin()).collect::<Vec<f32>>();
+        let (p, g) = (Tensor::from_slice(&wave(1), &[n]).unwrap(), Tensor::from_slice(&wave(2), &[n]).unwrap());
+        let st: Vec<Tensor> = (3..6).map(|k| Tensor::from_slice(&wave(k), &[n]).unwrap().abs().unwrap()).collect();
+        let hp = h(&[("lr", 0.1), ("alpha", 0.9), ("eps", 1e-8), ("momentum", 0.5), ("centered", 1.0), ("weight_decay", 0.1)]);
+        let wide = |t: &Tensor| t.to_dtype(DType::F64).unwrap();
+        let (np, ns) = optim_step("rmsprop", &p, &g, &st, &hp).unwrap();
+        let (wp, ws) = optim_step("rmsprop", &wide(&p), &wide(&g), &st.iter().map(wide).collect::<Vec<_>>(), &hp).unwrap();
+        for (a, b) in std::iter::once((&np, &wp)).chain(ns.iter().zip(&ws)) {
+            let narrow: Vec<f32> = b.to_vec::<f64>().unwrap().iter().map(|&v| v as f32).collect();
+            let got = a.to_vec::<f32>().unwrap();
+            assert!(got.iter().zip(&narrow).all(|(x, y)| x == y || (x.is_nan() && y.is_nan())));
+        }
     }
 
     #[test]

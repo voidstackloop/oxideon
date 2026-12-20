@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import oxideon as ox
+import oxideon.distributions as D
 from oxideon.oxideon import Categorical as RustCategorical
 from oxideon.oxideon import Laplace as RustLaplace
 from oxideon.oxideon import Normal as RustNormal
@@ -96,3 +97,64 @@ def test_distributions_reject_bad_params():
     for bad in [0.0, -1.0, float("nan"), float("inf")]:
         with pytest.raises(Exception, match="temperature"):
             c.gumbel_softmax(bad, False)
+
+
+def test_categorical_masked_and_confident_logits_stay_finite():
+    # logits=[2, 1] used to report `.logits` off by the maximum; -inf (action masking) gave nan everywhere
+    np.testing.assert_allclose(D.Categorical(logits=ox.tensor([2.0, 1.0])).logits.numpy(), [-0.31326, -1.31326], rtol=1e-4)
+    for big in (float("-inf"), -200.0):
+        for cls, value in ((D.Categorical, ox.tensor(0)), (D.OneHotCategorical, ox.tensor([1.0, 0.0, 0.0]))):
+            l = ox.tensor([1.0, big, 0.0]).requires_grad_(True)
+            d = cls(logits=l)
+            lp = d.log_prob(value)
+            lp.backward()
+            np.testing.assert_allclose(lp.item(), -0.31326, rtol=1e-4)
+            np.testing.assert_allclose(l.grad.numpy(), [0.26894, 0.0, -0.26894], atol=1e-5)
+            l.grad = None
+            ent = cls(logits=l).entropy()
+            ent.backward()
+            np.testing.assert_allclose(ent.item(), 0.58220, rtol=1e-4)
+            np.testing.assert_allclose(l.grad.numpy(), [-0.19661, 0.0, 0.19661], atol=1e-5)
+    assert D.Bernoulli(logits=ox.tensor([100.0])).log_prob(ox.tensor([1.0])).item() > -1e-6
+    assert abs(D.Bernoulli(probs=ox.tensor([1.0])).log_prob(ox.tensor([1.0])).item()) < 1e-6
+
+
+_KL_CASES = {
+    "bernoulli_logits": (lambda t: D.Bernoulli(logits=t), lambda: D.Bernoulli(probs=ox.tensor([0.3, 0.6, 0.5]))),
+    "bernoulli_probs": (lambda t: D.Bernoulli(probs=t.sigmoid()), lambda: D.Bernoulli(probs=ox.tensor([0.3, 0.6, 0.5]))),
+    "categorical": (lambda t: D.Categorical(logits=t), lambda: D.Categorical(logits=ox.tensor([0.1, -0.4, 0.3]))),
+    "onehot": (lambda t: D.OneHotCategorical(logits=t), lambda: D.OneHotCategorical(logits=ox.tensor([0.1, -0.4, 0.3]))),
+    "laplace": (lambda t: D.Laplace(t, t.exp()), lambda: D.Laplace(0.1, 1.5)),
+    "exponential": (lambda t: D.Exponential(t.exp()), lambda: D.Exponential(2.0)),
+    "uniform": (lambda t: D.Uniform(t, t + 1.0), lambda: D.Uniform(-3.0, 4.0)),
+}
+
+
+@pytest.mark.parametrize("name", list(_KL_CASES))
+def test_kl_divergence_carries_gradients(name):
+    """These KLs were computed in numpy: no gradient ever reached the parameters."""
+    make_p, make_q = _KL_CASES[name]
+    x = np.array([0.4, -0.7, 0.2], dtype=np.float32)
+    t = ox.from_numpy(x.copy()).requires_grad_(True)
+    kl = D.kl_divergence(make_p(t), make_q())
+    kl.sum().backward()
+    assert t.grad is not None
+    q = make_q()
+    eps = 1e-2
+    for i in range(3):
+        step = np.zeros(3, dtype=np.float32)
+        step[i] = eps
+        hi = float(D.kl_divergence(make_p(ox.from_numpy(x + step)), q).numpy().sum())
+        lo = float(D.kl_divergence(make_p(ox.from_numpy(x - step)), q).numpy().sum())
+        np.testing.assert_allclose(t.grad.numpy()[i], (hi - lo) / (2 * eps), atol=2e-3)
+    # a KL divergence is never negative
+    assert np.all(kl.detach().numpy() >= -1e-6)
+
+
+def test_bernoulli_entropy_carries_gradient():
+    l = ox.tensor([0.4, -0.7]).requires_grad_(True)
+    D.Bernoulli(logits=l).entropy().sum().backward()
+    x = np.array([0.4, -0.7])
+    p = 1 / (1 + np.exp(-x))
+    np.testing.assert_allclose(l.grad.numpy(), -x * p * (1 - p), rtol=1e-4)
+

@@ -41,6 +41,21 @@ fn fast_conv_paths_match_the_generic_path() {
         (1, 32, 9, 9, 32, 3, 1, 1, 1, true),    // winograd, small kernel with 8-deep channel chains
         (2, 36, 8, 10, 5, 3, 1, 1, 1, false),   // winograd, 8-deep chains plus a short last chain, c_out % 4 != 0
         (2, 8, 15, 15, 8, 3, 2, 1, 1, true),    // strided
+        // tiled im2col: several tiles per image, a short last tile, no padding (a reused tile buffer is not cleared),
+        // a 7x7 stride-2 stem, stride 1 with out_w < 8, and a deep kernel (576 rows per column)
+        (2, 3, 40, 40, 8, 7, 2, 3, 1, true),
+        (1, 4, 21, 19, 5, 3, 2, 0, 1, false),
+        (2, 3, 12, 30, 4, 3, 1, 2, 2, true),
+        (2, 3, 9, 6, 4, 3, 1, 0, 1, true),
+        (1, 64, 9, 9, 8, 3, 2, 1, 1, true),
+        // weights past 1 MB with narrow tiles: the whole-batch im2col product (padded and strided; dilated without padding)
+        (2, 64, 6, 6, 512, 3, 2, 1, 1, true),
+        (1, 64, 7, 9, 512, 3, 1, 0, 2, false),
+        // ... and its weight gradient as one product over the batch (256+ output positions): a patch embedding, padded strided
+        (4, 3, 128, 128, 384, 16, 16, 0, 1, true),
+        (2, 64, 24, 24, 512, 3, 2, 1, 1, true),
+        // weight gradient in position tiles: 1600 positions, several tiles and a short last one, padding
+        (2, 16, 40, 40, 16, 3, 1, 1, 1, true),
         (2, 6, 14, 14, 5, 3, 1, 2, 2, true),    // dilated
         (4, 5, 6, 6, 7, 1, 1, 0, 1, true),      // 1x1
         (1, 3, 5, 5, 4, 3, 1, 1, 1, false),     // tiny

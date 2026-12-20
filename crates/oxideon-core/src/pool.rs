@@ -3,7 +3,7 @@
 //! 4 MB result against 132 us into a warm buffer). Storage dropped by a tensor is kept here and handed to the next kernel
 //! that produces a result of the same length.
 //!
-//! The pool is bounded ([`set_limit_bytes`], default 256 MiB, at most [`PER_LEN`] buffers per length); when it is full the
+//! The pool is bounded ([`set_limit_bytes`] or `OXIDEON_POOL_MB`, default 1 GiB, at most [`PER_LEN`] buffers per length); when it is full the
 //! lengths that have gone unused the longest are evicted, so a program that moves on to other tensor sizes keeps
 //! recycling. [`clear`] empties it. Recycled buffers still hold their old values, so every kernel that takes one
 //! overwrites all of it.
@@ -17,7 +17,21 @@ pub const MIN_LEN: usize = 32 * 1024;
 /// Buffers kept per distinct length.
 pub const PER_LEN: usize = 16;
 
-static LIMIT: AtomicUsize = AtomicUsize::new(256 << 20);
+/// `UNSET` until first read, then the cap in bytes.
+static LIMIT: AtomicUsize = AtomicUsize::new(UNSET);
+const UNSET: usize = usize::MAX;
+
+/// The cap: [`set_limit_bytes`], else `OXIDEON_POOL_MB` from the environment, else 1 GiB.
+pub fn limit_bytes() -> usize {
+    let set = LIMIT.load(Relaxed);
+    if set != UNSET {
+        return set;
+    }
+    let mb: usize = std::env::var("OXIDEON_POOL_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024);
+    // keeps a value stored by a racing `set_limit_bytes`
+    let _ = LIMIT.compare_exchange(UNSET, mb.saturating_mul(1 << 20).min(UNSET - 1), Relaxed, Relaxed);
+    LIMIT.load(Relaxed)
+}
 static HELD: AtomicUsize = AtomicUsize::new(0);
 static HITS: AtomicUsize = AtomicUsize::new(0);
 static MISSES: AtomicUsize = AtomicUsize::new(0);
@@ -48,7 +62,7 @@ pub fn set_limit_bytes(bytes: usize) {
     // every change of the limit and of the accounting happens under the `f32` shelf lock, so a `give` racing with this call sees
     // either the old limit before it or the new one after it, never a stale one
     let mut g = shelves().lock().unwrap_or_else(|p| p.into_inner());
-    LIMIT.store(bytes, Relaxed);
+    LIMIT.store(bytes.min(UNSET - 1), Relaxed);
     if held_bytes() > bytes {
         clear_locked(&mut g);
     }
@@ -76,7 +90,7 @@ pub fn give(v: Vec<f32>) {
         return;
     }
     let mut g = shelves().lock().unwrap_or_else(|p| p.into_inner());
-    let limit = LIMIT.load(Relaxed);
+    let limit = limit_bytes();
     if len * 4 > limit {
         return;
     }
@@ -154,7 +168,7 @@ pub fn give_typed<T: 'static + Send>(v: Vec<T>) {
     }
     // lock order: the f32 shelves first (they own the shared byte accounting), then the typed ones
     let _accounting = shelves().lock().unwrap_or_else(|p| p.into_inner());
-    let limit = LIMIT.load(Relaxed);
+    let limit = limit_bytes();
     if byte_len > limit {
         return;
     }
@@ -209,7 +223,7 @@ mod tests {
     #[test]
     fn concurrent_give_take_and_limit_changes_keep_the_accounting_sound() {
         let _g = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let old_limit = LIMIT.load(Relaxed);
+        let old_limit = limit_bytes();
         clear();
         let (high, low) = (12 * MIN_LEN * 8, 5 * MIN_LEN * 8);
         set_limit_bytes(high);
@@ -280,7 +294,7 @@ mod tests {
     #[test]
     fn typed_buffers_stay_inside_the_global_byte_limit() {
         let _g = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let old_limit = LIMIT.load(Relaxed);
+        let old_limit = limit_bytes();
         clear();
         let budget = 6 * MIN_LEN * 8; // room for about six u64 buffers
         set_limit_bytes(budget);

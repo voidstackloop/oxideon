@@ -223,6 +223,11 @@ pub fn erfinv_f64(y: f64) -> f64 {
         let step = err / d;
         // Halley correction
         x -= step / (1.0 + x * step);
+        // cubic convergence: after a correction this small the next one is below the last bit (the guess is good to
+        // ~1e-7, so one step is the usual case; three erf evaluations per element were 3x the cost)
+        if step.abs() <= 1e-6 * x.abs() {
+            break;
+        }
     }
     sign * x
 }
@@ -467,12 +472,21 @@ fn unary_shared(x: &Tensor, name: &'static str, fwd: UnaryFwd, bwd: UnaryBwd) ->
     let dt = float_dtype(x);
     // CUDA float tensors: the same f64 function on the device where one exists (it round-tripped through the host)
     let on_device = if x.device().is_cuda() && x.dtype() == dt { x.storage().cuda_unary_f64(x.layout(), name)? } else { None };
-    let (storage, layout) = match on_device {
+    // erfc has an f32 vector kernel
+    let simd = if name == "erfc" && on_device.is_none() {
+        crate::ops::with_f32_any(x, |src| crate::backend::cpu::f32_named_unary(name, src))?.flatten().map(|v| crate::backend::Storage::new_cpu(crate::backend::CpuStorage::F32(v)))
+    } else {
+        None
+    };
+    let (storage, layout) = match on_device.or(simd) {
         Some(s) => (s, Layout::contiguous(x.shape().to_vec())),
-        None => {
-            let vals: Vec<f64> = x.to_vec::<f64>()?.into_iter().map(|v| fwd(v)).collect();
-            storage_from(vals, x.shape(), dt, x)?
-        }
+        None => match if x.dtype() == dt { crate::ops::host_map_f64(x, &*fwd)? } else { None } {
+            Some(s) => (s, Layout::contiguous(x.shape().to_vec())),
+            None => {
+                let vals: Vec<f64> = x.to_vec::<f64>()?.into_iter().map(|v| fwd(v)).collect();
+                storage_from(vals, x.shape(), dt, x)?
+            }
+        },
     };
     let inp = x.to_dtype(dt)?;
     let out = Tensor::from_storage(storage.clone(), layout.clone());

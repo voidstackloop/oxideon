@@ -33,7 +33,7 @@ impl Tensor {
 
     /// Hardsigmoid activation $\operatorname{clamp}(x / 6 + 0.5, 0, 1)$ (MobileNetV3).
     pub fn hardsigmoid(&self) -> Result<Tensor> {
-        self.div_scalar(6.0)?.add_scalar(0.5)?.clamp_open(0.0, 1.0)
+        self.div_scalar(6.0)?.add_scalar(0.5)?.clamp(0.0, 1.0)
     }
 
     /// Hardswish activation $x \cdot \operatorname{hardsigmoid}(x)$ (MobileNetV3).
@@ -51,6 +51,9 @@ impl Tensor {
     pub fn selu(&self) -> Result<Tensor> {
         const ALPHA: f64 = 1.673_263_242_354_377_2;
         const SCALE: f64 = 1.050_700_987_355_480_5;
+        if let Some(r) = crate::ops::fused_activation_f32(self, "selu", 0.0)? {
+            return Ok(r);
+        }
         self.elu(ALPHA)?.mul_scalar(SCALE)
     }
 
@@ -59,6 +62,9 @@ impl Tensor {
     pub fn celu(&self, alpha: f64) -> Result<Tensor> {
         if alpha == 0.0 || alpha.is_nan() {
             return Err(crate::error::Error::Msg("celu: alpha must be a nonzero number".into()));
+        }
+        if let Some(r) = crate::ops::fused_activation_f32(self, "celu", alpha)? {
+            return Ok(r);
         }
         if alpha > 0.0 {
             // celu(x) = alpha * elu(x / alpha, 1): same value, and the gradient at exactly 0 is 1
@@ -71,17 +77,42 @@ impl Tensor {
 
     /// ReLU6 activation $\min(\max(x, 0), 6)$.
     pub fn relu6(&self) -> Result<Tensor> {
-        self.clamp_open(0.0, 6.0)
+        self.clamp(0.0, 6.0)
     }
 
     /// Hardtanh activation $\max(\min(x, \text{max\_val}), \text{min\_val})$.
     pub fn hardtanh(&self, min_val: f64, max_val: f64) -> Result<Tensor> {
-        self.clamp_open(min_val, max_val)
+        self.clamp(min_val, max_val)
     }
 
     /// LogSigmoid activation $\ln(\sigma(x)) = -\operatorname{softplus}(-x)$.
     pub fn log_sigmoid(&self) -> Result<Tensor> {
-        self.neg()?.softplus()?.neg()
+        // host f32: `-softplus(-x)` in one pass of the softplus kernel (three separate ops were 2x the reference's time)
+        if !self.device().is_cpu() || self.dtype() != crate::dtype::DType::F32 {
+            return self.neg()?.softplus()?.neg();
+        }
+        let kernel = |src: &[f32]| {
+            Some(crate::backend::cpu::f32_kernel_map(src, |s, d| {
+                for (s, d) in s.chunks(256).zip(d.chunks_mut(256)) {
+                    let mut neg = [0.0f32; 256];
+                    neg.iter_mut().zip(s).for_each(|(n, &x)| *n = -x);
+                    crate::backend::cpu::softplus_slice(&neg[..s.len()], d);
+                    d.iter_mut().for_each(|v| *v = -*v);
+                }
+            }))
+        };
+        self.run_unary_f64_with(
+            "log_sigmoid",
+            kernel,
+            |x| if x > 0.0 { -(-x).exp().ln_1p() } else { x - x.exp().ln_1p() },
+            // d/dx = sigmoid(-x)
+            |g, x, _| {
+                if let Some(r) = Tensor::fused_unary_backward(g, x, crate::backend::cpu::UnaryBwd::LogSigmoidFromInput) {
+                    return Ok(r);
+                }
+                g.mul(&x.neg()?.sigmoid()?.to_dtype(g.dtype())?)
+            },
+        )
     }
 
     /// Softshrink activation $x - \lambda$ if $x > \lambda$, $x + \lambda$ if $x < -\lambda$, else $0$.
