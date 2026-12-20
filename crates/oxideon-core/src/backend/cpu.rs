@@ -318,7 +318,7 @@ fn logit_f32(p: f32, lo: f64, hi: f64) -> f32 {
     let r = (ln_core(u) + lost) as f32;
     let r = if x == 0.0 { f32::NEG_INFINITY } else { r };
     let r = if x == 1.0 { f32::INFINITY } else { r };
-    if (x >= 0.0) & (x <= 1.0) & !p.is_nan() {
+    if (0.0..=1.0).contains(&x) & !p.is_nan() {
         r
     } else {
         f32::NAN
@@ -502,18 +502,21 @@ fn tan_small_f32(x: f32) -> f32 {
 macro_rules! wide_map {
     ($name:ident, $f:ident) => {
         /// `f32` slice map vectorized under AVX2 (`false` without it, which `f32_named_unary` has already ruled out).
-        #[cfg(target_arch = "x86_64")]
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
         fn $name(src: &[f32], dst: &mut [f32]) -> bool {
-            #[target_feature(enable = "avx2,fma")]
-            unsafe fn wide(src: &[f32], dst: &mut [f32]) {
-                for (d, &x) in dst.iter_mut().zip(src) {
-                    *d = $f(x);
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2,fma")]
+                unsafe fn wide(src: &[f32], dst: &mut [f32]) {
+                    for (d, &x) in dst.iter_mut().zip(src) {
+                        *d = $f(x);
+                    }
                 }
-            }
-            if super::simd_x86::has_avx2_fma() {
-                // SAFETY: AVX2 and FMA were just detected
-                unsafe { wide(src, dst) };
-                return true;
+                if super::simd_x86::has_avx2_fma() {
+                    // SAFETY: AVX2 and FMA were just detected
+                    unsafe { wide(src, dst) };
+                    return true;
+                }
             }
             false
         }
@@ -4149,11 +4152,11 @@ impl CpuStorage {
             Self::I64(v) => match op {
                 // a whole scalar picks its loop once (matching the op per element made `ints * 3` 11x `ints + ints`)
                 UnaryOp::MulScalar(k) if k.fract() == 0.0 && k.abs() < 9.2e18 => {
-                    let k = k as i64 as i64;
+                    let k = k as i64;
                     run_unary!(I64, v, |x: i64| x.wrapping_mul(k))
                 }
                 UnaryOp::AddScalar(k) if k.fract() == 0.0 && k.abs() < 9.2e18 => {
-                    let k = k as i64 as i64;
+                    let k = k as i64;
                     run_unary!(I64, v, |x: i64| x.wrapping_add(k))
                 }
                 UnaryOp::Clamp(lo, hi) if !lo.is_nan() && !hi.is_nan() => {
@@ -5486,6 +5489,7 @@ impl CpuStorage {
         src.index_add_impl(dst_layout, src, src_layout, ax, idx, true, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn index_add_impl(
         &self,
         layout: &Layout,

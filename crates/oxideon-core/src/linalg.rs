@@ -597,7 +597,7 @@ impl Tensor {
                 let src = &v[self.layout().contiguous_range_in(v.len()).ok_or_else(|| Error::Msg("triangular_solve: bad layout".into()))?];
                 let mut buf = crate::pool::take::<f64>(len).unwrap_or_else(|| vec![0.0; len]);
                 buf.iter_mut().zip(src).for_each(|(d, &s)| *d = s as f64);
-                &**pooled.insert(buf)
+                pooled.insert(buf)
             }
             _ => return Err(Error::Msg("triangular_solve: unexpected storage".into())),
         };
@@ -1754,7 +1754,7 @@ fn cholesky_factor_blocked(a: &[f64], l: &mut [f64], n: usize) -> std::result::R
             // threads, which split it better than bands that each pack the whole right operand (1024 x 1024 ran 10-25% slower)
             let m = n - j0;
             let big = !crate::hot::in_parallel() && m * nb * j0 >= 1 << 22;
-            let tasks = if crate::hot::in_parallel() || big { 1 } else { crate::rayon::current_num_threads().min(m * nb * j0 >> 18).min(m.div_ceil(16)).max(1) };
+            let tasks = if crate::hot::in_parallel() || big { 1 } else { crate::rayon::current_num_threads().min((m * nb * j0) >> 18).min(m.div_ceil(16)).max(1) };
             let band = m.div_ceil(tasks);
             let p = SendPtr(l.as_mut_ptr());
             let one = |t: usize| {
@@ -1806,7 +1806,7 @@ fn cholesky_factor_blocked(a: &[f64], l: &mut [f64], n: usize) -> std::result::R
         let diag = &diag[..nb * nb];
         // the rows below, independent of each other: bands on the warm threads from 64K multiply-adds each
         let rows = n - j1;
-        let tasks = if crate::hot::in_parallel() { 1 } else { crate::rayon::current_num_threads().min(rows * nb * nb >> 16).min(rows.div_ceil(8)).max(1) };
+        let tasks = if crate::hot::in_parallel() { 1 } else { crate::rayon::current_num_threads().min((rows * nb * nb) >> 16).min(rows.div_ceil(8)).max(1) };
         let band = rows.div_ceil(tasks);
         let p = SendPtr(l.as_mut_ptr());
         let one = |t: usize| {
@@ -2429,7 +2429,7 @@ fn lu_update(lu: &mut [f64], n: usize, rows: std::ops::Range<usize>, cols: std::
     {
         // bands of rows on the threads, at least 256K products each, every band one serial product: the library's own threads
         // were no faster than one at these sizes (512 x 512 spent 640 of 1400 us here)
-        let tasks = if crate::hot::in_parallel() { 1 } else { crate::rayon::current_num_threads().min(mr * nc * k >> 18).min(mr.div_ceil(16)).max(1) };
+        let tasks = if crate::hot::in_parallel() { 1 } else { crate::rayon::current_num_threads().min((mr * nc * k) >> 18).min(mr.div_ceil(16)).max(1) };
         let band = mr.div_ceil(tasks);
         let p = SendPtr(lu.as_mut_ptr());
         let one = |t: usize| {

@@ -87,6 +87,8 @@ fn vectorizable_exp_sigmoid_and_gelu_stay_within_a_few_ulp_of_the_f64_results() 
             let w32 = w as f32; // the correctly rounded single-precision answer
             let ok = if w.is_nan() {
                 g.is_nan()
+            } else if name != "exp" && xi < -10.0 && g == 0.0 && w.abs() < if name == "gelu" { 1e-34 } else { 1.7e-38 * (1.0 + f64::from(xi.abs())) } {
+                true // documented (CHANGELOG): sigmoid, silu and gelu return zero in the far negative tail (sigmoid below x = -87, gelu below -12.6), where sigmoid is under 1.7e-38 (the subnormal edge is 1.18e-38), silu and gelu that times |x|
             } else if w32.is_infinite() || w32 == 0.0 {
                 g == w32 || (g as f64 - w).abs() <= 3e-45 * (1.0 + xi.abs() as f64) // exact, or a subnormal grid step away
             } else {

@@ -4258,7 +4258,7 @@ impl PyTensor {
         match operand(other) {
             Some(Operand::Tensor(t)) => Self::wrap(py, || t.div(&self.inner)),
             // `1 / x` is the reciprocal alone (the multiply by 1 was a second full pass)
-            Some(Operand::Scalar(s)) if s == 1.0 => Self::wrap(py, || self.inner.recip()),
+            Some(Operand::Scalar(1.0)) => Self::wrap(py, || self.inner.recip()),
             Some(Operand::Scalar(s)) => Self::wrap(py, || self.inner.rdiv_scalar(s)),
             None => Ok(py.NotImplemented()),
         }

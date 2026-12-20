@@ -1516,7 +1516,7 @@ unsafe fn sincos_ps_avx2<const COS: bool>(x: __m256) -> __m256 {
     // x - kf pi/2 with pi/2 = C1 + C2 + C3 + C4, the first three short enough (8, 11, 11 bits) that kf * Ci is exact for kf < 2^13 and
     // the first two subtractions are exact; the rest is carried as hi + lo so the result of sin / cos is rounded once
     let r1 = _mm256_fnmadd_ps(kf, _mm256_set1_ps(1.570_312_5), x);
-    let r2 = _mm256_fnmadd_ps(kf, _mm256_set1_ps(4.837_512_969_970_703e-4), r1);
+    let r2 = _mm256_fnmadd_ps(kf, _mm256_set1_ps(4.837_513e-4), r1);
     // r2 - kf C3 - kf C4 as r + lo with both rounding errors kept (two-sum): near a multiple of pi/2 the result is far smaller than
     // the terms, and a single rounding of kf C3 + kf C4 lost most of its digits
     let sub_exact = |a: __m256, b: __m256| {
@@ -1524,8 +1524,8 @@ unsafe fn sincos_ps_avx2<const COS: bool>(x: __m256) -> __m256 {
         let bb = _mm256_sub_ps(d, a);
         (d, _mm256_sub_ps(_mm256_sub_ps(a, _mm256_sub_ps(d, bb)), _mm256_add_ps(b, bb)))
     };
-    let (s, e1) = sub_exact(r2, _mm256_mul_ps(kf, _mm256_set1_ps(7.549_533_620_476_723e-8)));
-    let e = _mm256_fnmadd_ps(kf, _mm256_set1_ps(2.563_344_068_257_09e-12), e1);
+    let (s, e1) = sub_exact(r2, _mm256_mul_ps(kf, _mm256_set1_ps(7.549_533_6e-8)));
+    let e = _mm256_fnmadd_ps(kf, _mm256_set1_ps(2.563_344e-12), e1);
     let r = _mm256_add_ps(s, e);
     let lo = _mm256_sub_ps(e, _mm256_sub_ps(r, s));
     let z = _mm256_mul_ps(r, r);
@@ -1538,7 +1538,7 @@ unsafe fn sincos_ps_avx2<const COS: bool>(x: __m256) -> __m256 {
     let sp = _mm256_add_ps(r, _mm256_fmadd_ps(p, _mm256_mul_ps(z, r), lo_s));
     let mut q = _mm256_set1_ps(2.443_221_8e-5);
     q = _mm256_fmadd_ps(q, z, _mm256_set1_ps(-1.388_741_1e-3));
-    q = _mm256_fmadd_ps(q, z, _mm256_set1_ps(4.166_664_9e-2));
+    q = _mm256_fmadd_ps(q, z, _mm256_set1_ps(4.166_665e-2));
     // cos(r + lo) = w + ((1 - w) - z/2 + z^2 Q - lo r - zl/2) with w = 1 - z/2 rounded and zl the rounding of z = r r
     let hz = _mm256_mul_ps(_mm256_set1_ps(0.5), z);
     let w = _mm256_sub_ps(_mm256_set1_ps(1.0), hz);
@@ -1627,7 +1627,7 @@ unsafe fn ln_ps_avx2<const B: u8>(x: __m256) -> __m256 {
     let t = _mm256_sub_ps(_mm256_add_ps(m, _mm256_and_ps(lt, m)), one); // m - 1, or 2m - 1 below sqrt(1/2)
     let z = _mm256_mul_ps(t, t);
     let mut y = _mm256_set1_ps(7.037_683_6e-2);
-    for c in [-1.151_461_03e-1, 1.167_699_87e-1, -1.242_014_08e-1, 1.424_932_28e-1, -1.666_805_77e-1, 2.000_071_5e-1, -2.499_999_4e-1, 3.333_333_1e-1] {
+    for c in [-1.151_461e-1, 1.167_699_87e-1, -1.242_014_1e-1, 1.424_932_3e-1, -1.666_805_7e-1, 2.000_071_5e-1, -2.499_999_4e-1, 3.333_333e-1] {
         y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(c));
     }
     y = _mm256_mul_ps(_mm256_mul_ps(y, t), z);
@@ -1646,7 +1646,7 @@ unsafe fn ln_ps_avx2<const B: u8>(x: __m256) -> __m256 {
     let mut r;
     if B == 0 {
         // e ln2 = e * 0.693359375 (exact) + e * ln2_lo
-        let (sum, err) = two_sum(_mm256_mul_ps(e, _mm256_set1_ps(0.693_359_375)), s);
+        let (sum, err) = two_sum(_mm256_mul_ps(e, _mm256_set1_ps(0.693_359_4)), s);
         let small = _mm256_add_ps(err, _mm256_fmadd_ps(e, _mm256_set1_ps(-2.121_944_4e-4), v));
         r = _mm256_add_ps(sum, small);
     } else {
@@ -1658,7 +1658,7 @@ unsafe fn ln_ps_avx2<const B: u8>(x: __m256) -> __m256 {
             (
                 _mm256_set1_ps(std::f32::consts::LOG10_E),
                 _mm256_set1_ps(-1.010_305e-8),
-                _mm256_mul_ps(e, _mm256_set1_ps(0.301_025_390_625)),
+                _mm256_mul_ps(e, _mm256_set1_ps(0.301_025_4)),
                 _mm256_mul_ps(e, _mm256_set1_ps(4.605_039e-6)),
             )
         };

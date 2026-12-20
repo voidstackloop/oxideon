@@ -864,7 +864,8 @@ impl Tensor {
             (0..n).for_each(|d| rinv[d * n + d] = 1.0);
             crate::linalg::trsm_rows(&r, n, &mut rinv, n, false, false);
             let cond_f = (crate::vecf64::dot(&r, &r) * crate::vecf64::dot(&rinv, &rinv)).sqrt();
-            if !(cond_f * rcond < 1.0) {
+            let well_conditioned = cond_f * rcond < 1.0;
+            if !well_conditioned {
                 return Ok(None); // (NaN too)
             }
             let xi = &mut x[i * n * nr..(i + 1) * n * nr];

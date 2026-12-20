@@ -65,6 +65,28 @@ pub mod simd_x86 {
     pub fn layer_norm_row_bwd_f32(
         _x: &[f32], _g: &[f32], _w: &[f32], _dx: &mut [f32], _dw: &mut [f32], _db: &mut [f32], _eps: f32,
     ) -> bool { false }
+    #[inline]
+    pub fn atan_family_f32_slice(_src: &[f32], _dst: &mut [f32], _kind: u8) -> bool { false }
+    #[inline]
+    pub fn atan2_f32_slice(_y: &[f32], _x: &[f32], _dst: &mut [f32]) -> bool { false }
+    #[inline]
+    pub fn clamp_f32_slice(_src: &[f32], _dst: &mut [f32], _lo: f32, _hi: f32) -> bool { false }
+    #[inline]
+    pub fn cmp_f32_slice(_a: &[f32], _b: Option<&[f32]>, _s: f32, _out: &mut [u8], _op: u8) -> bool { false }
+    #[inline]
+    pub fn elu_f32_slice(_src: &[f32], _dst: &mut [f32], _pos: f32, _neg: f32, _inner: f32) -> bool { false }
+    #[inline]
+    pub fn ln_f32_slice(_src: &[f32], _dst: &mut [f32], _base: u8) -> bool { false }
+    #[inline]
+    pub fn round_f32_slice(_src: &[f32], _dst: &mut [f32], _mode: u8) -> bool { false }
+    #[inline]
+    pub fn sincos_f32_slice(_src: &[f32], _dst: &mut [f32], _cos: bool) -> bool { false }
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_oc_block4_s2_phase_f32(
+        _phase: &[f32], _w_block: &[f32], _b_block: [f32; 4], _out_block: &mut [f32],
+        _c_in: usize, _hp: usize, _wh: usize, _kh: usize, _kw: usize, _out_h: usize, _out_w: usize,
+    ) -> bool { false }
 }
 pub mod cublas;
 pub mod cuda_driver;

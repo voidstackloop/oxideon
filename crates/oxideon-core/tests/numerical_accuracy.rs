@@ -323,7 +323,9 @@ fn sigmoid_tanh_silu_edge_values() {
             } else {
                 // relative to the value, with the subnormal range compared absolutely (the references underflow differently)
                 let tol = want.abs() * 4e-7 + 2e-44 * xd.abs().max(1.0);
-                assert!(got == want || (got - want).abs() <= tol, "{name}({x}) = {got}, want {want}");
+                // sigmoid and silu return zero below x = -87, where sigmoid is under 1.7e-38, silu that times |x| (CHANGELOG), far down the negative tail
+                let flushed = name != "tanh" && xd < -10.0 && got == 0.0 && want.abs() < 1.7e-38 * (1.0 + xd.abs());
+                assert!(got == want || flushed || (got - want).abs() <= tol, "{name}({x}) = {got}, want {want}");
             }
         };
         check("sigmoid", sg[i], if xd.is_infinite() { if xd > 0.0 { 1.0 } else { 0.0 } } else { ws });

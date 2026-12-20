@@ -2442,7 +2442,7 @@ impl Tensor {
     pub fn rsqrt(&self) -> Result<Tensor> {
         self.run_unary("rsqrt", UnaryOp::Rsqrt, |g, x, y| {
             if !crate::tensor::is_grad_enabled() {
-                return g.mul(&y.mul(&y)?.mul(y)?.mul_scalar(-0.5)?);
+                return g.mul(&y.mul(y)?.mul(y)?.mul_scalar(-0.5)?);
             }
             g.mul(&x.powf(-1.5)?.mul_scalar(-0.5)?)
         })
@@ -9088,7 +9088,7 @@ impl Tensor {
                     None => {
                         let h = x_b.hypot(&y_b)?;
                         let h = Tensor::where_cond(&h.eq_tensor(&h.zeros_like()?)?, &h.full_like(1.0)?, &h)?;
-                        (grad_out.mul(&(&x_b).div(&h)?)?.div(&h)?, grad_out.mul(&(&y_b).div(&h)?)?.div(&h)?.neg()?)
+                        (grad_out.mul(&Tensor::div(&x_b, &h)?)?.div(&h)?, grad_out.mul(&Tensor::div(&y_b, &h)?)?.div(&h)?.neg()?)
                     }
                 };
                 let (dy, dx) = (dy.sum_to_shape(&sa)?, dx.sum_to_shape(&sb)?);
@@ -9125,8 +9125,8 @@ impl Tensor {
             return Ok(Tensor::from_op(value.storage().clone(), value.layout().clone(), "hypot", vec![self.clone(), other.clone()], move |g| {
                 let h = a.hypot(&b)?;
                 let h = Tensor::where_cond(&h.eq_tensor(&h.zeros_like()?)?, &h.full_like(1.0)?, &h)?;
-                let da = if a.requires_grad() { Some(g.mul(&(&a).div(&h)?)?.sum_to_shape(a.shape())?) } else { None };
-                let db = if b.requires_grad() { Some(g.mul(&(&b).div(&h)?)?.sum_to_shape(b.shape())?) } else { None };
+                let da = if a.requires_grad() { Some(g.mul(&Tensor::div(&a, &h)?)?.sum_to_shape(a.shape())?) } else { None };
+                let db = if b.requires_grad() { Some(g.mul(&Tensor::div(&b, &h)?)?.sum_to_shape(b.shape())?) } else { None };
                 Ok(vec![da, db])
             }));
         }
